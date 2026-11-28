@@ -1,6 +1,7 @@
 import sys
 import time
 from collections.abc import Callable
+from copy import deepcopy
 from typing import Any, Literal
 
 import gymnasium as gym
@@ -228,63 +229,34 @@ def test_env_obs_dtype() -> None:
         assert obs.dtype == object
 
 
-@pytest.mark.parametrize("observation_kind", ["dict", "nested", "array"])
+@pytest.mark.parametrize("observation_kind", ["dict", "nested", "array", "ragged"])
 def test_shmem_observation_is_not_overwritten(observation_kind: str) -> None:
-    def observation_arrays(value: Any) -> list[np.ndarray]:
-        if isinstance(value, np.ndarray):
-            if value.dtype != object:
-                return [value]
-            return [array for item in value.flat for array in observation_arrays(item)]
-        if isinstance(value, dict):
-            return [array for item in value.values() for array in observation_arrays(item)]
-        if isinstance(value, list | tuple):
-            return [array for item in value for array in observation_arrays(item)]
-        raise TypeError(f"Unexpected observation leaf: {type(value)}")
+    retained: list[tuple[np.ndarray, list[Any]]] = []
 
-    retained: list[tuple[np.ndarray, np.ndarray]] = []
-
-    def retain(observation: Any) -> None:
-        arrays = observation_arrays(observation)
-        assert arrays
-        retained.extend((array, array.copy()) for array in arrays)
-
-    def assert_retained() -> None:
-        for array, snapshot in retained:
-            np.testing.assert_array_equal(array, snapshot)
+    def check(observations: np.ndarray, positions: list[int]) -> None:
+        for previous, snapshot in retained:
+            np.testing.assert_equal(list(previous), snapshot)
+        for obs, position in zip(observations, positions, strict=True):
+            state = obs["index"] if isinstance(obs, dict) else obs
+            assert state.flat[0] == position
+        retained.append((observations, deepcopy(list(observations))))
 
     env_fns = [
-        lambda: MoveToRightEnv(
+        lambda i=i: MoveToRightEnv(
             size=10,
             dict_state=observation_kind == "dict",
             recurse_state=observation_kind == "nested",
+            array_state=observation_kind == "ragged" and i == 1,
         )
-        for _ in range(2)
+        for i in range(2)
     ]
     envs = ShmemVectorEnv(env_fns)
     try:
-        obs, _ = envs.reset(seed=0)
-        retain(obs)
-
-        stepped, *_ = envs.step(np.array([1, 1]))
-        assert_retained()
-        retain(stepped)
-
-        # Only worker 1 changes, but every previously returned observation must remain a snapshot.
-        partial, *_ = envs.step(np.array([1]), id=[1])
-        assert_retained()
-        retain(partial)
-
-        reset, _ = envs.reset(env_id=[0], seed=1, options={"state": 4})
-        assert_retained()
-        retain(reset)
-
-        final, *_ = envs.step(np.array([1, 1]))
-        assert_retained()
-        if observation_kind == "array":
-            np.testing.assert_array_equal(final, [[5], [3]])
-        else:
-            np.testing.assert_array_equal(final[0]["index"], [5])
-            np.testing.assert_array_equal(final[1]["index"], [3])
+        check(envs.reset(seed=0)[0], [0, 0])
+        check(envs.step(np.array([1, 1]))[0], [1, 1])
+        check(envs.step(np.array([1]), id=[1])[0], [2])
+        check(envs.reset(env_id=[0], seed=1, options={"state": 4})[0], [4])
+        check(envs.step(np.array([1, 1]))[0], [5, 3])
     finally:
         envs.close()
 
