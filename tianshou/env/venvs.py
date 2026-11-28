@@ -22,6 +22,17 @@ GYM_RESERVED_KEYS = [
 ]
 
 
+def _stack_observations(observations: Sequence[Any]) -> np.ndarray:
+    try:
+        return np.stack(observations)
+    except ValueError:
+        # With unequal shapes, an object array would retain views into worker memory.
+        result = np.empty(len(observations), dtype=object)
+        for i, obs in enumerate(observations):
+            result[i] = obs.copy() if isinstance(obs, np.ndarray) else obs
+        return result
+
+
 class BaseVectorEnv:
     """Base class for vectorized environments.
 
@@ -226,13 +237,7 @@ class BaseVectorEnv:
                 "Tuple observation space is not supported. ",
                 "Please change it to array or dict space",
             )
-        try:
-            obs = np.stack(obs_list)
-        except ValueError:  # different len(obs)
-            obs = np.array(obs_list, dtype=object)
-
-        infos = np.array([r[1] for r in ret_list])
-        return obs, infos
+        return _stack_observations(obs_list), np.array([r[1] for r in ret_list])
 
     def step(
         self,
@@ -309,12 +314,8 @@ class BaseVectorEnv:
                 result.append(env_return)
                 self.ready_id.append(env_id)
         obs_list, rew_list, term_list, trunc_list, info_list = tuple(zip(*result, strict=True))
-        try:
-            obs_stack = np.stack(obs_list)
-        except ValueError:  # different len(obs)
-            obs_stack = np.array(obs_list, dtype=object)
         return (
-            obs_stack,
+            _stack_observations(obs_list),
             np.stack(rew_list),
             np.stack(term_list),
             np.stack(trunc_list),

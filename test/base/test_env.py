@@ -1,6 +1,7 @@
 import sys
 import time
 from collections.abc import Callable
+from copy import deepcopy
 from typing import Any, Literal
 
 import gymnasium as gym
@@ -226,6 +227,38 @@ def test_env_obs_dtype() -> None:
         assert obs.dtype == object
         obs = envs.step(np.array([1, 1, 1, 1]))[0]
         assert obs.dtype == object
+
+
+@pytest.mark.parametrize("observation_kind", ["dict", "nested", "array", "ragged"])
+def test_shmem_observation_is_not_overwritten(observation_kind: str) -> None:
+    retained: list[tuple[np.ndarray, list[Any]]] = []
+
+    def check(observations: np.ndarray, positions: list[int]) -> None:
+        for previous, snapshot in retained:
+            np.testing.assert_equal(list(previous), snapshot)
+        for obs, position in zip(observations, positions, strict=True):
+            state = obs["index"] if isinstance(obs, dict) else obs
+            assert state.flat[0] == position
+        retained.append((observations, deepcopy(list(observations))))
+
+    env_fns = [
+        lambda i=i: MoveToRightEnv(
+            size=10,
+            dict_state=observation_kind == "dict",
+            recurse_state=observation_kind == "nested",
+            array_state=observation_kind == "ragged" and i == 1,
+        )
+        for i in range(2)
+    ]
+    envs = ShmemVectorEnv(env_fns)
+    try:
+        check(envs.reset(seed=0)[0], [0, 0])
+        check(envs.step(np.array([1, 1]))[0], [1, 1])
+        check(envs.step(np.array([1]), id=[1])[0], [2])
+        check(envs.reset(env_id=[0], seed=1, options={"state": 4})[0], [4])
+        check(envs.step(np.array([1, 1]))[0], [5, 3])
+    finally:
+        envs.close()
 
 
 def test_env_reset_optional_kwargs(size: int = 10000, num: int = 8) -> None:
