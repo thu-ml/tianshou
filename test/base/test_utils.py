@@ -1,3 +1,5 @@
+from decimal import Decimal
+from fractions import Fraction
 from typing import cast
 
 import numpy as np
@@ -37,14 +39,70 @@ def test_moving_average() -> None:
     assert np.allclose(stat.std() ** 2, 2)
 
 
+@pytest.mark.parametrize(
+    "values",
+    [
+        float("nan"),
+        np.float64("nan"),
+        [float("nan"), float("inf"), -float("inf")],
+        np.array([np.nan, np.inf, -np.inf], dtype=np.float32),
+        torch.tensor([float("nan"), float("inf"), -float("inf")]),
+    ],
+)
+def test_moving_average_ignores_non_finite_values(
+    values: float | np.number | list | np.ndarray | torch.Tensor,
+) -> None:
+    stat = MovAvg(2)
+    stat.add([1.0, 3.0])
+    assert stat.add(values) == 2.0
+    assert stat.cache == [1.0, 3.0]
+    assert stat.std() == 1.0
+
+
+@pytest.mark.parametrize("size", [0, 2])
+def test_moving_average_mixed_finite_values(size: int) -> None:
+    stat = MovAvg(size)
+    assert stat.add([float("nan"), -float("inf")]) == 0.0
+    assert stat.std() == 0.0
+    assert stat.add([1.0, float("nan"), 3.0, float("inf"), 5.0]) == (3.0 if size == 0 else 4.0)
+    assert stat.cache == ([1.0, 3.0, 5.0] if size == 0 else [3.0, 5.0])
+
+
 def test_rms() -> None:
     rms = RunningMeanStd()
-    assert np.allclose(rms.mean, 0)
-    assert np.allclose(rms.var, 1)
-    rms.update(np.array([[[1, 2], [3, 5]]]))
+    batch = np.array([[[1, 2], [3, 5]]], dtype=np.float32)
+    np.testing.assert_allclose(rms.norm(batch), batch)
+    rms.update(batch)
+    assert np.asarray(rms.norm(batch)).dtype == batch.dtype
     rms.update(np.array([[[1, 2], [3, 4]], [[1, 2], [0, 0]]]))
     assert np.allclose(rms.mean, np.array([[1, 2], [2, 3]]), atol=1e-3)
     assert np.allclose(rms.var, np.array([[0, 0], [2, 14 / 3.0]]), atol=1e-3)
+
+
+def test_rms_initial_std() -> None:
+    rms = RunningMeanStd(mean=1.0, std=2.0)
+    assert rms.norm(5.0) == pytest.approx(2.0)
+    batch = np.array([8.0, 10.0])
+    rms.update(batch)
+    np.testing.assert_allclose(rms.norm(batch), [-1.0, 1.0])
+
+
+@pytest.mark.parametrize(
+    ("std", "obs"),
+    [
+        (np.array([16, 3], dtype=np.uint8), [32.0, -2.0]),
+        (np.array([300, 3], dtype=np.float16), [600.0, -2.0]),
+    ],
+)
+def test_rms_initial_std_array(std: np.ndarray, obs: list[float]) -> None:
+    rms = RunningMeanStd(mean=np.array([0.0, 1.0]), std=std)
+    np.testing.assert_allclose(rms.norm(np.array(obs)), [2.0, -1.0])
+
+
+@pytest.mark.parametrize("clip_max", [-1.0, np.nan])
+def test_rms_rejects_invalid_clip_max(clip_max: float) -> None:
+    with pytest.raises(ValueError, match="clip_max"):
+        RunningMeanStd(clip_max=clip_max)
 
 
 def test_net() -> None:
@@ -236,3 +294,17 @@ class TestCreateActionDistribution:
         elif isinstance(space, spaces.Discrete):
             distribution = cast(dist.Categorical, distribution)
             assert distribution.probs.shape == (batch_size, space.n)
+
+
+@pytest.mark.parametrize("value", [Fraction(1, 2), Decimal("0.5"), 0.5 + 0j])
+def test_moving_average_preserves_finite_number_inputs(value: object) -> None:
+    stat = MovAvg()
+    assert stat.add([value]) == 0.5
+    assert stat.cache == [value]
+
+
+def test_moving_average_ignores_decimal_nan() -> None:
+    stat = MovAvg()
+    stat.add([Decimal("1"), Decimal("3")])
+    assert stat.add([Decimal("NaN"), Decimal("Infinity"), Decimal("-Infinity")]) == 2.0
+    assert stat.cache == [Decimal("1"), Decimal("3")]
