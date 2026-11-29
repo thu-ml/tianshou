@@ -5,6 +5,11 @@
 
 **Fixes:**
 * `algorithm`:
+  * On-policy and off-policy wrappers, including ICM, now step each layer's learning-rate
+    schedulers once per `update()`, even with nested wrappers.
+    If you used the workaround in [#1304](https://github.com/thu-ml/tianshou/issues/1304),
+    remove `algorithm.lr_schedulers.extend(algorithm.wrapped_algorithm.lr_schedulers)`
+    when upgrading. Keeping this line advances the wrapped algorithm's schedulers twice per update.
   * `BDQN` now uses the configured `gamma` and averages branch values even for a single sample.
     Truncated and unfinished transitions bootstrap when the next observation is available.
     With `ignore_obs_next=True`, transitions without a successor use only the immediate reward.

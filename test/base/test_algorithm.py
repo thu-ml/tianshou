@@ -1,80 +1,65 @@
-from typing import cast
+from collections.abc import Callable
 
 import gymnasium as gym
-import numpy as np
 import pytest
 import torch
-from torch.optim.lr_scheduler import LRScheduler
 
+from tianshou.algorithm import DQN, PPO, ICMOnPolicyWrapper
 from tianshou.algorithm.algorithm_base import (
     OffPolicyAlgorithm,
     OffPolicyWrapperAlgorithm,
     OnPolicyAlgorithm,
     OnPolicyWrapperAlgorithm,
-    Policy,
     TrainingStats,
 )
+from tianshou.algorithm.modelfree.dqn import DiscreteQLearningPolicy
+from tianshou.algorithm.modelfree.reinforce import ProbabilisticActorPolicy
 from tianshou.algorithm.optim import AdamOptimizerFactory, LRSchedulerFactoryLinear
 from tianshou.data import Batch, ReplayBuffer
 from tianshou.data.types import RolloutBatchProtocol
+from tianshou.utils.net.common import Net
+from tianshou.utils.net.discrete import DiscreteActor, DiscreteCritic, IntrinsicCuriosityModule
 from tianshou.utils.torch_utils import policy_within_training_step
 
 
-def create_scheduled_optimizer(
-    algorithm: OnPolicyAlgorithm | OffPolicyAlgorithm,
-    model: torch.nn.Module,
-) -> OnPolicyAlgorithm.Optimizer:
-    optim_factory = AdamOptimizerFactory(lr=1.0).with_lr_scheduler_factory(
-        LRSchedulerFactoryLinear(
-            max_epochs=3,
-            epoch_num_steps=1,
-            collection_step_num_env_steps=1,
-        ),
+def scheduled_adam() -> AdamOptimizerFactory:
+    return AdamOptimizerFactory(lr=3e-4).with_lr_scheduler_factory(
+        LRSchedulerFactoryLinear(max_epochs=3, epoch_num_steps=1, collection_step_num_env_steps=1)
     )
-    return algorithm._create_optimizer(model, optim_factory)
+
+
+def make_ppo() -> PPO:
+    net = Net(state_shape=1, hidden_sizes=[4])
+    policy = ProbabilisticActorPolicy(
+        actor=DiscreteActor(preprocess_net=net, action_shape=2),
+        dist_fn=torch.distributions.Categorical,
+        action_space=gym.spaces.Discrete(2),
+        action_scaling=False,
+    )
+    return PPO(policy=policy, critic=DiscreteCritic(preprocess_net=net), optim=scheduled_adam())
+
+
+def make_dqn() -> DQN:
+    policy = DiscreteQLearningPolicy(
+        model=Net(state_shape=1, action_shape=2), action_space=gym.spaces.Discrete(2)
+    )
+    return DQN(policy=policy, optim=scheduled_adam())
 
 
 def create_replay_buffer() -> ReplayBuffer:
-    buffer = ReplayBuffer(size=1)
-    buffer.add(
-        cast(
-            RolloutBatchProtocol,
-            Batch(
-                obs=np.array([0.0]),
-                act=0,
-                rew=0.0,
-                terminated=False,
-                truncated=False,
-                obs_next=np.array([0.0]),
-                info={},
-            ),
-        ),
-    )
+    buffer = ReplayBuffer(size=4)
+    for i in range(4):
+        buffer.add(
+            Batch(obs=[i], obs_next=[i + 1], act=i % 2, rew=1.0, terminated=i == 3, truncated=False)
+        )
     return buffer
 
 
-class ScheduledOnPolicyAlgorithm(OnPolicyAlgorithm[Policy]):
-    def __init__(self) -> None:
-        super().__init__(policy=Policy(action_space=gym.spaces.Discrete(2)))
-        self.model = torch.nn.Linear(1, 1)
-        self.optim = create_scheduled_optimizer(self, self.model)
-
-    def _update_with_batch(
-        self,
-        batch: RolloutBatchProtocol,
-        batch_size: int | None,
-        repeat: int,
-    ) -> TrainingStats:
-        loss = self.model(torch.ones(1, 1)).sum()
-        self.optim.step(loss)
-        return TrainingStats()
-
-
-class ScheduledOnPolicyWrapper(OnPolicyWrapperAlgorithm[Policy]):
-    def __init__(self, wrapped_algorithm: OnPolicyAlgorithm[Policy]) -> None:
+class ScheduledOnPolicyWrapper(OnPolicyWrapperAlgorithm):
+    def __init__(self, wrapped_algorithm: OnPolicyAlgorithm) -> None:
         super().__init__(wrapped_algorithm)
         self.model = torch.nn.Linear(1, 1)
-        self.optim = create_scheduled_optimizer(self, self.model)
+        self.optim = self._create_optimizer(self.model, scheduled_adam())
 
     def _wrapper_update_with_batch(
         self,
@@ -83,79 +68,61 @@ class ScheduledOnPolicyWrapper(OnPolicyWrapperAlgorithm[Policy]):
         repeat: int,
         original_stats: TrainingStats,
     ) -> TrainingStats:
-        loss = self.model(torch.ones(1, 1)).sum()
-        self.optim.step(loss)
+        self.optim.step(self.model(torch.ones(1, 1)).sum())
         return original_stats
 
 
-class ScheduledOffPolicyAlgorithm(OffPolicyAlgorithm[Policy]):
-    def __init__(self) -> None:
-        super().__init__(policy=Policy(action_space=gym.spaces.Discrete(2)))
-        self.model = torch.nn.Linear(1, 1)
-        self.optim = create_scheduled_optimizer(self, self.model)
-
-    def _update_with_batch(self, batch: RolloutBatchProtocol) -> TrainingStats:
-        loss = self.model(torch.ones(1, 1)).sum()
-        self.optim.step(loss)
-        return TrainingStats()
-
-
-class ScheduledOffPolicyWrapper(OffPolicyWrapperAlgorithm[Policy]):
-    def __init__(self, wrapped_algorithm: OffPolicyAlgorithm[Policy]) -> None:
+class ScheduledOffPolicyWrapper(OffPolicyWrapperAlgorithm):
+    def __init__(self, wrapped_algorithm: OffPolicyAlgorithm) -> None:
         super().__init__(wrapped_algorithm)
         self.model = torch.nn.Linear(1, 1)
-        self.optim = create_scheduled_optimizer(self, self.model)
+        self.optim = self._create_optimizer(self.model, scheduled_adam())
 
     def _wrapper_update_with_batch(
-        self,
-        batch: RolloutBatchProtocol,
-        original_stats: TrainingStats,
+        self, batch: RolloutBatchProtocol, original_stats: TrainingStats
     ) -> TrainingStats:
-        loss = self.model(torch.ones(1, 1)).sum()
-        self.optim.step(loss)
+        self.optim.step(self.model(torch.ones(1, 1)).sum())
         return original_stats
 
 
-def assert_schedulers_stepped_once(
-    schedulers: list[LRScheduler],
-    initial_epochs: list[int],
+@pytest.mark.parametrize("make_algorithm", [make_ppo, make_dqn])
+def test_nested_wrappers_step_all_lr_schedulers_once(
+    make_algorithm: Callable[[], PPO | DQN],
 ) -> None:
-    assert [scheduler.last_epoch for scheduler in schedulers] == [
-        epoch + 1 for epoch in initial_epochs
-    ]
-    for scheduler in schedulers:
-        assert scheduler.get_last_lr() == pytest.approx([2.0 / 3.0])
+    base = make_algorithm()
+    buffer = create_replay_buffer()
+    outer: ScheduledOnPolicyWrapper | ScheduledOffPolicyWrapper
+    with policy_within_training_step(base.policy):
+        if isinstance(base, PPO):
+            outer = ScheduledOnPolicyWrapper(ScheduledOnPolicyWrapper(base))
+            outer.update(buffer, batch_size=2, repeat=1)
+        else:
+            outer = ScheduledOffPolicyWrapper(ScheduledOffPolicyWrapper(base))
+            outer.update(buffer, sample_size=0)
+
+    for owner in (base, outer.wrapped_algorithm, outer):
+        assert owner.lr_schedulers[0].optimizer.param_groups[0]["lr"] == pytest.approx(2e-4)
 
 
-def test_nested_on_policy_wrappers_step_all_lr_schedulers_once() -> None:
-    wrapped_algorithm = ScheduledOnPolicyAlgorithm()
-    inner_wrapper = ScheduledOnPolicyWrapper(wrapped_algorithm)
-    outer_wrapper = ScheduledOnPolicyWrapper(inner_wrapper)
-    schedulers = [
-        wrapped_algorithm.lr_schedulers[0],
-        inner_wrapper.lr_schedulers[0],
-        outer_wrapper.lr_schedulers[0],
-    ]
-    initial_epochs = [scheduler.last_epoch for scheduler in schedulers]
+def test_icm_without_scheduler_steps_ppo_lr_once_per_update() -> None:
+    ppo = make_ppo()
+    icm = ICMOnPolicyWrapper(
+        wrapped_algorithm=ppo,
+        model=IntrinsicCuriosityModule(
+            feature_net=torch.nn.Identity(), feature_dim=1, action_dim=2
+        ),
+        optim=AdamOptimizerFactory(),
+        lr_scale=1.0,
+        reward_scale=0.1,
+        forward_loss_weight=0.2,
+    )
+    optimizer = ppo.lr_schedulers[0].optimizer
+    minibatch_lrs: list[float] = []
+    optimizer.register_step_pre_hook(
+        lambda opt, *_: minibatch_lrs.append(opt.param_groups[0]["lr"])
+    )
+    with policy_within_training_step(icm.policy):
+        icm.update(create_replay_buffer(), batch_size=2, repeat=3)
 
-    with policy_within_training_step(outer_wrapper.policy):
-        outer_wrapper.update(create_replay_buffer(), batch_size=1, repeat=1)
-
-    assert_schedulers_stepped_once(schedulers, initial_epochs)
-
-
-def test_nested_off_policy_wrappers_step_all_lr_schedulers_once() -> None:
-    wrapped_algorithm = ScheduledOffPolicyAlgorithm()
-    inner_wrapper = ScheduledOffPolicyWrapper(wrapped_algorithm)
-    outer_wrapper = ScheduledOffPolicyWrapper(inner_wrapper)
-    schedulers = [
-        wrapped_algorithm.lr_schedulers[0],
-        inner_wrapper.lr_schedulers[0],
-        outer_wrapper.lr_schedulers[0],
-    ]
-    initial_epochs = [scheduler.last_epoch for scheduler in schedulers]
-
-    with policy_within_training_step(outer_wrapper.policy):
-        outer_wrapper.update(create_replay_buffer(), sample_size=1)
-
-    assert_schedulers_stepped_once(schedulers, initial_epochs)
+    assert minibatch_lrs == pytest.approx([3e-4] * 6)
+    assert optimizer.param_groups[0]["lr"] == pytest.approx(2e-4)
