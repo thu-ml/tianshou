@@ -124,7 +124,7 @@ def test_c51(args: argparse.Namespace = get_args()) -> None:
         args.buffer_size,
         buffer_num=len(training_envs),
         ignore_obs_next=True,
-        save_only_last_obs=True,
+        save_only_last_obs=args.frames_stack > 1,
         stack_num=args.frames_stack,
     )
     # collector
@@ -182,7 +182,7 @@ def test_c51(args: argparse.Namespace = get_args()) -> None:
                 args.buffer_size,
                 buffer_num=len(test_envs),
                 ignore_obs_next=True,
-                save_only_last_obs=True,
+                save_only_last_obs=args.frames_stack > 1,
                 stack_num=args.frames_stack,
             )
             collector = Collector[CollectStats](

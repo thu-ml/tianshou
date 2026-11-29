@@ -117,7 +117,7 @@ def main(
         buffer_size,
         buffer_num=len(training_envs),
         ignore_obs_next=True,
-        save_only_last_obs=True,
+        save_only_last_obs=frames_stack > 1,
         stack_num=frames_stack,
     )
 
@@ -178,7 +178,7 @@ def main(
                 buffer_size,
                 buffer_num=len(test_envs),
                 ignore_obs_next=True,
-                save_only_last_obs=True,
+                save_only_last_obs=frames_stack > 1,
                 stack_num=frames_stack,
             )
             collector = Collector[CollectStats](
