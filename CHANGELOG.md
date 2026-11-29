@@ -29,6 +29,9 @@
 * `RunningMeanStd.norm()` now clips normalized values to zero when `clip_max=0`.
   If you used `0` to disable clipping, set `clip_max=None` in your configuration and saved `obs_rms` objects.
 * `algorithm.multiagent`:
+  * Multi-agent training now steps learning-rate schedulers only for agents updated in the
+    current batch, including their wrapped algorithms. When several agent IDs use the same
+    algorithm instance, its schedulers advance once per `update()`.
   * Allow `MultiAgentPolicy` inference with unmasked observations when `obs_next` is absent.
 * `data.batch`:
   * Allow `Batch.cat` and `Batch.cat_` to concatenate non-leaf PyTorch tensors while preserving gradients.
