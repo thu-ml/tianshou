@@ -1,6 +1,7 @@
 import sys
 import time
 from collections.abc import Callable
+from copy import deepcopy
 from typing import Any, Literal
 
 import gymnasium as gym
@@ -228,6 +229,38 @@ def test_env_obs_dtype() -> None:
         assert obs.dtype == object
 
 
+@pytest.mark.parametrize("observation_kind", ["dict", "nested", "array", "ragged"])
+def test_shmem_observation_is_not_overwritten(observation_kind: str) -> None:
+    retained: list[tuple[np.ndarray, list[Any]]] = []
+
+    def check(observations: np.ndarray, positions: list[int]) -> None:
+        for previous, snapshot in retained:
+            np.testing.assert_equal(list(previous), snapshot)
+        for obs, position in zip(observations, positions, strict=True):
+            state = obs["index"] if isinstance(obs, dict) else obs
+            assert state.flat[0] == position
+        retained.append((observations, deepcopy(list(observations))))
+
+    env_fns = [
+        lambda i=i: MoveToRightEnv(
+            size=10,
+            dict_state=observation_kind == "dict",
+            recurse_state=observation_kind == "nested",
+            array_state=observation_kind == "ragged" and i == 1,
+        )
+        for i in range(2)
+    ]
+    envs = ShmemVectorEnv(env_fns)
+    try:
+        check(envs.reset(seed=0)[0], [0, 0])
+        check(envs.step(np.array([1, 1]))[0], [1, 1])
+        check(envs.step(np.array([1]), id=[1])[0], [2])
+        check(envs.reset(env_id=[0], seed=1, options={"state": 4})[0], [4])
+        check(envs.step(np.array([1, 1]))[0], [5, 3])
+    finally:
+        envs.close()
+
+
 def test_env_reset_optional_kwargs(size: int = 10000, num: int = 8) -> None:
     env_fns = [lambda i=i: MoveToRightEnv(size=i) for i in range(size, size + num)]
     test_cls = [DummyVectorEnv, SubprocVectorEnv, ShmemVectorEnv]
@@ -252,6 +285,27 @@ def test_venv_wrapper_gym(num_envs: int = 4) -> None:
     assert isinstance(info, np.ndarray)
     assert isinstance(info[0], dict)
     assert obs.shape[0] == len(info) == num_envs
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "expected"),
+    [
+        ({}, [-10, 1, 10]),
+        ({"clip_max": 3.0}, [-3, 1, 3]),
+        ({"clip_max": 0.0}, [0, 0, 0]),
+        ({"clip_max": None}, [-12, 1, 12]),
+    ],
+)
+def test_venv_wrapper_norm_obs_clip_max(
+    kwargs: dict[str, float | None], expected: list[float]
+) -> None:
+    raw = DummyVectorEnv([lambda: MoveToRightEnv(size=50)])
+    env = VectorEnvNormObs(raw, update_obs_rms=False, **kwargs)
+    # Set the mean to 24 and the standard deviation to 2.
+    env.get_obs_rms().update(np.array([[22.0], [26.0]]))
+    observations = [env.reset(options={"state": state})[0].item() for state in (0, 26, 48)]
+    env.close()
+    np.testing.assert_allclose(observations, expected)
 
 
 def run_align_norm_obs(

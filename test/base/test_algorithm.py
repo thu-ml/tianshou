@@ -1,0 +1,167 @@
+from collections.abc import Callable
+from unittest.mock import Mock
+
+import gymnasium as gym
+import pytest
+import torch
+
+from tianshou.algorithm import DQN, PPO, ICMOnPolicyWrapper
+from tianshou.algorithm.algorithm_base import (
+    OffPolicyAlgorithm,
+    OffPolicyWrapperAlgorithm,
+    OnPolicyAlgorithm,
+    OnPolicyWrapperAlgorithm,
+    TrainingStats,
+)
+from tianshou.algorithm.modelfree.dqn import DiscreteQLearningPolicy
+from tianshou.algorithm.modelfree.reinforce import ProbabilisticActorPolicy
+from tianshou.algorithm.multiagent.marl import (
+    MultiAgentOffPolicyAlgorithm,
+    MultiAgentOnPolicyAlgorithm,
+)
+from tianshou.algorithm.optim import AdamOptimizerFactory, LRSchedulerFactoryLinear
+from tianshou.data import Batch, ReplayBuffer
+from tianshou.data.types import RolloutBatchProtocol
+from tianshou.utils.net.common import Net
+from tianshou.utils.net.discrete import DiscreteActor, DiscreteCritic, IntrinsicCuriosityModule
+from tianshou.utils.torch_utils import policy_within_training_step
+
+
+def scheduled_adam() -> AdamOptimizerFactory:
+    return AdamOptimizerFactory(lr=3e-4).with_lr_scheduler_factory(
+        LRSchedulerFactoryLinear(max_epochs=3, epoch_num_steps=1, collection_step_num_env_steps=1)
+    )
+
+
+def make_ppo() -> PPO:
+    net = Net(state_shape=1, hidden_sizes=[4])
+    policy = ProbabilisticActorPolicy(
+        actor=DiscreteActor(preprocess_net=net, action_shape=2),
+        dist_fn=torch.distributions.Categorical,
+        action_space=gym.spaces.Discrete(2),
+        action_scaling=False,
+    )
+    return PPO(policy=policy, critic=DiscreteCritic(preprocess_net=net), optim=scheduled_adam())
+
+
+def make_dqn() -> DQN:
+    policy = DiscreteQLearningPolicy(
+        model=Net(state_shape=1, action_shape=2), action_space=gym.spaces.Discrete(2)
+    )
+    return DQN(policy=policy, optim=scheduled_adam())
+
+
+def create_replay_buffer() -> ReplayBuffer:
+    buffer = ReplayBuffer(size=4)
+    for i in range(4):
+        buffer.add(
+            Batch(obs=[i], obs_next=[i + 1], act=i % 2, rew=1.0, terminated=i == 3, truncated=False)
+        )
+    return buffer
+
+
+class ScheduledOnPolicyWrapper(OnPolicyWrapperAlgorithm):
+    def __init__(self, wrapped_algorithm: OnPolicyAlgorithm) -> None:
+        super().__init__(wrapped_algorithm)
+        self.model = torch.nn.Linear(1, 1)
+        self.optim = self._create_optimizer(self.model, scheduled_adam())
+
+    def _wrapper_update_with_batch(
+        self,
+        batch: RolloutBatchProtocol,
+        batch_size: int | None,
+        repeat: int,
+        original_stats: TrainingStats,
+    ) -> TrainingStats:
+        self.optim.step(self.model(torch.ones(1, 1)).sum())
+        return original_stats
+
+
+class ScheduledOffPolicyWrapper(OffPolicyWrapperAlgorithm):
+    def __init__(self, wrapped_algorithm: OffPolicyAlgorithm) -> None:
+        super().__init__(wrapped_algorithm)
+        self.model = torch.nn.Linear(1, 1)
+        self.optim = self._create_optimizer(self.model, scheduled_adam())
+
+    def _wrapper_update_with_batch(
+        self, batch: RolloutBatchProtocol, original_stats: TrainingStats
+    ) -> TrainingStats:
+        self.optim.step(self.model(torch.ones(1, 1)).sum())
+        return original_stats
+
+
+@pytest.mark.parametrize("make_algorithm", [make_ppo, make_dqn])
+def test_nested_wrappers_step_all_lr_schedulers_once(
+    make_algorithm: Callable[[], PPO | DQN],
+) -> None:
+    base = make_algorithm()
+    buffer = create_replay_buffer()
+    outer: ScheduledOnPolicyWrapper | ScheduledOffPolicyWrapper
+    with policy_within_training_step(base.policy):
+        if isinstance(base, PPO):
+            outer = ScheduledOnPolicyWrapper(ScheduledOnPolicyWrapper(base))
+            outer.update(buffer, batch_size=2, repeat=1)
+        else:
+            outer = ScheduledOffPolicyWrapper(ScheduledOffPolicyWrapper(base))
+            outer.update(buffer, sample_size=0)
+
+    for owner in (base, outer.wrapped_algorithm, outer):
+        assert owner.lr_schedulers[0].optimizer.param_groups[0]["lr"] == pytest.approx(2e-4)
+
+
+def test_icm_without_scheduler_steps_ppo_lr_once_per_update() -> None:
+    ppo = make_ppo()
+    icm = ICMOnPolicyWrapper(
+        wrapped_algorithm=ppo,
+        model=IntrinsicCuriosityModule(
+            feature_net=torch.nn.Identity(), feature_dim=1, action_dim=2
+        ),
+        optim=AdamOptimizerFactory(),
+        lr_scale=1.0,
+        reward_scale=0.1,
+        forward_loss_weight=0.2,
+    )
+    optimizer = ppo.lr_schedulers[0].optimizer
+    minibatch_lrs: list[float] = []
+    optimizer.register_step_pre_hook(
+        lambda opt, *_: minibatch_lrs.append(opt.param_groups[0]["lr"])
+    )
+    with policy_within_training_step(icm.policy):
+        icm.update(create_replay_buffer(), batch_size=2, repeat=3)
+
+    assert minibatch_lrs == pytest.approx([3e-4] * 6)
+    assert optimizer.param_groups[0]["lr"] == pytest.approx(2e-4)
+
+
+@pytest.mark.parametrize("on_policy", [True, False], ids=["ppo", "dqn"])
+def test_multi_agent_steps_schedulers_once_per_updated_algorithm(on_policy: bool) -> None:
+    env = Mock(agents=["a", "b", "c"], agent_idx={"a": 0, "b": 1, "c": 2})
+    shared: ScheduledOnPolicyWrapper | ScheduledOffPolicyWrapper
+    marl: MultiAgentOnPolicyAlgorithm | MultiAgentOffPolicyAlgorithm
+    if on_policy:
+        shared = ScheduledOnPolicyWrapper(make_ppo())
+        marl = MultiAgentOnPolicyAlgorithm(algorithms=[shared, shared, make_ppo()], env=env)
+    else:
+        shared = ScheduledOffPolicyWrapper(make_dqn())
+        marl = MultiAgentOffPolicyAlgorithm(algorithms=[shared, shared, make_dqn()], env=env)
+
+    owners = (shared.wrapped_algorithm, shared, marl.get_algorithm("c"))
+    for active_agents, shared_lr, other_lr in [
+        (["a", "b"], 2e-4, 3e-4),
+        (["c"], 2e-4, 2e-4),
+        (["b", "c"], 1e-4, 1e-4),
+    ]:
+        buffer = ReplayBuffer(size=2 * len(active_agents))
+        for i, agent_id in enumerate(active_agents * 2):
+            obs = Batch(agent_id=agent_id, obs=[i])
+            buffer.add(
+                Batch(obs=obs, obs_next=obs, act=0, rew=[1.0] * 3, terminated=True, truncated=False)
+            )
+        with policy_within_training_step(marl.policy):
+            if isinstance(marl, MultiAgentOnPolicyAlgorithm):
+                marl.update(buffer, batch_size=2, repeat=2)
+            else:
+                marl.update(buffer, sample_size=0)
+
+        lrs = [owner.lr_schedulers[0].optimizer.param_groups[0]["lr"] for owner in owners]
+        assert lrs == pytest.approx([shared_lr, shared_lr, other_lr])
