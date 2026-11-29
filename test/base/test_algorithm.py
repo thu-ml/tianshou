@@ -1,4 +1,5 @@
 from collections.abc import Callable
+from unittest.mock import Mock
 
 import gymnasium as gym
 import pytest
@@ -14,6 +15,10 @@ from tianshou.algorithm.algorithm_base import (
 )
 from tianshou.algorithm.modelfree.dqn import DiscreteQLearningPolicy
 from tianshou.algorithm.modelfree.reinforce import ProbabilisticActorPolicy
+from tianshou.algorithm.multiagent.marl import (
+    MultiAgentOffPolicyAlgorithm,
+    MultiAgentOnPolicyAlgorithm,
+)
 from tianshou.algorithm.optim import AdamOptimizerFactory, LRSchedulerFactoryLinear
 from tianshou.data import Batch, ReplayBuffer
 from tianshou.data.types import RolloutBatchProtocol
@@ -126,3 +131,37 @@ def test_icm_without_scheduler_steps_ppo_lr_once_per_update() -> None:
 
     assert minibatch_lrs == pytest.approx([3e-4] * 6)
     assert optimizer.param_groups[0]["lr"] == pytest.approx(2e-4)
+
+
+@pytest.mark.parametrize("on_policy", [True, False], ids=["ppo", "dqn"])
+def test_multi_agent_steps_schedulers_once_per_updated_algorithm(on_policy: bool) -> None:
+    env = Mock(agents=["a", "b", "c"], agent_idx={"a": 0, "b": 1, "c": 2})
+    shared: ScheduledOnPolicyWrapper | ScheduledOffPolicyWrapper
+    marl: MultiAgentOnPolicyAlgorithm | MultiAgentOffPolicyAlgorithm
+    if on_policy:
+        shared = ScheduledOnPolicyWrapper(make_ppo())
+        marl = MultiAgentOnPolicyAlgorithm(algorithms=[shared, shared, make_ppo()], env=env)
+    else:
+        shared = ScheduledOffPolicyWrapper(make_dqn())
+        marl = MultiAgentOffPolicyAlgorithm(algorithms=[shared, shared, make_dqn()], env=env)
+
+    owners = (shared.wrapped_algorithm, shared, marl.get_algorithm("c"))
+    for active_agents, shared_lr, other_lr in [
+        (["a", "b"], 2e-4, 3e-4),
+        (["c"], 2e-4, 2e-4),
+        (["b", "c"], 1e-4, 1e-4),
+    ]:
+        buffer = ReplayBuffer(size=2 * len(active_agents))
+        for i, agent_id in enumerate(active_agents * 2):
+            obs = Batch(agent_id=agent_id, obs=[i])
+            buffer.add(
+                Batch(obs=obs, obs_next=obs, act=0, rew=[1.0] * 3, terminated=True, truncated=False)
+            )
+        with policy_within_training_step(marl.policy):
+            if isinstance(marl, MultiAgentOnPolicyAlgorithm):
+                marl.update(buffer, batch_size=2, repeat=2)
+            else:
+                marl.update(buffer, sample_size=0)
+
+        lrs = [owner.lr_schedulers[0].optimizer.param_groups[0]["lr"] for owner in owners]
+        assert lrs == pytest.approx([shared_lr, shared_lr, other_lr])

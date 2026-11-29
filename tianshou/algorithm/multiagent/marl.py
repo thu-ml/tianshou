@@ -250,7 +250,7 @@ class MARLDispatcher(Generic[TAlgorithm]):
         batch: MAPRolloutBatchProtocol,
         algorithm_update_with_batch_fn: Callable[[TAlgorithm, RolloutBatchProtocol], TrainingStats],
     ) -> MapTrainingStats:
-        """Dispatch the respective subset of the batch data to each algorithm.
+        """Update each agent with data, then step each updated algorithm's LR schedulers once.
 
         :param batch: must map agent_ids to rollout batches
         :param algorithm_update_with_batch_fn: a function that performs the algorithm-specific
@@ -260,8 +260,11 @@ class MARLDispatcher(Generic[TAlgorithm]):
         for agent_id, algorithm in self.algorithms.items():
             data = batch[agent_id]
             if len(data.get_keys()) != 0:
-                train_stats = algorithm_update_with_batch_fn(algorithm, data)
-                agent_id_to_stats[agent_id] = train_stats
+                agent_id_to_stats[agent_id] = algorithm_update_with_batch_fn(algorithm, data)
+
+        # Several agent IDs can share the same algorithm.
+        for algorithm in dict.fromkeys(self.algorithms[agent_id] for agent_id in agent_id_to_stats):
+            algorithm._step_lr_schedulers()
         return MapTrainingStats(agent_id_to_stats)
 
 
