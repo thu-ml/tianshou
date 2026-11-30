@@ -1082,7 +1082,7 @@ class Batch(BatchProtocol):
                     and stacked.dtype == object
                     and all(map(_is_number, stacked.flat))
                 ):
-                    padded[...] = 0
+                    padded[:] = 0
                 for i, row in zip(column, stacked, strict=True):
                     padded[i] = row
                 result[key] = padded
