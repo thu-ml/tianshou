@@ -34,7 +34,10 @@
     algorithm instance, its schedulers advance once per `update()`.
   * Allow `MultiAgentPolicy` inference with unmasked observations when `obs_next` is absent.
 * `data.batch`:
-  * `Batch`: Warn on implicit zero-fill when stacking batches with mismatched keys, and preserve empty dicts instead of silently dropping them #1296
+  * `Batch.stack` and `stack_` keep empty rows aligned with observations (#1089).
+    Populated values determine each field's shape and dtype. Missing numeric and tensor
+    entries use zero, and other missing entries use `None`. A padded zero is
+    indistinguishable from a real zero. `stack_` writes back after all fields succeed.
   * Allow `Batch.cat` and `Batch.cat_` to concatenate non-leaf PyTorch tensors while preserving gradients.
 * Clear stale sampling priorities when resetting `PrioritizedReplayBuffer` and `PrioritizedVectorReplayBuffer`.
 * `data.collector`:
