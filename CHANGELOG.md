@@ -1,8 +1,62 @@
 # Unreleased
 
-**New features:**
-* `env`:
-  * Add `EnvPoolVectorEnv` wrapper for proper envpool integration, replacing inline info-conversion hacks in `Collector` #1294
+**Enhancements:**
+* `VectorEnvNormObs` now accepts `clip_max` to bound normalized observations (default `10.0`).
+* `EnvPoolVectorEnv` adapts synchronous Gymnasium EnvPool environments to `BaseVectorEnv`.
+  Collectors, vector wrappers and the high-level factory now provide per-environment spaces and info (#1096).
+
+**Fixes:**
+* `algorithm`:
+  * On-policy and off-policy wrappers, including ICM, now step each layer's learning-rate
+    schedulers once per `update()`, even with nested wrappers.
+    If you used the workaround in [#1304](https://github.com/thu-ml/tianshou/issues/1304),
+    remove `algorithm.lr_schedulers.extend(algorithm.wrapped_algorithm.lr_schedulers)`
+    when upgrading. Keeping this line advances the wrapped algorithm's schedulers twice per update.
+  * `BDQN` now uses the configured `gamma` and averages branch values even for a single sample.
+    Truncated and unfinished transitions bootstrap when the next observation is available.
+    With `ignore_obs_next=True`, transitions without a successor use only the immediate reward.
+  * `C51` and `RainbowDQN`: Evaluate categorical probabilities and greedy actions at the
+    n-step successor used by the Bellman target, including shortened episode and replay-buffer boundaries.
+  * Fix continuous `CQL` to sample uniformly in the critic's action space and pool all
+    importance-weighted action samples per state in the conservative loss.
+  * Default `target_update_freq` to `None` in discrete algorithms and high-level Q-learning
+    parameters. DQN variants, `DiscreteCQL` and `DiscreteCRR` resolve it to 0 (no target network).
+  * Fix `DiscreteBCQ` training with `target_update_freq=0`. An unspecified interval uses
+    the policy's interval, or 8000 gradient steps if both are unspecified.
+* `utils.MovAvg`: Exclude NaNs as well as infinities from moving-average statistics for Python, NumPy and PyTorch inputs.
+* `RunningMeanStd` now squares the initial `std` to obtain the variance.
+  If you previously passed a variance `v`, use `std=np.sqrt(v)`.
+  The first `update()` replaces the initial estimates. Objects saved after an update
+  already contain a variance and can be restored directly.
+* `RunningMeanStd.norm()` now clips normalized values to zero when `clip_max=0`.
+  If you used `0` to disable clipping, set `clip_max=None` in your configuration and saved `obs_rms` objects.
+* `algorithm.multiagent`:
+  * Multi-agent training now steps learning-rate schedulers only for agents updated in the
+    current batch, including their wrapped algorithms. When several agent IDs use the same
+    algorithm instance, its schedulers advance once per `update()`.
+  * Allow `MultiAgentPolicy` inference with unmasked observations when `obs_next` is absent.
+* `data.batch`:
+  * `Batch.stack` and `stack_` keep empty rows aligned with observations (#1089).
+    Populated values determine each field's shape and dtype. Gaps in numeric and tensor
+    columns use zero. Other gaps use `None`. A padded zero is indistinguishable from a
+    real zero. Tensors stacked alongside an explicit `None` retain their gradients through
+    shallow copies and subsequent stacks. `stack_` writes back after all fields succeed.
+  * Allow `Batch.cat` and `Batch.cat_` to concatenate non-leaf PyTorch tensors while preserving gradients.
+* Clear stale sampling priorities when resetting `PrioritizedReplayBuffer` and `PrioritizedVectorReplayBuffer`.
+* `data.collector`:
+  * Fix `EpisodeRolloutHookMerged` rejecting non-overlapping hook output keys as duplicates.
+* `ShmemVectorEnv` and `SubprocVectorEnv(share_memory=True)` now preserve earlier observations
+  across steps and resets, including nested arrays and arrays of different shapes across workers (#1281).
+* Atari and VizDoom examples now preserve the observation channel when `frames_stack=1`,
+  fixing training and replay buffer export (#1006).
+* Atari image wrappers retain concrete observation dtypes on NumPy 2.5 and return
+  scaled frames as `float32`, matching their observation space.
+
+**Documentation:**
+* Clarify how TD3 and TD3+BC use `policy_noise` and `noise_clip` for target policy smoothing
+  and how collectors apply exploration noise (#1301).
+* Correct the constructor parameter descriptions for `ContinuousDeterministicPolicy`, `FQF` and `CQL`.
+* Render benchmark results with an interactive Altair chart that works offline (#1136).
 
 # Release 2.0.1 (2026-04-02)
 

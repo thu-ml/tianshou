@@ -79,21 +79,12 @@ log = logging.getLogger(__name__)
 
 
 def _is_batch_set(obj: Any) -> bool:
-    # Batch set is a list/tuple of dict/Batch objects,
-    # or 1-D np.ndarray with object type,
-    # where each element is a dict/Batch object
-    if isinstance(obj, np.ndarray):  # most often case
-        # "for element in obj" will just unpack the first dimension,
-        # but obj.tolist() will flatten ndarray of objects
-        # so do not use obj.tolist()
-        if obj.shape == ():
+    if isinstance(obj, np.ndarray):
+        if obj.ndim != 1 or obj.dtype != object:
             return False
-        return obj.dtype == object and all(isinstance(element, dict | Batch) for element in obj)
-    return (
-        isinstance(obj, list | tuple)
-        and len(obj) > 0
-        and all(isinstance(element, dict | Batch) for element in obj)
-    )
+    elif not isinstance(obj, list | tuple):
+        return False
+    return len(obj) > 0 and all(isinstance(element, dict | Batch) for element in obj)
 
 
 def _is_scalar(value: Any) -> bool:
@@ -118,30 +109,58 @@ def _is_number(value: Any) -> bool:
 
 
 def _to_array_with_correct_type(obj: Any) -> np.ndarray:
-    if isinstance(obj, np.ndarray) and issubclass(obj.dtype.type, np.bool_ | np.number):
-        return obj  # most often case
-    # convert the value to np.ndarray
-    # convert to object obj type if neither bool nor number
-    # raises an exception if array's elements are tensors themselves
     try:
         obj_array = np.asanyarray(obj)
     except ValueError:
         obj_array = np.asanyarray(obj, dtype=object)
-    if not issubclass(obj_array.dtype.type, np.bool_ | np.number):
-        obj_array = obj_array.astype(object)
-    if obj_array.dtype == object:
-        # scalar ndarray with object obj type is very annoying
-        # a=np.array([np.array({}, dtype=object), np.array({}, dtype=object)])
-        # a is not array([{}, {}], dtype=object), and a[0]={} results in
-        # something very strange:
-        # array([{}, array({}, dtype=object)], dtype=object)
-        if not obj_array.shape:
-            obj_array = obj_array.item(0)
-        elif all(isinstance(arr, np.ndarray) for arr in obj_array.reshape(-1)):
-            return obj_array  # various length, np.array([[1], [2, 3], [4, 5, 6]])
-        elif any(isinstance(arr, torch.Tensor) for arr in obj_array.reshape(-1)):
-            raise ValueError("Numpy arrays of tensors are not supported yet.")
+    if issubclass(obj_array.dtype.type, np.bool_ | np.number):
+        return obj_array
+    obj_array = obj_array.astype(object)
+    if obj_array.ndim == 0:
+        return obj_array.item()
+    # Stacked object arrays can hold tensors. Validate only raw sequences here.
+    if not isinstance(obj, np.ndarray) and any(isinstance(v, torch.Tensor) for v in obj_array.flat):
+        raise ValueError("Cannot convert a heterogeneous sequence of tensors to an array.")
     return obj_array
+
+
+def _stack_values(values: list[Any], axis: int) -> TArr:
+    """Combine the populated rows of a leaf field before filling gaps."""
+    if all(isinstance(value, torch.Tensor) for value in values):
+        return torch.stack(values, axis)
+    if any(value is None for value in values) and (
+        axis == 0 or (axis == -1 and all(np.ndim(value) == 0 for value in values))
+    ):
+        # Keep optional tensors on their device and unwrap NumPy scalars.
+        return np.fromiter(
+            (v.item() if isinstance(v, np.ndarray) and v.ndim == 0 else v for v in values),
+            dtype=object,
+            count=len(values),
+        )
+    object_ndim = max(
+        (v.ndim for v in values if isinstance(v, np.ndarray) and v.dtype == object),
+        default=0,
+    )
+    arrays = []
+    for value in values:
+        if object_ndim and isinstance(value, torch.Tensor):
+            # Match an optional column's batch axes with tensor views on the same device.
+            shape = value.shape[:object_ndim]
+            cells = value.flatten(0, len(shape) - 1).unbind() if shape else (value,)
+            arrays.append(np.fromiter(cells, dtype=object, count=len(cells)).reshape(shape))
+        else:
+            arrays.append(np.asanyarray(value))
+    if axis == 0 and len({array.shape for array in arrays}) > 1:
+        warnings.warn("Stacking arrays with different shapes as a 1-D object array.")
+        return np.fromiter(values, dtype=object, count=len(values))
+
+    dtypes = {array.dtype for array in arrays}
+    numeric = all(issubclass(dt.type, np.bool_ | np.number) for dt in dtypes)
+    dtype = np.result_type(*dtypes) if numeric else np.dtype(object)
+    # Signed and unsigned integers can promote to float64 and round distinct IDs.
+    if dtype.kind == "f" and all(dt.kind in "biu" for dt in dtypes):
+        dtype = np.dtype(object)
+    return np.stack(arrays, axis, dtype=dtype)
 
 
 def create_value(
@@ -427,15 +446,18 @@ class BatchProtocol(Protocol):
         raise ProtocolCalledException
 
     def stack_(self, batches: Sequence[dict | Self], axis: int = 0) -> None:
-        """Stack a list of Batch object into current batch."""
+        """Stack in place, including this batch as the first row if it contains keys."""
         raise ProtocolCalledException
 
     @staticmethod
     def stack(batches: Sequence[dict | TBatch], axis: int = 0) -> TBatch:
-        """Stack a list of Batch object into a single new batch.
+        """Stack batches along a new axis.
 
-        For keys that are not shared across all batches, batches that do not
-        have these keys will be padded by zeros. E.g.
+        Empty rows keep their positions. If every row is empty, the result is an
+        empty batch. Populated values determine each field's shape and dtype.
+        An explicit ``None`` is a value. Absent keys in numeric and tensor fields
+        use zero, and other absent keys use ``None``. A padded zero is
+        indistinguishable from a real zero.
         ::
 
             >>> a = Batch(a=np.zeros([4, 4]), common=Batch(c=np.zeros([4, 5])))
@@ -976,61 +998,33 @@ class Batch(BatchProtocol):
     def cat_(self, batches: BatchProtocol | Sequence[dict | BatchProtocol]) -> None:
         if isinstance(batches, Batch | dict):
             batches = [batches]
-        # check input format
         batch_list = []
-
-        original_keys_only_batch = None
-        """A batch with all values removed, just keys left. Can be considered a sort of schema.
-        Will be either the schema of self, or of the first non-empty batch in the sequence.
-        """
-        if len(self) > 0:
-            original_keys_only_batch = self.apply_values_transform(lambda x: None)
-            original_keys_only_batch.replace_empty_batches_by_none()
-
+        expected_structure = _key_structure(self) if len(self) else None
         for batch in batches:
             if isinstance(batch, dict):
                 batch = Batch(batch)
             if not isinstance(batch, Batch):
                 raise ValueError(f"Cannot concatenate {type(batch)} in Batch.cat_")
-            if len(batch.get_keys()) == 0:
+            if not batch.get_keys():
                 continue
-            if original_keys_only_batch is None:
-                original_keys_only_batch = batch.apply_values_transform(lambda x: None)
-                original_keys_only_batch.replace_empty_batches_by_none()
-                batch_list.append(batch)
-                continue
-
-            cur_keys_only_batch = batch.apply_values_transform(lambda x: None)
-            cur_keys_only_batch.replace_empty_batches_by_none()
-            if original_keys_only_batch != cur_keys_only_batch:
+            structure = _key_structure(batch)
+            if expected_structure is None:
+                expected_structure = structure
+            elif structure != expected_structure:
                 raise ValueError(
-                    f"Batch.cat_ only supports concatenation of batches with the same structure but got "
-                    f"structures: \n{original_keys_only_batch}\n   and\n{cur_keys_only_batch}.",
+                    "Batch.cat_ only supports concatenation of batches with the same structure "
+                    f"but got {expected_structure} and {structure}.",
                 )
             batch_list.append(batch)
-        if len(batch_list) == 0:
+        if not batch_list:
             return
-
-        batches = batch_list
-
-        # TODO: lot's of the remaining logic is devoted to filling up remaining keys with zeros
-        #   this should be removed, and also the check above should be extended to nested keys
+        if self.get_keys():
+            batch_list.insert(0, self)
         try:
-            # len(batch) here means batch is a nested empty batch
-            # like Batch(a=Batch), and we have to treat it as length zero and
-            # keep it.
-            lens = [0 if len(batch) == 0 else len(batch) for batch in batches]
-        except TypeError as exception:
-            raise ValueError(
-                "Batch.cat_ meets an exception. Maybe because there is any "
-                f"scalar in {batches} but Batch.cat_ does not support the "
-                "concatenation of scalar.",
-            ) from exception
-        if len(self.get_keys()) != 0:
-            batches = [self, *list(batches)]
-            # len of zero means that that item is Batch() and should be ignored
-            lens = [0 if len(self) == 0 else len(self), *lens]
-        self.__cat(batches, lens)
+            lens = [len(batch) for batch in batch_list]
+        except TypeError as exc:
+            raise ValueError("Batch.cat_ does not support concatenating scalar values.") from exc
+        self.__cat(batch_list, lens)
 
     @staticmethod
     def cat(batches: Sequence[dict | TBatch]) -> TBatch:
@@ -1039,81 +1033,56 @@ class Batch(BatchProtocol):
         return batch  # type: ignore
 
     def stack_(self, batches: Sequence[dict | BatchProtocol], axis: int = 0) -> None:
-        # check input format
-        batch_list = []
-        for batch in batches:
-            if isinstance(batch, dict):
-                if len(batch) > 0:
-                    batch_list.append(Batch(batch))
-            elif isinstance(batch, Batch):
-                if len(batch.get_keys()) != 0:
-                    batch_list.append(batch)
-            else:
-                raise ValueError(f"Cannot concatenate {type(batch)} in Batch.stack_")
-        if len(batch_list) == 0:
+        if len(batches) == 0:
             return
-        batches = batch_list
-        if len(self.get_keys()) != 0:
+        if self.get_keys():
             batches = [self, *batches]
-        # collect non-empty keys
-        keys_map = [
-            {
-                batch_key
-                for batch_key, obj in batch.items()
-                if not (isinstance(obj, Batch) and len(obj.get_keys()) == 0)
-            }
-            for batch in batches
-        ]
-        keys_shared = set.intersection(*keys_map)
-        values_shared = [[batch[key] for batch in batches] for key in keys_shared]
-        for shared_key, value in zip(keys_shared, values_shared, strict=True):
-            # second often
-            if all(isinstance(element, torch.Tensor) for element in value):
-                self.__dict__[shared_key] = torch.stack(value, axis)
-            # third often
-            elif all(isinstance(element, Batch | dict) for element in value):
-                self.__dict__[shared_key] = Batch.stack(value, axis)
-            else:  # most often case is np.ndarray
-                try:
-                    self.__dict__[shared_key] = _to_array_with_correct_type(np.stack(value, axis))
-                except ValueError:
-                    warnings.warn(
-                        "You are using tensors with different shape,"
-                        " fallback to dtype=object by default.",
-                    )
-                    self.__dict__[shared_key] = np.array(value, dtype=object)
-        # all the keys
-        keys_total = set.union(*[set(batch.keys()) for batch in batches])
-        # keys that are reserved in all batches
-        keys_reserve = set.difference(keys_total, set.union(*keys_map))
-        # keys that are either partial or reserved
-        keys_reserve_or_partial = set.difference(keys_total, keys_shared)
-        # keys that occur only in some batches, but not all
-        keys_partial = keys_reserve_or_partial.difference(keys_reserve)
-        if keys_partial and axis != 0:
-            raise ValueError(
-                f"Stack of Batch with non-shared keys {keys_partial} is only "
-                f"supported with axis=0, but got axis={axis}!",
-            )
-        for key in keys_reserve:
-            # reserved keys
-            self.__dict__[key] = Batch()
-        for key in keys_partial:
-            for i, batch in enumerate(batches):
-                if key not in batch.__dict__:
-                    continue
-                value = batch.get(key)
-                # TODO: fix code/annotations s.t. the ignores can be removed
+        row_count = len(batches)
+
+        columns: dict[str, dict[int, Any]] = {}
+        for i, batch in enumerate(batches):
+            if isinstance(batch, dict):
+                batch = Batch(batch)
+            elif not isinstance(batch, Batch):
+                raise ValueError(f"Cannot stack {type(batch)} in Batch.stack_")
+            for key, value in batch.items():
+                column = columns.setdefault(key, {})
+                # An empty nested Batch reserves the key without supplying a value.
+                if not isinstance(value, Batch) or value.get_keys():
+                    column[i] = value
+
+        result: dict[str, Any] = {}
+        for key, column in columns.items():
+            if not column:
+                result[key] = Batch()
+                continue
+            partial = len(column) < row_count
+            if partial and axis != 0:
+                raise ValueError(f"Non-shared key {key!r} requires axis=0, got axis={axis}.")
+
+            values = list(column.values())
+            if _is_batch_set(values):
+                if partial:
+                    values = [column.get(i, {}) for i in range(row_count)]
+                result[key] = Batch.stack(values, axis)
+                continue
+
+            stacked = _stack_values(values, axis)
+            if partial:
+                padded = create_value(stacked, row_count, stack=False)
+                # Exact integers can use object storage and still need numeric padding.
                 if (
-                    isinstance(value, Batch)  # type: ignore
-                    and len(value.get_keys()) == 0  # type: ignore
+                    isinstance(stacked, np.ndarray)
+                    and stacked.dtype == object
+                    and all(map(_is_number, stacked.flat))
                 ):
-                    continue  # type: ignore
-                try:
-                    self.__dict__[key][i] = value
-                except KeyError:
-                    self.__dict__[key] = create_value(value, len(batches))
-                    self.__dict__[key][i] = value
+                    padded[:] = 0
+                for i, row in zip(column, stacked, strict=True):
+                    padded[i] = row
+                result[key] = padded
+            else:
+                result[key] = stacked
+        self.__dict__.update(result)
 
     @staticmethod
     def stack(batches: Sequence[dict | TBatch], axis: int = 0) -> TBatch:
@@ -1350,6 +1319,14 @@ class Batch(BatchProtocol):
             if isinstance(val, Distribution):
                 result[key] = dist_to_atleast_2d(val)
         return result
+
+
+def _key_structure(batch: Batch) -> dict[str, Any]:
+    """Collect nested keys without copying values. Empty batches can stand in for leaves."""
+    return {
+        key: _key_structure(value) if isinstance(value, Batch) and value.get_keys() else None
+        for key, value in batch.items()
+    }
 
 
 def _apply_batch_values_func_recursively(

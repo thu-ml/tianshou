@@ -5,7 +5,6 @@ import warnings
 from collections import deque
 from typing import Any, SupportsFloat
 
-import cv2
 import gymnasium as gym
 import numpy as np
 from gymnasium import Env
@@ -40,18 +39,11 @@ def _parse_reset_result(reset_result: tuple) -> tuple[tuple, dict, bool]:
 
 
 def get_space_dtype(obs_space: gym.spaces.Box) -> type[np.floating] | type[np.integer]:
-    """TODO."""
-    obs_space_dtype: type[np.integer] | type[np.floating]
-    if np.issubdtype(obs_space.dtype, np.integer):
-        obs_space_dtype = np.integer
-    elif np.issubdtype(obs_space.dtype, np.floating):
-        obs_space_dtype = np.floating
-    else:
-        raise TypeError(
-            f"Unsupported observation space dtype: {obs_space.dtype}. "
-            f"This might be a bug in tianshou or gymnasium, please report it!",
-        )
-    return obs_space_dtype
+    """Return the concrete numeric scalar type of the observation space."""
+    dtype = obs_space.dtype
+    if dtype is None or not issubclass(dtype.type, (np.integer, np.floating)):
+        raise TypeError(f"Unsupported observation space dtype: {dtype}")
+    return dtype.type
 
 
 class NoopResetEnv(gym.Wrapper):
@@ -231,6 +223,8 @@ class WarpFrame(gym.ObservationWrapper):
 
     def observation(self, frame: np.ndarray) -> np.ndarray:
         """Returns the current observation from a frame."""
+        import cv2
+
         frame = cv2.cvtColor(frame, cv2.COLOR_RGB2GRAY)
         return cv2.resize(frame, (self.size, self.size), interpolation=cv2.INTER_AREA)
 
@@ -257,7 +251,7 @@ class ScaledFloatFrame(gym.ObservationWrapper):
         )
 
     def observation(self, observation: np.ndarray) -> np.ndarray:
-        return (observation - self.bias) / self.scale
+        return np.divide(observation - self.bias, self.scale, dtype=self.observation_space.dtype)
 
 
 class ClipRewardEnv(gym.RewardWrapper):
@@ -386,6 +380,19 @@ def wrap_deepmind(
     if frame_stack:
         wrapped_env = FrameStack(wrapped_env, frame_stack)
     return wrapped_env
+
+
+def frame_stack_buffer_options(frame_stack: int) -> dict[str, int | bool]:
+    """Store one frame per transition in the Atari and VizDoom examples.
+
+    Only use ``save_only_last_obs`` when sampling will rebuild the frame axis.
+    With ``stack_num=1`` the buffer returns observations as stored.
+    """
+    return {
+        "ignore_obs_next": True,
+        "save_only_last_obs": frame_stack > 1,
+        "stack_num": frame_stack,
+    }
 
 
 def make_atari_env(
