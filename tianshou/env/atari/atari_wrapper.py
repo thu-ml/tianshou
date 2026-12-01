@@ -5,7 +5,6 @@ import warnings
 from collections import deque
 from typing import Any, SupportsFloat
 
-import cv2
 import gymnasium as gym
 import numpy as np
 from gymnasium import Env
@@ -231,6 +230,8 @@ class WarpFrame(gym.ObservationWrapper):
 
     def observation(self, frame: np.ndarray) -> np.ndarray:
         """Returns the current observation from a frame."""
+        import cv2
+
         frame = cv2.cvtColor(frame, cv2.COLOR_RGB2GRAY)
         return cv2.resize(frame, (self.size, self.size), interpolation=cv2.INTER_AREA)
 
@@ -386,6 +387,19 @@ def wrap_deepmind(
     if frame_stack:
         wrapped_env = FrameStack(wrapped_env, frame_stack)
     return wrapped_env
+
+
+def frame_stack_buffer_options(frame_stack: int) -> dict[str, int | bool]:
+    """Store one frame per transition in the Atari and VizDoom examples.
+
+    Only use ``save_only_last_obs`` when sampling will rebuild the frame axis.
+    With ``stack_num=1`` the buffer returns observations as stored.
+    """
+    return {
+        "ignore_obs_next": True,
+        "save_only_last_obs": frame_stack > 1,
+        "stack_num": frame_stack,
+    }
 
 
 def make_atari_env(

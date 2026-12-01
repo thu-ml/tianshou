@@ -1,11 +1,17 @@
 import argparse
 import os
+from pathlib import Path
+from typing import Any
+from unittest.mock import Mock
 
 import gymnasium as gym
 import numpy as np
+import pytest
 import torch
+from torch.optim.optimizer import register_optimizer_step_post_hook
 from torch.utils.tensorboard import SummaryWriter
 
+from examples.atari import atari_ppo
 from test.determinism_test import AlgorithmDeterminismTest
 from tianshou.algorithm import PPO
 from tianshou.algorithm.algorithm_base import Algorithm
@@ -13,6 +19,7 @@ from tianshou.algorithm.modelfree.reinforce import DiscreteActorPolicy
 from tianshou.algorithm.optim import AdamOptimizerFactory
 from tianshou.data import Collector, CollectStats, VectorReplayBuffer
 from tianshou.env import DummyVectorEnv
+from tianshou.env.atari.atari_wrapper import FrameStack
 from tianshou.trainer import OnPolicyTrainerParams
 from tianshou.utils import TensorboardLogger
 from tianshou.utils.net.common import (
@@ -171,3 +178,54 @@ def test_ppo(args: argparse.Namespace = get_args(), enable_assertions: bool = Tr
 def test_ppo_determinism() -> None:
     main_fn = lambda args: test_ppo(args, enable_assertions=False)
     AlgorithmDeterminismTest("discrete_ppo", main_fn, get_args()).run()
+
+
+@pytest.mark.parametrize("frames_stack", [1, 4])
+def test_atari_ppo_replay(
+    frames_stack: int, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class FrameEnv(gym.Env):
+        spec = gym.envs.registration.EnvSpec("Frame-v0")
+        action_space = gym.spaces.Discrete(2)
+        observation_space = gym.spaces.Box(0, 255, (84, 84), dtype=np.uint8)
+
+        def reset(self, **kwargs: Any) -> tuple[np.ndarray, dict]:
+            self.index = 0
+            return np.zeros((84, 84), dtype=np.uint8), {}
+
+        def step(self, action: int) -> tuple[np.ndarray, float, bool, bool, dict]:
+            self.index += 1
+            frame = np.full((84, 84), self.index, dtype=np.uint8)
+            return frame, 1.0, self.index == 4, False, {}
+
+    def make_envs(*args: Any, frame_stack: int, **kwargs: Any) -> tuple:
+        make_env = lambda: FrameStack(FrameEnv(), frame_stack)
+        return make_env(), DummyVectorEnv([make_env]), DummyVectorEnv([make_env])
+
+    monkeypatch.setattr(atari_ppo, "make_atari_env", make_envs)
+    replay_path = str(tmp_path / "rollout.hdf5")
+    optimizer_step = Mock()
+    with register_optimizer_step_post_hook(optimizer_step):
+        atari_ppo.main(
+            frames_stack=frames_stack,
+            device="cpu",
+            num_training_envs=1,
+            num_test_envs=1,
+            epoch=1,
+            epoch_num_steps=2,
+            collection_step_num_env_steps=2,
+            update_step_num_repetitions=1,
+            batch_size=2,
+            hidden_size=8,
+            buffer_size=4,
+            persistence_base_dir=str(tmp_path),
+            save_buffer_name=replay_path,
+        )
+    optimizer_step.assert_called()
+
+    replay = VectorReplayBuffer.load_hdf5(replay_path)
+    assert replay.obs.size == 4 * 84 * 84  # One stored frame per transition
+    batch = replay[:]
+    assert batch.obs.shape == batch.obs_next.shape == (4, frames_stack, 84, 84)
+    np.testing.assert_array_equal(batch.obs[-1, :, 0, 0], np.arange(4)[-frames_stack:])
+    np.testing.assert_array_equal(batch.obs_next[:-1], batch.obs[1:])
