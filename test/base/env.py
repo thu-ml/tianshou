@@ -17,15 +17,15 @@ class MockEnvPool:
         self.is_async = is_async
         self.steps = np.zeros(4, dtype=np.int32)
         self.action_space = Discrete(2)
-        self.observation_space = Box(0, 4, shape=(2,), dtype=np.int32)
+        self.observation_space = Dict({"state": Box(0, 4, shape=(2,), dtype=np.int32)})
         self.closed = False
 
-    def _observe(self, ids: np.ndarray) -> tuple[np.ndarray, dict]:
+    def _observe(self, ids: np.ndarray) -> tuple[dict, dict]:
         steps = self.steps[ids]
         info = {"env_id": ids, "episode": {"stats": {"step": steps}}}
-        return np.stack((ids, steps), axis=1), info
+        return {"state": np.stack((ids, steps), axis=1)}, info
 
-    def reset(self, env_id: np.ndarray | None = None) -> tuple[np.ndarray, dict]:
+    def reset(self, env_id: np.ndarray | None = None) -> tuple[dict, dict]:
         if env_id is None:
             env_id = np.arange(len(self.steps))
         assert env_id.ndim == 1

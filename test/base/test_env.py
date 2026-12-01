@@ -407,51 +407,46 @@ def test_gym_wrappers() -> None:
         assert truncated
 
 
-# TODO: old gym envs are no longer supported! Replace by Ant-v4 and fix assoticiated tests
 @pytest.mark.skipif(envpool is None, reason="EnvPool doesn't support this platform")
 def test_venv_wrapper_envpool() -> None:
-    raw = EnvPoolVectorEnv(envpool.make_gymnasium("Ant-v3", num_envs=4))
-    train = VectorEnvNormObs(envpool.make_gymnasium("Ant-v3", num_envs=4))
-    test = VectorEnvNormObs(envpool.make_gymnasium("Ant-v3", num_envs=4), update_obs_rms=False)
+    task, seed = "Ant-v3", 42
+    raw = EnvPoolVectorEnv(envpool.make_gymnasium(task, num_envs=4, seed=seed))
+    pool = EnvPoolFactory().create_venv(
+        task, 4, EnvMode.TRAINING, seed, {"gym_reset_return_info": True}
+    )
+    train = VectorEnvNormObs(pool)
+    assert train.venv is pool
+    test = VectorEnvNormObs(
+        envpool.make_gymnasium(task, num_envs=4, seed=seed), update_obs_rms=False
+    )
     test.set_obs_rms(train.get_obs_rms())
     actions = [np.array([space.sample() for space in raw.action_space]) for _ in range(30)]
     run_align_norm_obs(raw, train, test, actions)
 
-
-@pytest.mark.skipif(envpool is None, reason="EnvPool doesn't support this platform")
-def test_venv_wrapper_envpool_gym_reset_return_info() -> None:
-    pool = EnvPoolFactory().create_venv(
-        "Ant-v3",
-        4,
-        EnvMode.TRAINING,
-        42,
-        {"gym_reset_return_info": True},
-    )
-    env = VectorEnvNormObs(pool)
-    assert env.venv is pool
-    obs, info = env.reset()
+    obs, info = train.reset()
     assert obs.shape[0] == 4
     assert [d["env_id"] for d in info] == [0, 1, 2, 3]
-    obs, info = env.reset(1)
+    obs, info = train.reset(1)
     assert obs.shape[0] == 1
     assert [d["env_id"] for d in info] == [1]
-    env.close()
+    for env in (raw, train, test):
+        env.close()
 
 
 def test_envpool_subsets() -> None:
     env = EnvPoolVectorEnv(MockEnvPool())
     obs, _ = env.reset()
     assert env.observation_space[0].contains(obs[0])
-    obs, rew, _, _, info = env.step(np.array([1, 0]), id=[3, 1])
-    np.testing.assert_array_equal(obs, [[3, 1], [1, 1]])
+    obs, rew, _, _, info = env.step([1, 0], id=[3, 1])
+    np.testing.assert_array_equal([o["state"] for o in obs], [[3, 1], [1, 1]])
     np.testing.assert_array_equal(rew, [1, 0])
     assert [d["env_id"] for d in info] == [3, 1]
 
     obs, info = env.reset(1)
-    np.testing.assert_array_equal(obs, [[1, 0]])
+    np.testing.assert_array_equal([o["state"] for o in obs], [[1, 0]])
     assert info[0]["episode"]["stats"]["step"] == 0
     obs, _, _, _, info = env.step(np.array([1, 0]), id=[1, 3])
-    np.testing.assert_array_equal(obs, [[1, 1], [3, 2]])
+    np.testing.assert_array_equal([o["state"] for o in obs], [[1, 1], [3, 2]])
     assert [d["episode"]["stats"]["step"] for d in info] == [1, 2]
 
 

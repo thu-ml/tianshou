@@ -1,3 +1,4 @@
+import weakref
 from collections.abc import Callable, Sequence
 from typing import Any, cast
 
@@ -926,9 +927,13 @@ def test_collector_with_atari_setting() -> None:
 
 
 @pytest.mark.skipif(envpool is None, reason="EnvPool doesn't support this platform")
-def test_collector_envpool_gym_reset_return_info() -> None:
-    envs = envpool.make_gymnasium("Pendulum-v1", num_envs=4, gym_reset_return_info=True)
-    policy = MaxActionPolicy(action_shape=(len(envs), 1))
+@pytest.mark.parametrize("task", ["Pendulum-v1", "MiniGrid-Empty-5x5-v0"])
+def test_collector_envpool_gym_reset_return_info(task: str) -> None:
+    envs = envpool.make_gymnasium(task, num_envs=4, gym_reset_return_info=True)
+    policy = MaxActionPolicy(
+        action_space=envs.action_space,
+        action_shape=(len(envs), *envs.action_space.shape),
+    )
 
     c0 = Collector[CollectStats](
         policy,
@@ -938,9 +943,8 @@ def test_collector_envpool_gym_reset_return_info() -> None:
     )
     c0.reset()
     c0.collect(n_step=8)
-    env_ids = np.zeros(len(envs) * 10)
-    env_ids[[0, 1, 10, 11, 20, 21, 30, 31]] = [0, 0, 1, 1, 2, 2, 3, 3]
-    assert np.allclose(c0.buffer.info["env_id"], env_ids)
+    c0.close()
+    np.testing.assert_array_equal(c0.buffer[:]["info"].env_id, np.repeat(np.arange(4), 2))
 
 
 @pytest.mark.parametrize("wrapped", [False, True])
@@ -957,10 +961,14 @@ def test_collector_envpool_trajectories(wrapped: bool) -> None:
     # Workers 0 and 2 finish first, so only workers 1 and 3 take the second step.
     result = collector.collect(n_episode=4, random=True, reset_before_collect=True)
     assert result.n_collected_episodes == 4
+    backend = weakref.ref(pool)
+    del env, pool
+    collector.close()
+    assert backend() is None
     for i, length in enumerate([1, 2, 1, 2]):
         batch = buffer.buffers[i][:]
-        np.testing.assert_array_equal(batch.obs, [[i, t] for t in range(length)])
-        np.testing.assert_array_equal(batch.obs_next, [[i, t + 1] for t in range(length)])
+        np.testing.assert_array_equal(batch.obs.state, [[i, t] for t in range(length)])
+        np.testing.assert_array_equal(batch.obs_next.state, [[i, t + 1] for t in range(length)])
         np.testing.assert_array_equal(batch.info.env_id, [i] * length)
         np.testing.assert_array_equal(batch.info.episode.stats.step, np.arange(1, length + 1))
 

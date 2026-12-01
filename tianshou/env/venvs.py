@@ -488,8 +488,8 @@ def _is_envpool_env(env: Any) -> bool:
 class EnvPoolVectorEnv(BaseVectorEnv):
     """Adapt a synchronous Gymnasium EnvPool to Tianshou's vector environment API.
 
-    EnvPool owns the workers and returns a tree of batched info arrays.
-    Each Tianshou info dict describes one worker, in the order requested.
+    EnvPool owns the workers. Batched observation and info dictionaries
+    are split into one dictionary per worker, in the order requested.
     Seed the pool when creating it with ``envpool.make_gymnasium``.
     """
 
@@ -516,7 +516,11 @@ class EnvPoolVectorEnv(BaseVectorEnv):
         return np.ascontiguousarray(ids, dtype=np.int32)
 
     @staticmethod
-    def _split_info(info: dict, ids: np.ndarray) -> np.ndarray:
+    def _unbatch_obs_info(
+        obs: np.ndarray | dict,
+        info: dict,
+        ids: np.ndarray,
+    ) -> tuple[np.ndarray, np.ndarray]:
         if not np.array_equal(info["env_id"], ids):
             raise ValueError("EnvPool returned environment IDs in an unexpected order.")
 
@@ -526,7 +530,12 @@ class EnvPoolVectorEnv(BaseVectorEnv):
                 for key, value in values.items()
             }
 
-        return np.array([row(info, i) for i in range(len(ids))])
+        def rows(values: dict) -> np.ndarray:
+            return np.array([row(values, i) for i in range(len(ids))])
+
+        if isinstance(obs, dict):
+            obs = rows(obs)
+        return obs, rows(info)
 
     def reset(
         self,
@@ -535,11 +544,11 @@ class EnvPoolVectorEnv(BaseVectorEnv):
     ) -> tuple[np.ndarray, np.ndarray]:
         ids = self._wrap_id(env_id)
         obs, info = self._env.reset(env_id=ids, **kwargs)
-        return obs, self._split_info(info, ids)
+        return self._unbatch_obs_info(obs, info, ids)
 
     def step(
         self,
-        action: np.ndarray | torch.Tensor | None,
+        action: np.ndarray | torch.Tensor | list | None,
         id: int | list[int] | np.ndarray | None = None,
     ) -> gym_new_venv_step_type:
         ids = self._wrap_id(id)
@@ -547,8 +556,9 @@ class EnvPoolVectorEnv(BaseVectorEnv):
             raise ValueError("Expected one action per selected environment.")
         if isinstance(action, torch.Tensor):
             action = action.detach().cpu().numpy()
-        obs, rew, terminated, truncated, info = self._env.step(action, env_id=ids)
-        return obs, rew, terminated, truncated, self._split_info(info, ids)
+        obs, rew, terminated, truncated, info = self._env.step(np.asarray(action), env_id=ids)
+        obs, info = self._unbatch_obs_info(obs, info, ids)
+        return obs, rew, terminated, truncated, info
 
     def seed(self, seed: int | list[int] | None = None) -> list[list[int] | None]:
         self._assert_is_not_closed()
@@ -567,6 +577,8 @@ class EnvPoolVectorEnv(BaseVectorEnv):
             if hasattr(self._env, "close"):
                 self._env.close()
             self.is_closed = True
+            # EnvPool joins its native workers only when the pool is destroyed.
+            self._env = None
 
     def get_env_attr(
         self,
