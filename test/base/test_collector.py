@@ -927,7 +927,7 @@ def test_collector_with_atari_setting() -> None:
 
 
 @pytest.mark.skipif(envpool is None, reason="EnvPool doesn't support this platform")
-@pytest.mark.parametrize("task", ["Pendulum-v1", "MiniGrid-Empty-5x5-v0"])
+@pytest.mark.parametrize("task", ["Pendulum-v1", "CartpoleBalance-v1"])
 def test_collector_envpool_gym_reset_return_info(task: str) -> None:
     envs = envpool.make_gymnasium(task, num_envs=4, gym_reset_return_info=True)
     policy = MaxActionPolicy(
