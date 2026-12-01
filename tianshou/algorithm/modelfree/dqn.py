@@ -357,8 +357,9 @@ class DQN(
             target_q = result.logits
         if self.is_double:
             return target_q[np.arange(len(result.act)), result.act]
-        # Nature DQN, over estimate
-        return target_q.max(dim=1)[0]
+        # Nature DQN, over estimate; infeasible actions in obs_next must not be bootstrapped from
+        mask = getattr(obs_next_batch.obs, "mask", None)
+        return self.policy.compute_q_value(target_q, mask).max(dim=1)[0]
 
     def _update_with_batch(
         self,
@@ -374,9 +375,12 @@ class DQN(
         if self.huber_loss_delta is not None:
             y = q.reshape(-1, 1)
             t = returns.reshape(-1, 1)
-            loss = torch.nn.functional.huber_loss(
-                y, t, delta=self.huber_loss_delta, reduction="mean"
-            )
+            loss = (
+                torch.nn.functional.huber_loss(
+                    y, t, delta=self.huber_loss_delta, reduction="none"
+                ).flatten()
+                * weight
+            ).mean()
         else:
             loss = (td_error.pow(2) * weight).mean()
 

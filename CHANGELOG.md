@@ -13,6 +13,9 @@
   * `BDQN` now uses the configured `gamma` and averages branch values even for a single sample.
     Truncated and unfinished transitions bootstrap when the next observation is available.
     With `ignore_obs_next=True`, transitions without a successor use only the immediate reward.
+  * `DQN`: With `huber_loss_delta` set, the loss now applies prioritized-replay importance weights,
+    as the MSE loss does. With `is_double=False`, the target no longer bootstraps from actions
+    masked out in `obs_next.mask`.
   * `C51` and `RainbowDQN`: Evaluate categorical probabilities and greedy actions at the
     n-step successor used by the Bellman target, including shortened episode and replay-buffer boundaries.
   * Fix continuous `CQL` to sample uniformly in the critic's action space and pool all
