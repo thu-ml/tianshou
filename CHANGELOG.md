@@ -35,9 +35,10 @@
   * Allow `MultiAgentPolicy` inference with unmasked observations when `obs_next` is absent.
 * `data.batch`:
   * `Batch.stack` and `stack_` keep empty rows aligned with observations (#1089).
-    Populated values determine each field's shape and dtype. Missing numeric and tensor
-    entries use zero, and other missing entries use `None`. A padded zero is
-    indistinguishable from a real zero. `stack_` writes back after all fields succeed.
+    Populated values determine each field's shape and dtype. Gaps in numeric and tensor
+    columns use zero. Other gaps use `None`. A padded zero is indistinguishable from a
+    real zero. Tensors stacked alongside an explicit `None` retain their gradients through
+    shallow copies and subsequent stacks. `stack_` writes back after all fields succeed.
   * Allow `Batch.cat` and `Batch.cat_` to concatenate non-leaf PyTorch tensors while preserving gradients.
 * Clear stale sampling priorities when resetting `PrioritizedReplayBuffer` and `PrioritizedVectorReplayBuffer`.
 * `data.collector`:

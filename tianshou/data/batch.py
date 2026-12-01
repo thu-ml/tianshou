@@ -79,21 +79,12 @@ log = logging.getLogger(__name__)
 
 
 def _is_batch_set(obj: Any) -> bool:
-    # Batch set is a list/tuple of dict/Batch objects,
-    # or 1-D np.ndarray with object type,
-    # where each element is a dict/Batch object
-    if isinstance(obj, np.ndarray):  # most often case
-        # "for element in obj" will just unpack the first dimension,
-        # but obj.tolist() will flatten ndarray of objects
-        # so do not use obj.tolist()
-        if obj.shape == ():
+    if isinstance(obj, np.ndarray):
+        if obj.ndim != 1 or obj.dtype != object:
             return False
-        return obj.dtype == object and all(isinstance(element, dict | Batch) for element in obj)
-    return (
-        isinstance(obj, list | tuple)
-        and len(obj) > 0
-        and all(isinstance(element, dict | Batch) for element in obj)
-    )
+    elif not isinstance(obj, list | tuple):
+        return False
+    return len(obj) > 0 and all(isinstance(element, dict | Batch) for element in obj)
 
 
 def _is_scalar(value: Any) -> bool:
@@ -118,29 +109,18 @@ def _is_number(value: Any) -> bool:
 
 
 def _to_array_with_correct_type(obj: Any) -> np.ndarray:
-    if isinstance(obj, np.ndarray) and issubclass(obj.dtype.type, np.bool_ | np.number):
-        return obj  # most often case
-    # convert the value to np.ndarray
-    # convert to object obj type if neither bool nor number
-    # raises an exception if array's elements are tensors themselves
     try:
         obj_array = np.asanyarray(obj)
     except ValueError:
         obj_array = np.asanyarray(obj, dtype=object)
-    if not issubclass(obj_array.dtype.type, np.bool_ | np.number):
-        obj_array = obj_array.astype(object)
-    if obj_array.dtype == object:
-        # scalar ndarray with object obj type is very annoying
-        # a=np.array([np.array({}, dtype=object), np.array({}, dtype=object)])
-        # a is not array([{}, {}], dtype=object), and a[0]={} results in
-        # something very strange:
-        # array([{}, array({}, dtype=object)], dtype=object)
-        if not obj_array.shape:
-            obj_array = obj_array.item(0)
-        elif all(isinstance(arr, np.ndarray) for arr in obj_array.reshape(-1)):
-            return obj_array  # various length, np.array([[1], [2, 3], [4, 5, 6]])
-        elif any(isinstance(arr, torch.Tensor) for arr in obj_array.reshape(-1)):
-            raise ValueError("Numpy arrays of tensors are not supported yet.")
+    if issubclass(obj_array.dtype.type, np.bool_ | np.number):
+        return obj_array
+    obj_array = obj_array.astype(object)
+    if obj_array.ndim == 0:
+        return obj_array.item()
+    # Stacked object arrays can hold tensors. Validate only raw sequences here.
+    if not isinstance(obj, np.ndarray) and any(isinstance(v, torch.Tensor) for v in obj_array.flat):
+        raise ValueError("Cannot convert a heterogeneous sequence of tensors to an array.")
     return obj_array
 
 
@@ -148,14 +128,28 @@ def _stack_values(values: list[Any], axis: int) -> TArr:
     """Combine the populated rows of a leaf field before filling gaps."""
     if all(isinstance(value, torch.Tensor) for value in values):
         return torch.stack(values, axis)
-    if axis == 0 and any(value is None for value in values):
+    if any(value is None for value in values) and (
+        axis == 0 or (axis == -1 and all(np.ndim(value) == 0 for value in values))
+    ):
         # Keep optional tensors on their device and unwrap NumPy scalars.
         return np.fromiter(
             (v.item() if isinstance(v, np.ndarray) and v.ndim == 0 else v for v in values),
             dtype=object,
             count=len(values),
         )
-    arrays = [np.asanyarray(value) for value in values]
+    object_ndim = max(
+        (v.ndim for v in values if isinstance(v, np.ndarray) and v.dtype == object),
+        default=0,
+    )
+    arrays = []
+    for value in values:
+        if object_ndim and isinstance(value, torch.Tensor):
+            # Match an optional column's batch axes with tensor views on the same device.
+            shape = value.shape[:object_ndim]
+            cells = value.flatten(0, len(shape) - 1).unbind() if shape else (value,)
+            arrays.append(np.fromiter(cells, dtype=object, count=len(cells)).reshape(shape))
+        else:
+            arrays.append(np.asanyarray(value))
     if axis == 0 and len({array.shape for array in arrays}) > 1:
         warnings.warn("Stacking arrays with different shapes as a 1-D object array.")
         return np.fromiter(values, dtype=object, count=len(values))

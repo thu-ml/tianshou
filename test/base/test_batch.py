@@ -50,6 +50,8 @@ def test_batch() -> None:
         Batch(a=[np.zeros((3, 2)), np.zeros((3, 3))])
     with pytest.raises(TypeError):
         Batch(a=[torch.zeros((2, 3)), torch.zeros((3, 3))])
+    with pytest.raises(TypeError, match="heterogeneous"):
+        Batch(a=[torch.ones(2), None])
     assert torch.allclose(batch.a, torch.ones(2, 3))
     batch.cat_(batch)
     assert torch.allclose(batch.a, torch.ones(4, 3))
@@ -368,6 +370,7 @@ def test_stack_preserves_large_integer_ids() -> None:
     low, high = 2**63 - 1, 2**63
     batch = Batch([{"id": np.int64(low)}, {}, {"id": np.uint64(high)}])
     assert batch.id.tolist() == [low, 0, high]
+    assert copy.copy(batch[:0]).id.shape == (0,)
 
 
 def test_stack_in_place_includes_empty_rows() -> None:
@@ -378,11 +381,13 @@ def test_stack_in_place_includes_empty_rows() -> None:
     value = torch.tensor(2.5, requires_grad=True)
     batch = Batch(x=torch.tensor(1), y=1, optional=None)
     batch.stack_([{}, {"x": value, "y": None, "optional": value}])
+    batch = copy.copy(batch)
     assert batch.y.tolist() == [1, None, None]
-    assert batch.optional[2] is value
     torch.testing.assert_close(batch.x, torch.tensor([1, 0, 2.5]))
-    batch.x.sum().backward()
-    torch.testing.assert_close(value.grad, torch.ones_like(value))
+    columns = Batch.stack([Batch(x=batch.x), Batch(x=batch.optional)], axis=1)
+    assert columns.x[2, 1] is value
+    (columns.x[2, 0] + columns.x[2, 1]).backward()
+    torch.testing.assert_close(value.grad, torch.tensor(2.0))
 
 
 def test_stack_keeps_unequal_array_shapes() -> None:
