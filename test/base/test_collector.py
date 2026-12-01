@@ -7,7 +7,7 @@ import pytest
 import tqdm
 
 import tianshou.data.collector as collector_module
-from test.base.env import MoveToRightEnv, NXEnv
+from test.base.env import MockEnvPool, MoveToRightEnv, NXEnv
 from tianshou.algorithm.algorithm_base import Policy, episode_mc_return_to_go
 from tianshou.data import (
     AsyncCollector,
@@ -943,83 +943,26 @@ def test_collector_envpool_gym_reset_return_info() -> None:
     assert np.allclose(c0.buffer.info["env_id"], env_ids)
 
 
-class _MockEnvPoolEnv:
-    """Mock envpool env that returns dict-of-arrays info (envpool convention)."""
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_collector_envpool_trajectories(wrapped: bool) -> None:
+    pool = MockEnvPool()
+    env = EnvPoolVectorEnv(pool) if wrapped else pool
+    buffer = VectorReplayBuffer(total_size=20, buffer_num=4)
+    policy = MaxActionPolicy(action_space=pool.action_space)
+    collector = Collector[CollectStats](policy, env, buffer)  # type: ignore[arg-type]
+    if wrapped:
+        assert collector.env is env
+    assert collector.action_space[0] == pool.action_space
 
-    def __init__(self, num_envs: int = 4) -> None:
-        self._num_envs = num_envs
-        self._step_count = np.zeros(num_envs, dtype=np.int32)
-        self._max_steps = 5
-        self.action_space = gym.spaces.Discrete(2)
-        self.observation_space = gym.spaces.Box(low=0.0, high=1.0, shape=(3,))
-        self.config = {"num_envs": num_envs}
-
-    def __len__(self) -> int:
-        return self._num_envs
-
-    def reset(self, **kwargs: Any) -> tuple[np.ndarray, dict]:
-        if "env_id" in kwargs:
-            ids = np.atleast_1d(kwargs["env_id"])
-            self._step_count[ids] = 0
-            n = len(ids)
-        else:
-            self._step_count[:] = 0
-            n = self._num_envs
-        obs = np.random.rand(n, 3).astype(np.float32)
-        info: dict[str, Any] = {
-            "env_id": np.arange(n),
-            "elapsed_step": np.zeros(n, dtype=np.int32),
-        }
-        return obs, info
-
-    def step(
-        self,
-        action: np.ndarray,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, dict[str, Any]]:
-        n = len(action)
-        return self._make_step_result(n)
-
-    def send(self, action: np.ndarray, env_id: np.ndarray | None = None) -> None:
-        n = len(action) if env_id is None else len(env_id)
-        self._pending_n = n
-
-    def recv(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, dict[str, Any]]:
-        return self._make_step_result(self._pending_n)
-
-    def _make_step_result(
-        self,
-        n: int,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, dict[str, Any]]:
-        self._step_count[:n] += 1
-        obs = np.random.rand(n, 3).astype(np.float32)
-        rew = np.ones(n, dtype=np.float64)
-        terminated = self._step_count[:n] >= self._max_steps
-        truncated = np.zeros(n, dtype=bool)
-        info: dict[str, Any] = {
-            "env_id": np.arange(n),
-            "elapsed_step": self._step_count[:n].copy(),
-        }
-        return obs, rew, terminated, truncated, info
-
-    def close(self) -> None:
-        pass
-
-
-def test_collector_auto_wraps_envpool_env() -> None:
-    """Collector should auto-wrap envpool-like envs with EnvPoolVectorEnv."""
-    mock = _MockEnvPoolEnv(num_envs=2)
-    policy = MaxActionPolicy(action_space=mock.action_space)
-    collector = Collector[CollectStats](
-        policy,
-        mock,  # type: ignore[arg-type]
-        VectorReplayBuffer(total_size=20, buffer_num=2),
-    )
-    # Verify that the env was wrapped
-    assert isinstance(collector.env, EnvPoolVectorEnv)
-
-    collector.reset()
-    result = collector.collect(n_step=4)
-    assert result.n_collected_steps >= 4
+    # Workers 0 and 2 finish first, so only workers 1 and 3 take the second step.
+    result = collector.collect(n_episode=4, random=True, reset_before_collect=True)
+    assert result.n_collected_episodes == 4
+    for i, length in enumerate([1, 2, 1, 2]):
+        batch = buffer.buffers[i][:]
+        np.testing.assert_array_equal(batch.obs, [[i, t] for t in range(length)])
+        np.testing.assert_array_equal(batch.obs_next, [[i, t + 1] for t in range(length)])
+        np.testing.assert_array_equal(batch.info.env_id, [i] * length)
+        np.testing.assert_array_equal(batch.info.episode.stats.step, np.arange(1, length + 1))
 
 
 def test_collector_with_vector_env() -> None:

@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 from gymnasium.spaces.discrete import Discrete
 
-from test.base.env import MoveToRightEnv, NXEnv
+from test.base.env import MockEnvPool, MoveToRightEnv, NXEnv
 from tianshou.data import Batch
 from tianshou.env import (
     ContinuousToDiscrete,
@@ -23,6 +23,7 @@ from tianshou.env import (
 )
 from tianshou.env.gym_wrappers import TruncatedAsTerminated
 from tianshou.env.venvs import BaseVectorEnv
+from tianshou.highlevel.env import EnvMode, EnvPoolFactory
 from tianshou.utils import RunningMeanStd
 
 try:
@@ -310,50 +311,24 @@ def test_venv_wrapper_norm_obs_clip_max(
 
 
 def run_align_norm_obs(
-    raw_env: BaseVectorEnv | EnvPoolVectorEnv,
+    raw_env: BaseVectorEnv,
     train_env: VectorEnvNormObs,
     test_env: VectorEnvNormObs,
     action_list: list[np.ndarray],
 ) -> None:
-    def reset_result_to_obs(
-        reset_result: tuple[np.ndarray, dict | list[dict]],
-    ) -> np.ndarray:
-        """Extract observation from reset result (result is possibly a tuple containing info)."""
-        if isinstance(reset_result, tuple) and len(reset_result) == 2:
-            obs, _ = reset_result
-        else:
-            obs = reset_result  # type: ignore
-        return obs
+    def collect_obs(env: BaseVectorEnv) -> list[np.ndarray]:
+        observations = [env.reset()[0]]
+        for action in action_list:
+            obs, _, terminated, truncated, _ = env.step(action)
+            observations.append(obs)
+            done_ids = np.flatnonzero(terminated | truncated)
+            if done_ids.size:
+                observations.append(env.reset(done_ids)[0])
+        return observations
 
     eps = np.finfo(np.float32).eps.item()
-    raw_reset_result = raw_env.reset()
-    train_reset_result = train_env.reset()
-    initial_raw_obs = reset_result_to_obs(raw_reset_result)  # type: ignore
-    initial_train_obs = reset_result_to_obs(train_reset_result)  # type: ignore
-    raw_obs, train_obs = [initial_raw_obs], [initial_train_obs]
-    for action in action_list:
-        step_result = raw_env.step(action)
-        if len(step_result) == 5:
-            obs, rew, terminated, truncated, info = step_result
-            done = np.logical_or(terminated, truncated)
-        else:
-            obs, rew, done, info = step_result  # type: ignore
-        raw_obs.append(obs)
-        if np.any(done):
-            reset_result = raw_env.reset(np.where(done)[0])
-            obs = reset_result_to_obs(reset_result)  # type: ignore
-            raw_obs.append(obs)
-        step_result = train_env.step(action)
-        if len(step_result) == 5:
-            obs, rew, terminated, truncated, info = step_result
-            done = np.logical_or(terminated, truncated)
-        else:
-            obs, rew, done, info = step_result  # type: ignore
-        train_obs.append(obs)
-        if np.any(done):
-            reset_result = train_env.reset(np.where(done)[0])
-            obs = reset_result_to_obs(reset_result)  # type: ignore
-            train_obs.append(obs)
+    raw_obs = collect_obs(raw_env)
+    train_obs = collect_obs(train_env)
     ref_rms = RunningMeanStd()
     for ro, to in zip(raw_obs, train_obs, strict=True):
         ref_rms.update(ro)
@@ -363,21 +338,7 @@ def run_align_norm_obs(
     assert np.allclose(ref_rms.var, train_env.get_obs_rms().var)
     assert np.allclose(ref_rms.mean, test_env.get_obs_rms().mean)
     assert np.allclose(ref_rms.var, test_env.get_obs_rms().var)
-    reset_result = test_env.reset()
-    obs = reset_result_to_obs(reset_result)  # type: ignore
-    test_obs = [obs]
-    for action in action_list:
-        step_result = test_env.step(action)
-        if len(step_result) == 5:
-            obs, rew, terminated, truncated, info = step_result
-            done = np.logical_or(terminated, truncated)
-        else:
-            obs, rew, done, info = step_result  # type: ignore
-        test_obs.append(obs)
-        if np.any(done):
-            reset_result = test_env.reset(np.where(done)[0])
-            obs = reset_result_to_obs(reset_result)  # type: ignore
-            test_obs.append(obs)
+    test_obs = collect_obs(test_env)
     for ro, to in zip(raw_obs, test_obs, strict=True):
         no = (ro - ref_rms.mean) / np.sqrt(ref_rms.var + eps)
         assert np.allclose(no, to)
@@ -453,162 +414,70 @@ def test_venv_wrapper_envpool() -> None:
     train = VectorEnvNormObs(envpool.make_gymnasium("Ant-v3", num_envs=4))
     test = VectorEnvNormObs(envpool.make_gymnasium("Ant-v3", num_envs=4), update_obs_rms=False)
     test.set_obs_rms(train.get_obs_rms())
-    actions = [np.array([raw.action_space.sample() for _ in range(4)]) for i in range(30)]
+    actions = [np.array([space.sample() for space in raw.action_space]) for _ in range(30)]
     run_align_norm_obs(raw, train, test, actions)
 
 
 @pytest.mark.skipif(envpool is None, reason="EnvPool doesn't support this platform")
 def test_venv_wrapper_envpool_gym_reset_return_info() -> None:
-    num_envs = 4
-    env = VectorEnvNormObs(
-        envpool.make_gymnasium("Ant-v3", num_envs=num_envs, gym_reset_return_info=True),
+    pool = EnvPoolFactory().create_venv(
+        "Ant-v3",
+        4,
+        EnvMode.TRAINING,
+        42,
+        {"gym_reset_return_info": True},
     )
+    env = VectorEnvNormObs(pool)
+    assert env.venv is pool
     obs, info = env.reset()
-    assert obs.shape[0] == num_envs
-    # After wrapping with EnvPoolVectorEnv, info should be an array of dicts
-    assert isinstance(info, np.ndarray)
-    assert len(info) == num_envs
-    for _info in info:
-        assert isinstance(_info, dict)
-
-
-class _MockEnvPoolEnv:
-    """Mock that mimics the envpool gymnasium interface (dict-of-arrays info format)."""
-
-    def __init__(self, num_envs: int = 4, obs_dim: int = 3) -> None:
-        self._num_envs = num_envs
-        self._obs_dim = obs_dim
-        self.action_space = gym.spaces.Discrete(2)
-        self.observation_space = gym.spaces.Box(low=0.0, high=1.0, shape=(obs_dim,))
-        self.config = {"num_envs": num_envs}
-        self._closed = False
-
-    def __len__(self) -> int:
-        return self._num_envs
-
-    def reset(self, **kwargs: Any) -> tuple[np.ndarray, dict]:
-        n = self._num_envs
-        if "env_id" in kwargs:
-            n = len(np.atleast_1d(kwargs["env_id"]))
-        obs = np.random.rand(n, self._obs_dim).astype(np.float32)
-        # envpool returns info as dict-of-arrays
-        info: dict = {
-            "env_id": np.arange(n),
-            "elapsed_step": np.zeros(n, dtype=np.int32),
-        }
-        return obs, info
-
-    def step(
-        self,
-        action: np.ndarray,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, dict]:
-        n = len(action)
-        return self._make_step_result(n)
-
-    def send(self, action: np.ndarray, env_id: np.ndarray | None = None) -> None:
-        self._pending_n = len(action) if env_id is None else len(env_id)
-
-    def recv(self) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, dict]:
-        return self._make_step_result(self._pending_n)
-
-    def _make_step_result(
-        self,
-        n: int,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, dict]:
-        obs = np.random.rand(n, self._obs_dim).astype(np.float32)
-        rew = np.zeros(n)
-        terminated = np.zeros(n, dtype=bool)
-        truncated = np.zeros(n, dtype=bool)
-        # envpool returns info as dict-of-arrays
-        info: dict = {
-            "env_id": np.arange(n),
-            "elapsed_step": np.ones(n, dtype=np.int32),
-        }
-        return obs, rew, terminated, truncated, info
-
-    def close(self) -> None:
-        self._closed = True
-
-
-def test_envpool_vector_env_reset_converts_info_format() -> None:
-    """EnvPoolVectorEnv should convert dict-of-arrays info to array-of-dicts."""
-    mock = _MockEnvPoolEnv(num_envs=3, obs_dim=2)
-    env = EnvPoolVectorEnv(mock)
-
-    assert len(env) == 3
-
-    obs, info = env.reset()
-    assert obs.shape == (3, 2)
-    # info must be an array of dicts, not a dict of arrays
-    assert isinstance(info, np.ndarray)
-    assert len(info) == 3
-    for d in info:
-        assert isinstance(d, dict)
-        assert "env_id" in d
-        assert "elapsed_step" in d
-
-
-def test_envpool_vector_env_step_converts_info_format() -> None:
-    """EnvPoolVectorEnv.step should convert info and inject env_id."""
-    mock = _MockEnvPoolEnv(num_envs=4, obs_dim=5)
-    env = EnvPoolVectorEnv(mock)
-
-    action = np.array([0, 1, 0, 1])
-    obs, rew, terminated, truncated, info = env.step(action)
-
-    assert obs.shape == (4, 5)
-    assert len(info) == 4
-    for i, d in enumerate(info):
-        assert isinstance(d, dict)
-        # env_id should be injected by the wrapper
-        assert "env_id" in d
-        assert d["env_id"] == i
-
-
-def test_envpool_vector_env_step_with_subset_ids() -> None:
-    """EnvPoolVectorEnv.step with explicit id should set correct env_ids in info."""
-    mock = _MockEnvPoolEnv(num_envs=4, obs_dim=2)
-    env = EnvPoolVectorEnv(mock)
-
-    action = np.array([1, 0])
-    obs, rew, terminated, truncated, info = env.step(action, id=[1, 3])
-
-    # The env_id in info should match the requested ids
-    assert info[0]["env_id"] == 1
-    assert info[1]["env_id"] == 3
-
-
-def test_envpool_vector_env_partial_reset() -> None:
-    """EnvPoolVectorEnv.reset with env_id should pass it through to the underlying env."""
-    mock = _MockEnvPoolEnv(num_envs=4, obs_dim=3)
-    env = EnvPoolVectorEnv(mock)
-
-    obs, info = env.reset(env_id=[0, 2])
-    assert obs.shape[0] == 2
-    assert len(info) == 2
-
-
-def test_envpool_vector_env_close() -> None:
-    """EnvPoolVectorEnv.close should close the underlying env."""
-    mock = _MockEnvPoolEnv(num_envs=2)
-    env = EnvPoolVectorEnv(mock)
-
-    assert not env.is_closed
+    assert obs.shape[0] == 4
+    assert [d["env_id"] for d in info] == [0, 1, 2, 3]
+    obs, info = env.reset(1)
+    assert obs.shape[0] == 1
+    assert [d["env_id"] for d in info] == [1]
     env.close()
-    assert env.is_closed
-    assert mock._closed  # type: ignore[unreachable]
 
 
-def test_envpool_vector_env_seed() -> None:
-    """EnvPoolVectorEnv.seed should not raise."""
-    mock = _MockEnvPoolEnv(num_envs=3)
-    env = EnvPoolVectorEnv(mock)
+def test_envpool_subsets() -> None:
+    env = EnvPoolVectorEnv(MockEnvPool())
+    obs, _ = env.reset()
+    assert env.observation_space[0].contains(obs[0])
+    obs, rew, _, _, info = env.step(np.array([1, 0]), id=[3, 1])
+    np.testing.assert_array_equal(obs, [[3, 1], [1, 1]])
+    np.testing.assert_array_equal(rew, [1, 0])
+    assert [d["env_id"] for d in info] == [3, 1]
 
-    result = env.seed(42)
-    assert len(result) == 3
+    obs, info = env.reset(1)
+    np.testing.assert_array_equal(obs, [[1, 0]])
+    assert info[0]["episode"]["stats"]["step"] == 0
+    obs, _, _, _, info = env.step(np.array([1, 0]), id=[1, 3])
+    np.testing.assert_array_equal(obs, [[1, 1], [3, 2]])
+    assert [d["episode"]["stats"]["step"] for d in info] == [1, 2]
 
-    result = env.seed([1, 2, 3])
-    assert len(result) == 3
 
-    result = env.seed(None)
-    assert len(result) == 3
+def test_envpool_rejects_async_and_misordered_results(monkeypatch: pytest.MonkeyPatch) -> None:
+    with pytest.raises(ValueError, match="synchronous"):
+        EnvPoolVectorEnv(MockEnvPool(is_async=True))
+
+    pool = MockEnvPool()
+    env = EnvPoolVectorEnv(pool)
+    step = pool.step
+    monkeypatch.setattr(pool, "step", lambda action, env_id: step(action, env_id[::-1]))
+    with pytest.raises(ValueError, match="order"):
+        env.step(np.array([0, 1]), id=[1, 3])
+
+
+def test_envpool_shared_attributes() -> None:
+    pool = MockEnvPool()
+    env = EnvPoolVectorEnv(pool)
+    env.set_env_attr("level", 0)
+    with pytest.raises(NotImplementedError, match="shared"):
+        env.set_env_attr("level", 7, id=1)
+    with pytest.raises(ValueError, match="distinct"):
+        env.set_env_attr("level", 7, id=[0, 1, 2, 2])
+    assert env.get_env_attr("level") == [0, 0, 0, 0]
+    assert env.get_env_attr("level", id=1) == [0]
+    env.close()
+    assert pool.closed
+    with pytest.raises(AssertionError, match="close"):
+        env.reset()

@@ -9,6 +9,47 @@ import numpy as np
 from gymnasium.spaces import Box, Dict, Discrete, MultiDiscrete, Space, Tuple
 
 
+class MockEnvPool:
+    """Observations identify the worker and its step within the current episode."""
+
+    def __init__(self, is_async: bool = False) -> None:
+        self.config = {"num_envs": 4}
+        self.is_async = is_async
+        self.steps = np.zeros(4, dtype=np.int32)
+        self.action_space = Discrete(2)
+        self.observation_space = Box(0, 4, shape=(2,), dtype=np.int32)
+        self.closed = False
+
+    def _observe(self, ids: np.ndarray) -> tuple[np.ndarray, dict]:
+        steps = self.steps[ids]
+        info = {"env_id": ids, "episode": {"stats": {"step": steps}}}
+        return np.stack((ids, steps), axis=1), info
+
+    def reset(self, env_id: np.ndarray | None = None) -> tuple[np.ndarray, dict]:
+        if env_id is None:
+            env_id = np.arange(len(self.steps))
+        assert env_id.ndim == 1
+        self.steps[env_id] = 0
+        return self._observe(env_id)
+
+    def send(self, action: np.ndarray, env_id: np.ndarray) -> None:
+        self.ids = env_id
+        self.reward = action.astype(float)
+        self.steps[env_id] += 1
+
+    def recv(self) -> tuple:
+        obs, info = self._observe(self.ids)
+        terminated = self.steps[self.ids] == self.ids % 2 + 1
+        return obs, self.reward, terminated, np.zeros_like(terminated), info
+
+    def step(self, action: np.ndarray, env_id: np.ndarray) -> tuple:
+        self.send(action, env_id)
+        return self.recv()
+
+    def close(self) -> None:
+        self.closed = True
+
+
 class MoveToRightEnv(gym.Env):
     """A task for "going right". The task is to go right ``size`` steps.
 

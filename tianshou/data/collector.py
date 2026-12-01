@@ -344,12 +344,8 @@ class BaseCollector(Generic[TCollectStats], ABC):
             warnings.warn("Single environment detected, wrap to DummyVectorEnv.")
             # Unfortunately, mypy seems to ignore the isinstance in lambda, maybe a bug in mypy
             env = DummyVectorEnv([lambda: env])  # type: ignore
-        elif not isinstance(env, BaseVectorEnv) and _is_envpool_env(env):
-            # Wrap envpool environments that expose a config dict with
-            # "num_envs" and send/recv methods.  EnvPoolVectorEnv normalises
-            # the info format so that downstream code does not need
-            # special-casing.
-            env = EnvPoolVectorEnv(env)  # type: ignore[assignment]
+        elif _is_envpool_env(env):
+            env = EnvPoolVectorEnv(env)
 
         if buffer is None:
             buffer = VectorReplayBuffer(DEFAULT_BUFFER_MAXSIZE * len(env), len(env))
@@ -394,7 +390,7 @@ class BaseCollector(Generic[TCollectStats], ABC):
         return len(self.env)
 
     @property
-    def action_space(self) -> gym.spaces.Space:
+    def action_space(self) -> list[gym.spaces.Space]:
         return self._action_space
 
     def close(self) -> None:
@@ -438,9 +434,7 @@ class BaseCollector(Generic[TCollectStats], ABC):
         gym_reset_kwargs: dict[str, Any] | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         """Reset the environments and the initial obs, info, and hidden state of the collector."""
-        gym_reset_kwargs = gym_reset_kwargs or {}
-        obs_NO, info_N = self.env.reset(**gym_reset_kwargs)
-        return obs_NO, info_N
+        return self.env.reset(**(gym_reset_kwargs or {}))
 
     @abstractmethod
     def _collect(
@@ -706,13 +700,8 @@ class Collector(BaseCollector[TCollectStats], Generic[TCollectStats]):
     ) -> CollectActionBatchProtocol:
         """Returns the action, the normalized action, a "policy" entry, and the hidden state."""
         if random:
-            try:
-                act_normalized_RA = np.array(
-                    [self._action_space[i].sample() for i in ready_env_ids_R],
-                )
-            except TypeError:
-                act_normalized_RA = np.array([self._action_space.sample() for _ in ready_env_ids_R])
-            act_RA = self.policy.map_action_inverse(np.array(act_normalized_RA))
+            act_normalized_RA = np.array([self._action_space[i].sample() for i in ready_env_ids_R])
+            act_RA = self.policy.map_action_inverse(act_normalized_RA.copy())
             policy_R = Batch()
             hidden_state_RH = None
             # TODO: instead use a (uniform) Distribution instance that corresponds to sampling from action_space

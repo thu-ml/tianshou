@@ -472,150 +472,92 @@ class RayVectorEnv(BaseVectorEnv):
         super().__init__(env_fns, lambda env_fn: RayEnvWorker(env_fn), wait_num, timeout)
 
 
-def _dict_of_arrays_to_array_of_dicts(dict_of_arrays: dict) -> np.ndarray:
-    """Convert a dict of arrays (envpool format) to an array of dicts (tianshou format).
-
-    envpool returns info as ``{"key1": np.array([...]), "key2": np.array([...])}``
-    but tianshou expects ``np.array([{"key1": v1, "key2": v2}, ...])``.
-    """
-    if not dict_of_arrays:
-        return np.array([{} for _ in range(0)])
-
-    # Determine the batch size from the first array-valued entry
-    batch_size = None
-    for v in dict_of_arrays.values():
-        if isinstance(v, np.ndarray):
-            batch_size = len(v)
-            break
-    if batch_size is None:
-        # All values are scalars or non-arrays; wrap into a single-element array
-        return np.array([dict_of_arrays])
-
-    result = []
-    for i in range(batch_size):
-        d: dict = {}
-        for k, v in dict_of_arrays.items():
-            if isinstance(v, np.ndarray) and v.shape and len(v) == batch_size:
-                d[k] = v[i]
-            elif isinstance(v, dict):
-                # Nested dict of arrays
-                d[k] = {
-                    nk: nv[i]
-                    if isinstance(nv, np.ndarray) and nv.shape and len(nv) == batch_size
-                    else nv
-                    for nk, nv in v.items()
-                }
-            else:
-                d[k] = v
-        result.append(d)
-    return np.array(result)
-
-
 def _is_envpool_env(env: Any) -> bool:
-    """Check if *env* looks like an envpool vectorised environment.
-
-    envpool envs expose ``config["num_envs"]``, ``send``, and ``recv``
-    methods.  Checking these is more robust than ``hasattr(env, "__len__")``,
-    which would also match unrelated objects.
-    """
+    """Recognize a raw EnvPool without importing the optional dependency."""
+    if isinstance(env, BaseVectorEnv):
+        return False
+    config = getattr(env, "config", None)
     return (
-        hasattr(env, "config")
-        and isinstance(getattr(env, "config", None), dict)
-        and "num_envs" in env.config
-        and hasattr(env, "send")
-        and hasattr(env, "recv")
+        isinstance(config, dict)
+        and "num_envs" in config
+        and callable(getattr(env, "send", None))
+        and callable(getattr(env, "recv", None))
     )
 
 
-class EnvPoolVectorEnv:
-    """Wrapper that adapts an envpool environment to the :class:`BaseVectorEnv` interface.
+class EnvPoolVectorEnv(BaseVectorEnv):
+    """Adapt a synchronous Gymnasium EnvPool to Tianshou's vector environment API.
 
-    envpool environments are *not* instances of :class:`BaseVectorEnv`, yet they are
-    commonly passed directly to :class:`~tianshou.data.Collector`. This wrapper
-    bridges the gap by:
-
-    * Converting the ``info`` returned by ``reset()`` and ``step()`` from a
-      dict-of-arrays (envpool convention) to an array-of-dicts (tianshou convention).
-    * Injecting ``env_id`` into every per-env info dict returned by ``step()``.
-    * Making ``action_space`` indexable per environment.
-
-    Usage::
-
-        import envpool
-        raw = envpool.make_gymnasium("CartPole-v1", num_envs=4)
-        env = EnvPoolVectorEnv(raw)  # now compatible with Collector
+    EnvPool owns the workers and returns a tree of batched info arrays.
+    Each Tianshou info dict describes one worker, in the order requested.
+    Seed the pool when creating it with ``envpool.make_gymnasium``.
     """
 
     def __init__(self, env: Any) -> None:
+        if env.is_async:
+            raise ValueError("EnvPoolVectorEnv requires a synchronous EnvPool.")
         self._env = env
+        self.env_num = env.config["num_envs"]
         self.is_async = False
         self.is_closed = False
 
-    def __len__(self) -> int:
-        return self._env.config["num_envs"]
+    def _wrap_id(self, id: int | list[int] | np.ndarray | None = None) -> np.ndarray:
+        self._assert_is_not_closed()
+        if id is None:
+            return np.arange(self.env_num, dtype=np.int32)
+        # EnvPool's native reset and step require a batch even for a single worker.
+        ids = np.atleast_1d(id)
+        if ids.ndim != 1 or not ids.size or ids.dtype.kind not in "iu":
+            raise ValueError("Expected a non-empty batch of integer environment IDs.")
+        if ids.min() < 0 or ids.max() >= self.env_num:
+            raise IndexError("Environment ID out of range.")
+        if len(np.unique(ids)) != len(ids):
+            raise ValueError("Environment IDs must be distinct.")
+        return np.ascontiguousarray(ids, dtype=np.int32)
 
-    def __getattr__(self, key: str) -> Any:
-        """Proxy attribute access to the underlying envpool env."""
-        return getattr(self._env, key)
+    @staticmethod
+    def _split_info(info: dict, ids: np.ndarray) -> np.ndarray:
+        if not np.array_equal(info["env_id"], ids):
+            raise ValueError("EnvPool returned environment IDs in an unexpected order.")
 
-    # ------------------------------------------------------------------
-    # Core vectorized-env interface
-    # ------------------------------------------------------------------
+        def row(values: dict, i: int) -> dict:
+            return {
+                key: row(value, i) if isinstance(value, dict) else value[i]
+                for key, value in values.items()
+            }
+
+        return np.array([row(info, i) for i in range(len(ids))])
 
     def reset(
         self,
         env_id: int | list[int] | np.ndarray | None = None,
         **kwargs: Any,
     ) -> tuple[np.ndarray, np.ndarray]:
-        if env_id is not None:
-            # envpool supports partial reset via env_id kwarg
-            kwargs["env_id"] = np.asarray(env_id)
-        obs, info = self._env.reset(**kwargs)
-        if isinstance(info, dict):
-            info = _dict_of_arrays_to_array_of_dicts(info)
-        return obs, info
+        ids = self._wrap_id(env_id)
+        obs, info = self._env.reset(env_id=ids, **kwargs)
+        return obs, self._split_info(info, ids)
 
     def step(
         self,
         action: np.ndarray | torch.Tensor | None,
         id: int | list[int] | np.ndarray | None = None,
     ) -> gym_new_venv_step_type:
-        if action is None:
-            raise ValueError("action must be not-None for EnvPoolVectorEnv (non-async)")
-
-        if id is not None:
-            # Step only the specified environments via envpool's send/recv API.
-            env_id = np.asarray([id] if isinstance(id, int) else id)
-            self._env.send(action, env_id=env_id)
-            obs, rew, terminated, truncated, info = self._env.recv()
-        else:
-            obs, rew, terminated, truncated, info = self._env.step(action)
-
-        if isinstance(info, dict):
-            info = _dict_of_arrays_to_array_of_dicts(info)
-
-        # Inject env_id into each info dict, consistent with BaseVectorEnv.step
-        if id is not None:
-            ids: list[int] = [id] if isinstance(id, int) else list(id)
-        else:
-            ids = list(range(len(self)))
-        for i, env_id_val in enumerate(ids):
-            if i < len(info):
-                info[i]["env_id"] = env_id_val
-
-        return obs, rew, terminated, truncated, info
+        ids = self._wrap_id(id)
+        if action is None or len(action) != len(ids):
+            raise ValueError("Expected one action per selected environment.")
+        if isinstance(action, torch.Tensor):
+            action = action.detach().cpu().numpy()
+        obs, rew, terminated, truncated, info = self._env.step(action, env_id=ids)
+        return obs, rew, terminated, truncated, self._split_info(info, ids)
 
     def seed(self, seed: int | list[int] | None = None) -> list[list[int] | None]:
-        if hasattr(self._env, "seed"):
-            # envpool's seed interface differs; best-effort support
-            if isinstance(seed, int):
-                self._env.seed(seed)
-            elif isinstance(seed, list) and seed:
-                self._env.seed(seed[0])
-            return [None] * len(self)
-        return [None] * len(self)
+        self._assert_is_not_closed()
+        if seed is not None and hasattr(self._env, "seed"):
+            self._env.seed(seed)
+        return [None] * self.env_num
 
     def render(self, **kwargs: Any) -> list[Any]:
+        self._assert_is_not_closed()
         if hasattr(self._env, "render"):
             return [self._env.render(**kwargs)]
         return []
@@ -631,11 +573,8 @@ class EnvPoolVectorEnv:
         key: str,
         id: int | list[int] | np.ndarray | None = None,
     ) -> list[Any]:
-        val = getattr(self._env, key)
-        if id is None:
-            return [val] * len(self)
-        ids: list[int] = [id] if isinstance(id, int) else list(id)
-        return [val] * len(ids)
+        ids = self._wrap_id(id)
+        return [getattr(self._env, key)] * len(ids)
 
     def set_env_attr(
         self,
@@ -643,5 +582,6 @@ class EnvPoolVectorEnv:
         value: Any,
         id: int | list[int] | np.ndarray | None = None,
     ) -> None:
-        # envpool envs don't support per-env attribute setting
+        if len(self._wrap_id(id)) != self.env_num:
+            raise NotImplementedError("EnvPool attributes are shared by all environments.")
         setattr(self._env, key, value)
