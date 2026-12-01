@@ -19,7 +19,7 @@ from tianshou.algorithm.modelfree.reinforce import DiscreteActorPolicy
 from tianshou.algorithm.optim import AdamOptimizerFactory
 from tianshou.data import Collector, CollectStats, VectorReplayBuffer
 from tianshou.env import DummyVectorEnv
-from tianshou.env.atari.atari_wrapper import FrameStack
+from tianshou.env.atari.atari_wrapper import FrameStack, ScaledFloatFrame
 from tianshou.trainer import OnPolicyTrainerParams
 from tianshou.utils import TensorboardLogger
 from tianshou.utils.net.common import (
@@ -181,8 +181,9 @@ def test_ppo_determinism() -> None:
 
 
 @pytest.mark.parametrize("frames_stack", [1, 4])
+@pytest.mark.parametrize("scale_obs", [False, True])
 def test_atari_ppo_replay(
-    frames_stack: int, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    frames_stack: int, scale_obs: bool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     class FrameEnv(gym.Env):
         spec = gym.envs.registration.EnvSpec("Frame-v0")
@@ -198,9 +199,14 @@ def test_atari_ppo_replay(
             frame = np.full((84, 84), self.index, dtype=np.uint8)
             return frame, 1.0, self.index == 4, False, {}
 
-    def make_envs(*args: Any, frame_stack: int, **kwargs: Any) -> tuple:
-        make_env = lambda: FrameStack(FrameEnv(), frame_stack)
-        return make_env(), DummyVectorEnv([make_env]), DummyVectorEnv([make_env])
+    def make_envs(*args: Any, frame_stack: int, scale: bool) -> tuple:
+        def make_env() -> FrameStack:
+            env = FrameEnv()
+            return FrameStack(ScaledFloatFrame(env) if scale else env, frame_stack)
+
+        env = make_env()
+        assert env.reset()[0].dtype == env.observation_space.dtype
+        return env, DummyVectorEnv([make_env]), DummyVectorEnv([make_env])
 
     monkeypatch.setattr(atari_ppo, "make_atari_env", make_envs)
     replay_path = str(tmp_path / "rollout.hdf5")
@@ -208,6 +214,7 @@ def test_atari_ppo_replay(
     with register_optimizer_step_post_hook(optimizer_step):
         atari_ppo.main(
             frames_stack=frames_stack,
+            scale_obs=scale_obs,
             device="cpu",
             num_training_envs=1,
             num_test_envs=1,
@@ -228,5 +235,6 @@ def test_atari_ppo_replay(
     batch = replay[:]
     assert isinstance(batch.obs, np.ndarray) and isinstance(batch.obs_next, np.ndarray)
     assert batch.obs.shape == batch.obs_next.shape == (4, frames_stack, 84, 84)
-    np.testing.assert_array_equal(batch.obs[-1, :, 0, 0], np.arange(4)[-frames_stack:])
+    expected = np.arange(4)[-frames_stack:] / (255 if scale_obs else 1)
+    np.testing.assert_allclose(batch.obs[-1, :, 0, 0], expected)
     np.testing.assert_array_equal(batch.obs_next[:-1], batch.obs[1:])

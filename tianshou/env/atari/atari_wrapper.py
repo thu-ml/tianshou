@@ -39,18 +39,11 @@ def _parse_reset_result(reset_result: tuple) -> tuple[tuple, dict, bool]:
 
 
 def get_space_dtype(obs_space: gym.spaces.Box) -> type[np.floating] | type[np.integer]:
-    """TODO."""
-    obs_space_dtype: type[np.integer] | type[np.floating]
-    if np.issubdtype(obs_space.dtype, np.integer):
-        obs_space_dtype = np.integer
-    elif np.issubdtype(obs_space.dtype, np.floating):
-        obs_space_dtype = np.floating
-    else:
-        raise TypeError(
-            f"Unsupported observation space dtype: {obs_space.dtype}. "
-            f"This might be a bug in tianshou or gymnasium, please report it!",
-        )
-    return obs_space_dtype
+    """Return the concrete numeric scalar type of the observation space."""
+    dtype = obs_space.dtype
+    if dtype is None or not issubclass(dtype.type, (np.integer, np.floating)):
+        raise TypeError(f"Unsupported observation space dtype: {dtype}")
+    return dtype.type
 
 
 class NoopResetEnv(gym.Wrapper):
@@ -258,7 +251,7 @@ class ScaledFloatFrame(gym.ObservationWrapper):
         )
 
     def observation(self, observation: np.ndarray) -> np.ndarray:
-        return (observation - self.bias) / self.scale
+        return np.divide(observation - self.bias, self.scale, dtype=self.observation_space.dtype)
 
 
 class ClipRewardEnv(gym.RewardWrapper):

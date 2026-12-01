@@ -47,6 +47,8 @@
   across steps and resets, including nested arrays and arrays of different shapes across workers (#1281).
 * Atari and VizDoom examples now preserve the observation channel when `frames_stack=1`,
   fixing training and replay buffer export (#1006).
+* Atari image wrappers retain concrete observation dtypes on NumPy 2.5 and return
+  scaled frames as `float32`, matching their observation space.
 
 **Documentation:**
 * Clarify how TD3 and TD3+BC use `policy_noise` and `noise_clip` for target policy smoothing
