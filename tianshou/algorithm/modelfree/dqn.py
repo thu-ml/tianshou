@@ -144,11 +144,12 @@ class DiscreteQLearningPolicy(Policy, Generic[TModel]):
 
     def compute_q_value(self, logits: torch.Tensor, mask: np.ndarray | None) -> torch.Tensor:
         """Compute the q value based on the network's raw output and action mask."""
-        if mask is not None:
-            # the masked q value should be smaller than logits.min()
-            min_value = logits.min() - logits.max() - 1.0
-            logits = logits + to_torch_as(1 - mask, logits) * min_value
-        return logits
+        if mask is None:
+            return logits
+        unavailable = torch.as_tensor(mask == 0, device=logits.device)
+        dtype = logits.dtype
+        minimum = torch.finfo(dtype).min if dtype.is_floating_point else torch.iinfo(dtype).min
+        return logits.masked_fill(unavailable, minimum)
 
     def add_exploration_noise(
         self,
@@ -349,17 +350,18 @@ class DQN(
             obs=buffer[indices].obs_next,
             info=[None] * len(indices),
         )  # obs_next: s_{t+n}
-        result = self.policy(obs_next_batch)
-        if self.use_target_network:
-            # target_Q = Q_old(s_, argmax(Q_new(s_, *)))
+        # Only Double DQN selects the action with a separate online network.
+        result = self.policy(obs_next_batch, model=None if self.is_double else self.model_old)
+        target_q = result.logits
+        if self.is_double and self.use_target_network:
             target_q = self.policy(obs_next_batch, model=self.model_old).logits
-        else:
-            target_q = result.logits
-        if self.is_double:
-            return target_q[np.arange(len(result.act)), result.act]
-        # Nature DQN, over estimate; infeasible actions in obs_next must not be bootstrapped from
+        next_q = target_q[np.arange(len(indices)), result.act]
         mask = getattr(obs_next_batch.obs, "mask", None)
-        return self.policy.compute_q_value(target_q, mask).max(dim=1)[0]
+        if mask is not None:
+            # A fully masked successor has no bootstrap value, even if its logits are -inf.
+            has_action = torch.as_tensor(mask.any(-1), dtype=torch.bool, device=next_q.device)
+            next_q.masked_fill_(~has_action, 0.0)
+        return next_q
 
     def _update_with_batch(
         self,
@@ -373,16 +375,12 @@ class DQN(
         td_error = returns - q
 
         if self.huber_loss_delta is not None:
-            y = q.reshape(-1, 1)
-            t = returns.reshape(-1, 1)
-            loss = (
-                torch.nn.functional.huber_loss(
-                    y, t, delta=self.huber_loss_delta, reduction="none"
-                ).flatten()
-                * weight
-            ).mean()
+            per_sample_loss = torch.nn.functional.huber_loss(
+                q, returns, delta=self.huber_loss_delta, reduction="none"
+            )
         else:
-            loss = (td_error.pow(2) * weight).mean()
+            per_sample_loss = td_error.pow(2)
+        loss = (per_sample_loss * weight).mean()
 
         batch.weight = td_error  # prio-buffer
         self.optim.step(loss)
