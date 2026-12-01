@@ -50,6 +50,8 @@ def test_batch() -> None:
         Batch(a=[np.zeros((3, 2)), np.zeros((3, 3))])
     with pytest.raises(TypeError):
         Batch(a=[torch.zeros((2, 3)), torch.zeros((3, 3))])
+    with pytest.raises(TypeError, match="heterogeneous"):
+        Batch(a=[torch.ones(2), None])
     assert torch.allclose(batch.a, torch.ones(2, 3))
     batch.cat_(batch)
     assert torch.allclose(batch.a, torch.ones(4, 3))
@@ -342,7 +344,60 @@ def test_batch_cat_and_stack() -> None:
     with pytest.raises(ValueError):
         Batch.cat([b1, b2])
     with pytest.raises(ValueError):
-        Batch.stack([b1, b2], axis=1)
+        b1.stack_([b2], axis=1)
+    assert b1 == Batch(e=[4, 5], d=6)
+
+
+@pytest.mark.filterwarnings("error::UserWarning")
+def test_stack_aligns_sparse_info_with_observations() -> None:
+    batch = Batch(
+        obs=[10, 20, 30, 40, 50],
+        info=[
+            {},
+            {"tag": 1, "extra": {"id": "1"}},
+            Batch(),
+            {"tag": 2.5, "extra": {"id": 1, "a": 7}},
+            {},
+        ],
+    )
+    pairs = [(row.obs, row.info.tag) for row in batch]
+    assert pairs == [(10, 0), (20, 1), (30, 0), (40, 2.5), (50, 0)]
+    assert batch.info.extra.a.tolist() == [0, 0, 0, 7, 0]
+    assert batch.info.extra.id.tolist() == [None, "1", None, 1, None]
+
+
+def test_stack_preserves_large_integer_ids() -> None:
+    low, high = 2**63 - 1, 2**63
+    batch = Batch([{"id": np.int64(low)}, {}, {"id": np.uint64(high)}])
+    assert batch.id.tolist() == [low, 0, high]
+    assert copy.copy(batch[:0]).id.shape == (0,)
+
+
+def test_stack_in_place_includes_empty_rows() -> None:
+    batch = Batch(x=1)
+    batch.stack_([{}])
+    assert batch.x.tolist() == [1, 0]
+
+    value = torch.tensor(2.5, requires_grad=True)
+    batch = Batch(x=torch.tensor(1), y=1, optional=None)
+    batch.stack_([{}, {"x": value, "y": None, "optional": value}])
+    batch = copy.copy(batch)
+    assert batch.y.tolist() == [1, None, None]
+    torch.testing.assert_close(batch.x, torch.tensor([1, 0, 2.5]))
+    columns = Batch.stack([Batch(x=batch.x), Batch(x=batch.optional)], axis=1)
+    assert columns.x[2, 1] is value
+    (columns.x[2, 0] + columns.x[2, 1]).backward()
+    torch.testing.assert_close(value.grad, torch.tensor(2.0))
+
+
+def test_stack_keeps_unequal_array_shapes() -> None:
+    first = np.arange(6).reshape(3, 2)
+    last = np.arange(3).reshape(3, 1)
+    with pytest.warns(UserWarning, match="different shape"):
+        batch = Batch([{"x": first}, {}, {"x": last}])
+    np.testing.assert_equal(batch.x.tolist(), [first, None, last])
+    with pytest.raises(ValueError):
+        Batch.stack([{"x": first}, {"x": last}], axis=1)
 
 
 def test_utils_to_torch_numpy() -> None:
