@@ -1,4 +1,6 @@
+import warnings
 from collections.abc import Callable, Sequence
+from copy import deepcopy
 from typing import Any, Literal
 
 import gymnasium as gym
@@ -320,6 +322,15 @@ class BaseVectorEnv:
             np.stack(info_list),
         )
 
+    def _worker_seeds(self, seed: int | list[int] | None) -> Sequence[int | None]:
+        if seed is None:
+            return [None] * self.env_num
+        if isinstance(seed, int):
+            return range(seed, seed + self.env_num)
+        if len(seed) != self.env_num:
+            raise ValueError("Expected one seed per environment.")
+        return seed
+
     def seed(self, seed: int | list[int] | None = None) -> list[list[int] | None]:
         """Set the seed for all environments.
 
@@ -331,14 +342,7 @@ class BaseVectorEnv:
             which a reproducer pass to "seed".
         """
         self._assert_is_not_closed()
-        seed_list: list[None] | list[int]
-        if seed is None:
-            seed_list = [seed] * self.env_num
-        elif isinstance(seed, int):
-            seed_list = [seed + i for i in range(self.env_num)]
-        else:
-            seed_list = seed
-        return [w.seed(s) for w, s in zip(self.workers, seed_list, strict=True)]
+        return [w.seed(s) for w, s in zip(self.workers, self._worker_seeds(seed), strict=True)]
 
     def render(self, **kwargs: Any) -> list[Any]:
         """Render all of the environments."""
@@ -472,17 +476,25 @@ class RayVectorEnv(BaseVectorEnv):
         super().__init__(env_fns, lambda env_fn: RayEnvWorker(env_fn), wait_num, timeout)
 
 
-def _is_envpool_env(env: Any) -> bool:
-    """Recognize a raw EnvPool without importing the optional dependency."""
+def _as_vector_env(env: BaseVectorEnv | gym.Env) -> BaseVectorEnv:
     if isinstance(env, BaseVectorEnv):
-        return False
-    config = getattr(env, "config", None)
-    return (
-        isinstance(config, dict)
-        and "num_envs" in config
-        and callable(getattr(env, "send", None))
-        and callable(getattr(env, "recv", None))
-    )
+        return env
+    # Recognize a raw EnvPool without importing the optional dependency.
+    if hasattr(env, "all_env_ids") and hasattr(env, "is_async"):
+        return EnvPoolVectorEnv(env)
+    warnings.warn("Single environment detected, wrap to DummyVectorEnv.", stacklevel=2)
+    return DummyVectorEnv([lambda: env])
+
+
+def _unbatch(data: np.ndarray | dict, size: int) -> np.ndarray:
+    """Split a tree of batched arrays into one dictionary per environment."""
+    if not isinstance(data, dict):
+        return data
+    rows: list[dict] = [{} for _ in range(size)]
+    for key, column in data.items():
+        for row, value in zip(rows, _unbatch(column, size), strict=True):
+            row[key] = value
+    return np.array(rows)
 
 
 class EnvPoolVectorEnv(BaseVectorEnv):
@@ -490,21 +502,25 @@ class EnvPoolVectorEnv(BaseVectorEnv):
 
     EnvPool owns the workers. Batched observation and info dictionaries
     are split into one dictionary per worker, in the order requested.
-    Seed the pool when creating it with ``envpool.make_gymnasium``.
+    Set the simulation seed in ``envpool.make_gymnasium``. Each worker's action
+    sampler starts with that worker's seed and can be reseeded independently.
     """
 
     def __init__(self, env: Any) -> None:
         if env.is_async:
             raise ValueError("EnvPoolVectorEnv requires a synchronous EnvPool.")
         self._env = env
-        self.env_num = env.config["num_envs"]
+        config = env.config
+        self.env_num = config["num_envs"]
         self.is_async = False
         self.is_closed = False
+        self._action_spaces = [deepcopy(env.action_space) for _ in range(self.env_num)]
+        self.seed(config.get("env_seed") or config.get("seed"))
 
     def _wrap_id(self, id: int | list[int] | np.ndarray | None = None) -> np.ndarray:
         self._assert_is_not_closed()
         if id is None:
-            return np.arange(self.env_num, dtype=np.int32)
+            return self._env.all_env_ids
         # EnvPool's native reset and step require a batch even for a single worker.
         ids = np.atleast_1d(id)
         if ids.ndim != 1 or not ids.size or ids.dtype.kind not in "iu":
@@ -523,19 +539,7 @@ class EnvPoolVectorEnv(BaseVectorEnv):
     ) -> tuple[np.ndarray, np.ndarray]:
         if not np.array_equal(info["env_id"], ids):
             raise ValueError("EnvPool returned environment IDs in an unexpected order.")
-
-        def row(values: dict, i: int) -> dict:
-            return {
-                key: row(value, i) if isinstance(value, dict) else value[i]
-                for key, value in values.items()
-            }
-
-        def rows(values: dict) -> np.ndarray:
-            return np.array([row(values, i) for i in range(len(ids))])
-
-        if isinstance(obs, dict):
-            obs = rows(obs)
-        return obs, rows(info)
+        return _unbatch(obs, len(ids)), _unbatch(info, len(ids))
 
     def reset(
         self,
@@ -543,7 +547,10 @@ class EnvPoolVectorEnv(BaseVectorEnv):
         **kwargs: Any,
     ) -> tuple[np.ndarray, np.ndarray]:
         ids = self._wrap_id(env_id)
-        obs, info = self._env.reset(env_id=ids, **kwargs)
+        obs, info = self._env.reset(env_id=None if env_id is None else ids, **kwargs)
+        mask = (kwargs.get("options") or {}).get("reset_mask")
+        if mask is not None:
+            ids = np.flatnonzero(mask)
         return self._unbatch_obs_info(obs, info, ids)
 
     def step(
@@ -561,21 +568,23 @@ class EnvPoolVectorEnv(BaseVectorEnv):
         return obs, rew, terminated, truncated, info
 
     def seed(self, seed: int | list[int] | None = None) -> list[list[int] | None]:
+        """Reseed the action samplers only; EnvPool fixes simulation seeds at construction."""
         self._assert_is_not_closed()
-        if seed is not None and hasattr(self._env, "seed"):
-            self._env.seed(seed)
+        for space, s in zip(self._action_spaces, self._worker_seeds(seed), strict=True):
+            # EnvPool accepts signed int32 seeds; Gymnasium requires nonnegative seeds.
+            space.seed(s % 2**32 if s is not None and s < 0 else s)
         return [None] * self.env_num
 
     def render(self, **kwargs: Any) -> list[Any]:
         self._assert_is_not_closed()
-        if hasattr(self._env, "render"):
-            return [self._env.render(**kwargs)]
-        return []
+        if getattr(self._env, "render_mode", None) == "rgb_array":
+            kwargs["env_ids"] = self._wrap_id(kwargs.get("env_ids"))
+            return list(self._env.render(**kwargs))
+        return [self._env.render(**kwargs)]
 
     def close(self) -> None:
         if not self.is_closed:
-            if hasattr(self._env, "close"):
-                self._env.close()
+            self._env.close()
             self.is_closed = True
             # EnvPool joins its native workers only when the pool is destroyed.
             self._env = None
@@ -586,6 +595,8 @@ class EnvPoolVectorEnv(BaseVectorEnv):
         id: int | list[int] | np.ndarray | None = None,
     ) -> list[Any]:
         ids = self._wrap_id(id)
+        if key == "action_space":
+            return [self._action_spaces[i] for i in ids]
         return [getattr(self._env, key)] * len(ids)
 
     def set_env_attr(

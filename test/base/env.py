@@ -12,11 +12,14 @@ from gymnasium.spaces import Box, Dict, Discrete, MultiDiscrete, Space, Tuple
 class MockEnvPool:
     """Observations identify the worker and its step within the current episode."""
 
+    render_mode = "rgb_array"
+
     def __init__(self, is_async: bool = False) -> None:
-        self.config = {"num_envs": 4}
+        self.config: dict = {"num_envs": 4, "seed": 42}
         self.is_async = is_async
-        self.steps = np.zeros(4, dtype=np.int32)
-        self.action_space = Discrete(2)
+        self.all_env_ids = np.arange(4, dtype=np.int32)
+        self.steps = np.zeros_like(self.all_env_ids)
+        self.action_space: Discrete = Discrete(2)
         self.observation_space = Dict({"state": Box(0, 4, shape=(2,), dtype=np.int32)})
         self.closed = False
 
@@ -25,26 +28,27 @@ class MockEnvPool:
         info = {"env_id": ids, "episode": {"stats": {"step": steps}}}
         return {"state": np.stack((ids, steps), axis=1)}, info
 
-    def reset(self, env_id: np.ndarray | None = None) -> tuple[dict, dict]:
+    def reset(
+        self, env_id: np.ndarray | None = None, *, options: dict | None = None
+    ) -> tuple[dict, dict]:
+        if options and "reset_mask" in options:
+            if env_id is not None:
+                raise ValueError("Cannot combine env_id and reset_mask.")
+            env_id = self.all_env_ids[options["reset_mask"]]
         if env_id is None:
-            env_id = np.arange(len(self.steps))
-        assert env_id.ndim == 1
+            env_id = self.all_env_ids
         self.steps[env_id] = 0
         return self._observe(env_id)
 
-    def send(self, action: np.ndarray, env_id: np.ndarray) -> None:
-        self.ids = env_id
-        self.reward = action.astype(float)
-        self.steps[env_id] += 1
-
-    def recv(self) -> tuple:
-        obs, info = self._observe(self.ids)
-        terminated = self.steps[self.ids] == self.ids % 2 + 1
-        return obs, self.reward, terminated, np.zeros_like(terminated), info
-
     def step(self, action: np.ndarray, env_id: np.ndarray) -> tuple:
-        self.send(action, env_id)
-        return self.recv()
+        self.steps[env_id] += 1
+        obs, info = self._observe(env_id)
+        terminated = self.steps[env_id] == env_id % 2 + 1
+        return obs, action.astype(float), terminated, np.zeros_like(terminated), info
+
+    def render(self, env_ids: np.ndarray | None = None) -> np.ndarray:
+        frames = np.arange(3 * len(self.steps), dtype=np.uint8).reshape(-1, 1, 1, 3)
+        return frames[[0] if env_ids is None else env_ids]
 
     def close(self) -> None:
         self.closed = True

@@ -2,8 +2,9 @@
 
 **Enhancements:**
 * `VectorEnvNormObs` now accepts `clip_max` to bound normalized observations (default `10.0`).
-* `EnvPoolVectorEnv` adapts synchronous Gymnasium EnvPool environments to `BaseVectorEnv`.
-  Collectors, vector wrappers and the high-level factory now provide per-environment spaces, observations and info (#1096).
+* Collectors, vector wrappers and the high-level factory now adapt synchronous Gymnasium
+  EnvPool environments with `EnvPoolVectorEnv` (#1096). It provides per-worker observations,
+  info and seeded action samplers, and supports masked resets and RGB frames on newer EnvPool releases.
 
 **Fixes:**
 * `algorithm`:

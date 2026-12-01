@@ -32,8 +32,7 @@ from tianshou.data.types import (
     ObsBatchProtocol,
     RolloutBatchProtocol,
 )
-from tianshou.env import BaseVectorEnv, DummyVectorEnv, EnvPoolVectorEnv
-from tianshou.env.venvs import _is_envpool_env
+from tianshou.env.venvs import BaseVectorEnv, _as_vector_env
 from tianshou.utils.determinism import TraceLogger
 from tianshou.utils.print import DataclassPPrintMixin
 from tianshou.utils.torch_utils import torch_train_mode
@@ -340,20 +339,13 @@ class BaseCollector(Generic[TCollectStats], ABC):
             the stats collection logic by passing a subclass of :class:`CollectStats`. Changing
             this is rarely necessary and is mainly done by "power users".
         """
-        if isinstance(env, gym.Env) and not hasattr(env, "__len__"):
-            warnings.warn("Single environment detected, wrap to DummyVectorEnv.")
-            # Unfortunately, mypy seems to ignore the isinstance in lambda, maybe a bug in mypy
-            env = DummyVectorEnv([lambda: env])  # type: ignore
-        elif _is_envpool_env(env):
-            env = EnvPoolVectorEnv(env)
-
+        self.env = _as_vector_env(env)
         if buffer is None:
-            buffer = VectorReplayBuffer(DEFAULT_BUFFER_MAXSIZE * len(env), len(env))
+            buffer = VectorReplayBuffer(DEFAULT_BUFFER_MAXSIZE * self.env_num, self.env_num)
 
         self.buffer: ReplayBuffer | ReplayBufferManager = buffer
         self.raise_on_nan_in_buffer = raise_on_nan_in_buffer
         self.policy = policy.policy if isinstance(policy, Algorithm) else policy
-        self.env = cast(BaseVectorEnv, env)
         self.exploration_noise = exploration_noise
         self.collect_step, self.collect_episode, self.collect_time = 0, 0, 0.0
 

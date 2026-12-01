@@ -311,12 +311,12 @@ def test_venv_wrapper_norm_obs_clip_max(
 
 
 def run_align_norm_obs(
-    raw_env: BaseVectorEnv,
+    raw_env: Any,
     train_env: VectorEnvNormObs,
     test_env: VectorEnvNormObs,
     action_list: list[np.ndarray],
 ) -> None:
-    def collect_obs(env: BaseVectorEnv) -> list[np.ndarray]:
+    def collect_obs(env: Any) -> list[np.ndarray]:
         observations = [env.reset()[0]]
         for action in action_list:
             obs, _, terminated, truncated, _ = env.step(action)
@@ -410,7 +410,7 @@ def test_gym_wrappers() -> None:
 @pytest.mark.skipif(envpool is None, reason="EnvPool doesn't support this platform")
 def test_venv_wrapper_envpool() -> None:
     task, seed = "Ant-v3", 42
-    raw = EnvPoolVectorEnv(envpool.make_gymnasium(task, num_envs=4, seed=seed))
+    raw = envpool.make_gymnasium(task, num_envs=4, seed=seed)
     pool = EnvPoolFactory().create_venv(
         task, 4, EnvMode.TRAINING, seed, {"gym_reset_return_info": True}
     )
@@ -420,7 +420,8 @@ def test_venv_wrapper_envpool() -> None:
         envpool.make_gymnasium(task, num_envs=4, seed=seed), update_obs_rms=False
     )
     test.set_obs_rms(train.get_obs_rms())
-    actions = [np.array([space.sample() for space in raw.action_space]) for _ in range(30)]
+    actions = [np.array([space.sample() for space in train.action_space]) for _ in range(30)]
+    np.testing.assert_array_equal(actions[0], [space.sample() for space in test.action_space])
     run_align_norm_obs(raw, train, test, actions)
 
     obs, info = train.reset()
@@ -448,6 +449,36 @@ def test_envpool_subsets() -> None:
     obs, _, _, _, info = env.step(np.array([1, 0]), id=[1, 3])
     np.testing.assert_array_equal([o["state"] for o in obs], [[1, 1], [3, 2]])
     assert [d["episode"]["stats"]["step"] for d in info] == [1, 2]
+
+    options = {"reset_mask": [False, True, False, True]}
+    obs, info = env.reset(options=options)
+    np.testing.assert_array_equal([o["state"] for o in obs], [[1, 0], [3, 0]])
+    assert [d["env_id"] for d in info] == [1, 3]
+    with pytest.raises(ValueError, match="reset_mask"):
+        env.reset(1, options=options)
+
+
+def test_envpool_rgb_frames() -> None:
+    pool = MockEnvPool()
+    env = EnvPoolVectorEnv(pool)
+    frames = pool.render(np.arange(len(env)))
+    np.testing.assert_array_equal(env.render(), frames)
+    np.testing.assert_array_equal(env.render(env_ids=[3, 1]), frames[[3, 1]])
+
+
+def test_envpool_action_space_seeds() -> None:
+    def draw(space: Discrete) -> list:
+        return [space.sample() for _ in range(16)]
+
+    pool = MockEnvPool()
+    pool.config["env_seed"] = [3, 2, 1, 0]
+    env = EnvPoolVectorEnv(pool)
+    spaces = env.action_space
+    expected = [draw(Discrete(2, seed=i)) for i in range(len(env))]
+    assert [draw(space) for space in spaces] == expected[::-1]
+    env.seed(0)
+    for i in (3, 1, 0, 2):
+        assert draw(spaces[i]) == expected[i]
 
 
 def test_envpool_rejects_async_and_misordered_results(monkeypatch: pytest.MonkeyPatch) -> None:

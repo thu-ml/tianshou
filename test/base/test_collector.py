@@ -935,16 +935,10 @@ def test_collector_envpool_gym_reset_return_info(task: str) -> None:
         action_shape=(len(envs), *envs.action_space.shape),
     )
 
-    c0 = Collector[CollectStats](
-        policy,
-        envs,
-        VectorReplayBuffer(len(envs) * 10, len(envs)),
-        exploration_noise=True,
-    )
-    c0.reset()
-    c0.collect(n_step=8)
-    c0.close()
-    np.testing.assert_array_equal(c0.buffer[:]["info"].env_id, np.repeat(np.arange(4), 2))
+    collector = Collector[CollectStats](policy, envs, VectorReplayBuffer(len(envs) * 10, len(envs)))
+    collector.collect(n_step=8, reset_before_collect=True)
+    collector.close()
+    np.testing.assert_array_equal(collector.buffer[:]["info"].env_id, np.repeat(np.arange(4), 2))
 
 
 @pytest.mark.parametrize("wrapped", [False, True])

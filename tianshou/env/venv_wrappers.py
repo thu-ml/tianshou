@@ -4,7 +4,7 @@ import numpy as np
 import torch
 
 from tianshou.env.utils import gym_new_venv_step_type
-from tianshou.env.venvs import GYM_RESERVED_KEYS, BaseVectorEnv, EnvPoolVectorEnv, _is_envpool_env
+from tianshou.env.venvs import GYM_RESERVED_KEYS, BaseVectorEnv, _as_vector_env
 from tianshou.utils import RunningMeanStd
 
 
@@ -16,10 +16,8 @@ class VectorEnvWrapper(BaseVectorEnv):
     # it can be used as a drop-in replacement
     # noinspection PyMissingConstructor
     def __init__(self, venv: BaseVectorEnv) -> None:
-        if _is_envpool_env(venv):
-            venv = EnvPoolVectorEnv(venv)
-        self.venv = venv
-        self.is_async = venv.is_async
+        self.venv = _as_vector_env(venv)
+        self.is_async = self.venv.is_async
 
     def __len__(self) -> int:
         return len(self.venv)

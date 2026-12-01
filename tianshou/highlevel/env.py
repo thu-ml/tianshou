@@ -338,9 +338,11 @@ class EnvPoolFactory:
         :param mode: the environment mode
         :return: the transformed keyword arguments
         """
+        from envpool.python.envpool import EnvPoolMixin
+
         kwargs = dict(kwargs)
-        if "render_mode" in kwargs:
-            del kwargs["render_mode"]
+        if not hasattr(EnvPoolMixin, "render"):
+            kwargs.pop("render_mode", None)
         return kwargs
 
     def create_venv(
@@ -355,13 +357,8 @@ class EnvPoolFactory:
 
         envpool_task = self._transform_task(task)
         envpool_kwargs = self._transform_kwargs(kwargs, mode)
-        raw_env = envpool.make_gymnasium(
-            envpool_task,
-            num_envs=num_envs,
-            seed=seed,
-            **envpool_kwargs,
-        )
-        return EnvPoolVectorEnv(raw_env)
+        pool = envpool.make_gymnasium(envpool_task, num_envs=num_envs, seed=seed, **envpool_kwargs)
+        return EnvPoolVectorEnv(pool)
 
 
 class EnvFactory(ToStringMixin, ABC):
