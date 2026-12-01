@@ -18,6 +18,10 @@
   * With `is_double=False`, `DQN` maximizes over legal next actions. Both modes
     handle large or `-inf` Q-values for masked actions and skip bootstrapping
     when `obs_next.mask` excludes every action.
+  * `BDQN` respects per-branch action masks in greedy and epsilon-greedy action
+    selection and in vanilla and Double targets. A branch with no legal next
+    action contributes zero to the average. Unselected `-inf` scores no longer
+    produce NaNs in the loss or replay priorities.
   * `C51` and `RainbowDQN`: Evaluate categorical probabilities and greedy actions at the
     n-step successor used by the Bellman target, including shortened episode and replay-buffer boundaries.
   * Fix continuous `CQL` to sample uniformly in the critic's action space and pool all

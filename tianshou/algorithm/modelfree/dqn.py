@@ -47,7 +47,7 @@ class DiscreteQLearningPolicy(Policy, Generic[TModel]):
         eps_inference: float = 0.0,
     ) -> None:
         """
-        :param model: a model mapping (obs, state, info) to action_values_BA.
+        :param model: a model returning action values and a hidden state.
         :param action_space: the environment's action space
         :param observation_space: the environment's observation space.
         :param eps_training: the epsilon value for epsilon-greedy exploration during training.
@@ -68,7 +68,6 @@ class DiscreteQLearningPolicy(Policy, Generic[TModel]):
             action_scaling=False,
             action_bound_method=None,
         )
-        self.action_space = cast(Discrete, self.action_space)
         self.model = model
         self.eps_training = eps_training
         self.eps_inference = eps_inference
@@ -136,10 +135,15 @@ class DiscreteQLearningPolicy(Policy, Generic[TModel]):
         mask = getattr(obs, "mask", None)
         # TODO: this is convoluted! See also other places where this is done.
         obs_arr = obs.obs if hasattr(obs, "obs") else obs
-        action_values_BA, hidden_BH = model(obs_arr, state=state, info=batch.info)
-        q = self.compute_q_value(action_values_BA, mask)
-        act_B = to_numpy(q.argmax(dim=1))
-        result = Batch(logits=action_values_BA, act=act_B, state=hidden_BH)
+        logits, hidden = model(obs_arr, state=state, info=batch.info)
+        scores = self.compute_q_value(logits, mask)
+        if mask is not None:
+            # A legal Q-value can tie the mask's fill value. Prefer legal maximizers.
+            legal = torch.as_tensor(mask != 0, device=scores.device)
+            best = scores == scores.amax(dim=-1, keepdim=True)
+            scores = torch.where(legal, best.int(), -1)
+        act = to_numpy(scores.argmax(dim=-1))
+        result = Batch(logits=logits, act=act, state=hidden)
         return cast(ModelOutputBatchProtocol, result)
 
     def compute_q_value(self, logits: torch.Tensor, mask: np.ndarray | None) -> torch.Tensor:
@@ -150,6 +154,10 @@ class DiscreteQLearningPolicy(Policy, Generic[TModel]):
         dtype = logits.dtype
         minimum = torch.finfo(dtype).min if dtype.is_floating_point else torch.iinfo(dtype).min
         return logits.masked_fill(unavailable, minimum)
+
+    def _sample_unmasked_actions(self, shape: tuple[int, ...]) -> np.ndarray:
+        action_num = int(cast(Discrete, self.action_space).n)
+        return np.random.rand(*shape, action_num).argmax(axis=-1)
 
     def add_exploration_noise(
         self,
@@ -162,12 +170,14 @@ class DiscreteQLearningPolicy(Policy, Generic[TModel]):
         if isinstance(act, np.ndarray):
             batch_size = len(act)
             rand_mask = np.random.rand(batch_size) < eps
-            self.action_space = cast(Discrete, self.action_space)  # for mypy
-            action_num = int(self.action_space.n)
-            q = np.random.rand(batch_size, action_num)  # [0, 1]
-            if hasattr(batch.obs, "mask"):
-                q += batch.obs.mask
-            rand_act = q.argmax(axis=1)
+            mask = getattr(batch.obs, "mask", None)
+            if mask is None:
+                rand_act = self._sample_unmasked_actions(act.shape)
+            else:
+                mask = to_numpy(mask)
+                scores = np.random.rand(*act.shape, mask.shape[-1])
+                rand_act = np.where(mask, scores, -1.0).argmax(axis=-1)
+                rand_act = np.where(mask.any(axis=-1), rand_act, act)
             act[rand_mask] = rand_act[rand_mask]
             return act  # type: ignore[return-value]
         raise NotImplementedError(
@@ -245,6 +255,24 @@ class QLearningOffPolicyAlgorithm(
     @abstractmethod
     def _target_q(self, buffer: ReplayBuffer, indices: np.ndarray) -> torch.Tensor:
         pass
+
+    def _greedy_target_q(
+        self, buffer: ReplayBuffer, indices: np.ndarray, *, is_double: bool
+    ) -> torch.Tensor:
+        """Return one next-action value per sample, or per branch for BDQN."""
+        batch = Batch(obs=buffer[indices].obs_next, info=[None] * len(indices))
+        result = self.policy(batch, model=None if is_double else self.model_old)
+        target_q = result.logits
+        if is_double and self.use_target_network:
+            target_q = self.policy(batch, model=self.model_old).logits
+        act = torch.as_tensor(result.act, dtype=torch.long, device=target_q.device)
+        next_q = target_q.gather(-1, act.unsqueeze(-1)).squeeze(-1)
+        mask = getattr(batch.obs, "mask", None)
+        if mask is not None:
+            # An empty action set contributes zero, even if all raw logits are -inf.
+            has_action = torch.as_tensor(mask.any(-1), dtype=torch.bool, device=next_q.device)
+            next_q.masked_fill_(~has_action, 0.0)
+        return next_q
 
     def _preprocess_batch(
         self,
@@ -346,22 +374,7 @@ class DQN(
         self.huber_loss_delta = huber_loss_delta
 
     def _target_q(self, buffer: ReplayBuffer, indices: np.ndarray) -> torch.Tensor:
-        obs_next_batch = Batch(
-            obs=buffer[indices].obs_next,
-            info=[None] * len(indices),
-        )  # obs_next: s_{t+n}
-        # Only Double DQN selects the action with a separate online network.
-        result = self.policy(obs_next_batch, model=None if self.is_double else self.model_old)
-        target_q = result.logits
-        if self.is_double and self.use_target_network:
-            target_q = self.policy(obs_next_batch, model=self.model_old).logits
-        next_q = target_q[np.arange(len(indices)), result.act]
-        mask = getattr(obs_next_batch.obs, "mask", None)
-        if mask is not None:
-            # A fully masked successor has no bootstrap value, even if its logits are -inf.
-            has_action = torch.as_tensor(mask.any(-1), dtype=torch.bool, device=next_q.device)
-            next_q.masked_fill_(~has_action, 0.0)
-        return next_q
+        return self._greedy_target_q(buffer, indices, is_double=self.is_double)
 
     def _update_with_batch(
         self,
