@@ -224,8 +224,9 @@ def test_atari_ppo_replay(
     optimizer_step.assert_called()
 
     replay = VectorReplayBuffer.load_hdf5(replay_path)
-    assert replay.obs.size == 4 * 84 * 84  # One stored frame per transition
+    assert replay.obs.size == len(replay) * 84 * 84  # One stored frame per transition
     batch = replay[:]
+    assert isinstance(batch.obs, np.ndarray) and isinstance(batch.obs_next, np.ndarray)
     assert batch.obs.shape == batch.obs_next.shape == (4, frames_stack, 84, 84)
     np.testing.assert_array_equal(batch.obs[-1, :, 0, 0], np.arange(4)[-frames_stack:])
     np.testing.assert_array_equal(batch.obs_next[:-1], batch.obs[1:])
