@@ -58,7 +58,7 @@ def test_loss_applies_importance_weights(huber_loss_delta: float | None) -> None
             weight=torch.tensor(weight),
             info=[{}, {}],
         )
-        algo._update_with_batch(batch)  # type: ignore[arg-type]
+        algo._update_with_batch(batch)
         updated_q0.append(algo.policy.model.q[0].item())
     # Zero weight on the second sample removes its gradient contribution.
     # With delta large enough the Huber loss is quadratic, i.e. half the squared error.
