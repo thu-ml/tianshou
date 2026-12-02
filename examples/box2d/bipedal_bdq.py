@@ -104,8 +104,7 @@ def run_bdq(args: argparse.Namespace = get_args()) -> None:
     optim = AdamOptimizerFactory(lr=args.lr)
     policy = BDQNPolicy(
         model=net,
-        # TODO: should `BranchingDQNPolicy` support also `MultiDiscrete` action spaces?
-        action_space=env.action_space,  # type: ignore[arg-type]
+        action_space=env.action_space,
         eps_training=args.eps_train,
         eps_inference=args.eps_test,
     )

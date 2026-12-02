@@ -1,106 +1,25 @@
 from typing import cast
 
-import gymnasium as gym
 import numpy as np
 import torch
-from sensai.util.helper import mark_used
 
-from tianshou.algorithm.algorithm_base import TArrOrActBatch
-from tianshou.algorithm.modelfree.dqn import (
-    DiscreteQLearningPolicy,
-    QLearningOffPolicyAlgorithm,
-)
+from tianshou.algorithm.modelfree.dqn import DiscreteQLearningPolicy, QLearningOffPolicyAlgorithm
 from tianshou.algorithm.modelfree.reinforce import SimpleLossTrainingStats
 from tianshou.algorithm.optim import OptimizerFactory
-from tianshou.data import Batch, ReplayBuffer, to_numpy, to_torch, to_torch_as
-from tianshou.data.batch import BatchProtocol
-from tianshou.data.types import (
-    ActBatchProtocol,
-    BatchWithReturnsProtocol,
-    ModelOutputBatchProtocol,
-    ObsBatchProtocol,
-    RolloutBatchProtocol,
-)
+from tianshou.data import ReplayBuffer, to_torch, to_torch_as
+from tianshou.data.types import BatchWithReturnsProtocol, RolloutBatchProtocol
 from tianshou.utils.net.common import BranchingNet
-
-mark_used(ActBatchProtocol)
 
 
 class BDQNPolicy(DiscreteQLearningPolicy[BranchingNet]):
-    def __init__(
-        self,
-        *,
-        model: BranchingNet,
-        action_space: gym.spaces.Discrete,
-        observation_space: gym.Space | None = None,
-        eps_training: float = 0.0,
-        eps_inference: float = 0.0,
-    ):
-        """
-        :param model: BranchingNet mapping (obs, state, info) -> action_values_BA.
-        :param action_space: the environment's action space
-        :param observation_space: the environment's observation space.
-        :param eps_training: the epsilon value for epsilon-greedy exploration during training.
-            When collecting data for training, this is the probability of choosing a random action
-            instead of the action chosen by the policy.
-            A value of 0.0 means no exploration (fully greedy) and a value of 1.0 means full
-            exploration (fully random).
-        :param eps_inference: the epsilon value for epsilon-greedy exploration during inference,
-            i.e. non-training cases (such as evaluation during test steps).
-            The epsilon value is the probability of choosing a random action instead of the action
-            chosen by the policy.
-            A value of 0.0 means no exploration (fully greedy) and a value of 1.0 means full
-            exploration (fully random).
-        """
-        super().__init__(
-            model=model,
-            action_space=action_space,
-            observation_space=observation_space,
-            eps_training=eps_training,
-            eps_inference=eps_inference,
-        )
+    """Select one action per branch.
 
-    def forward(
-        self,
-        batch: ObsBatchProtocol,
-        state: dict | BatchProtocol | np.ndarray | None = None,
-        model: torch.nn.Module | None = None,
-    ) -> ModelOutputBatchProtocol:
-        if model is None:
-            model = self.model
-        assert model is not None
-        obs = batch.obs
-        # TODO: this is very contrived, see also iqn.py
-        obs_next_BO = obs.obs if hasattr(obs, "obs") else obs
-        action_values_BA, hidden_BH = model(obs_next_BO, state=state, info=batch.info)
-        act_B = to_numpy(action_values_BA.argmax(dim=-1))
-        result = Batch(logits=action_values_BA, act=act_B, state=hidden_BH)
-        return cast(ModelOutputBatchProtocol, result)
+    The optional ``obs.mask`` has shape ``(batch_size, num_branches, action_per_branch)``.
+    True entries mark legal actions for both greedy selection and epsilon-greedy exploration.
+    """
 
-    def add_exploration_noise(
-        self,
-        act: TArrOrActBatch,
-        batch: ObsBatchProtocol,
-    ) -> TArrOrActBatch:
-        eps = self.eps_training if self.is_within_training_step else self.eps_inference
-        if np.isclose(eps, 0.0):
-            return act
-        if isinstance(act, np.ndarray):
-            bsz = len(act)
-            rand_mask = np.random.rand(bsz) < eps
-            rand_act = np.random.randint(
-                low=0,
-                high=self.model.action_per_branch,
-                size=(bsz, act.shape[-1]),
-            )
-            if hasattr(batch.obs, "mask"):
-                rand_act += batch.obs.mask
-            act[rand_mask] = rand_act[rand_mask]
-            return act  # type: ignore[return-value]
-        else:
-            raise NotImplementedError(
-                f"Currently only numpy arrays are supported, got {type(act)=}."
-            )
+    def _sample_unmasked_actions(self, shape: tuple[int, ...]) -> np.ndarray:
+        return np.random.randint(self.model.action_per_branch, size=shape)
 
 
 class BDQN(QLearningOffPolicyAlgorithm[BDQNPolicy]):
@@ -144,20 +63,7 @@ class BDQN(QLearningOffPolicyAlgorithm[BDQNPolicy]):
         self.is_double = is_double
 
     def _target_q(self, buffer: ReplayBuffer, indices: np.ndarray) -> torch.Tensor:
-        obs_next_batch = Batch(
-            obs=buffer[indices].obs_next,
-            info=[None] * len(indices),
-        )  # obs_next: s_{t+n}
-        result = self.policy(obs_next_batch)
-        if self.use_target_network:
-            # target_Q = Q_old(s_, argmax(Q_new(s_, *)))
-            target_q = self.policy(obs_next_batch, model=self.model_old).logits
-        else:
-            target_q = result.logits
-        if self.is_double:
-            act = to_torch(result.act, dtype=torch.long, device=target_q.device)
-            return target_q.gather(-1, act.unsqueeze(-1)).squeeze(-1)
-        return target_q.max(dim=-1).values
+        return self._greedy_target_q(buffer, indices, is_double=self.is_double)
 
     def _preprocess_batch(
         self,
@@ -187,16 +93,11 @@ class BDQN(QLearningOffPolicyAlgorithm[BDQNPolicy]):
     ) -> SimpleLossTrainingStats:
         self._periodically_update_lagged_network_weights()
         weight = batch.pop("weight", 1.0)
-        act = to_torch(batch.act, dtype=torch.long, device=batch.returns.device)
-        q = self.policy(batch).logits
-        act_mask = torch.zeros_like(q)
-        act_mask = act_mask.scatter_(-1, act.unsqueeze(-1), 1)
-        act_q = q * act_mask
-        returns = batch.returns
-        returns = returns * act_mask
-        td_error = returns - act_q
-        loss = (td_error.pow(2).sum(-1).mean(-1) * weight).mean()
-        batch.weight = td_error.sum(-1).sum(-1)  # prio-buffer
+        act = to_torch(batch.act, dtype=torch.long, device=batch.returns.device).unsqueeze(-1)
+        q = self.policy(batch).logits.gather(-1, act)
+        td_error = (batch.returns.gather(-1, act) - q).squeeze(-1)
+        loss = (td_error.pow(2).mean(-1) * weight).mean()
+        batch.weight = td_error.sum(-1)  # prio-buffer
         self.optim.step(loss)
 
         return SimpleLossTrainingStats(loss=loss.item())
