@@ -169,14 +169,14 @@ def test_rainbow(args: argparse.Namespace = get_args(), enable_assertions: bool 
         else:
             policy.set_eps_training(0.1 * args.eps_train)
         # beta annealing, just a demo
-        if args.prioritized_replay:
+        if isinstance(training_collector.buffer, PrioritizedVectorReplayBuffer):
             if env_step <= 10000:
                 beta = args.beta
             elif env_step <= 50000:
                 beta = args.beta - (env_step - 10000) / 40000 * (args.beta - args.beta_final)
             else:
                 beta = args.beta_final
-            buf.set_beta(beta)
+            training_collector.buffer.set_beta(beta)
 
     def save_checkpoint_fn(epoch: int, env_step: int, gradient_step: int) -> str:
         # see also: https://pytorch.org/tutorials/beginner/saving_loading_models.html

@@ -30,6 +30,12 @@
     parameters. DQN variants, `DiscreteCQL` and `DiscreteCRR` resolve it to 0 (no target network).
   * Fix `DiscreteBCQ` training with `target_update_freq=0`. An unspecified interval uses
     the policy's interval, or 8000 gradient steps if both are unspecified.
+* `PrioritizedReplayBuffer` and `PrioritizedVectorReplayBuffer` now normalize importance weights
+  using the lowest sampling probability among transitions currently in the buffer.
+  Updating or overwriting the lowest-priority transition can raise that minimum.
+  Vector buffers now honor `weight_norm=False`, which skips the additional normalization
+  by the largest weight in the sampled batch. Calling `set_beta()` on a vector buffer
+  now changes the importance weights of subsequent samples.
 * `utils.MovAvg`: Exclude NaNs as well as infinities from moving-average statistics for Python, NumPy and PyTorch inputs.
 * `RunningMeanStd` now squares the initial `std` to obtain the variance.
   If you previously passed a variance `v`, use `std=np.sqrt(v)`.
