@@ -75,9 +75,8 @@ def main(
         num_test_envs,
         obs_norm=False,
     )
-    assert isinstance(env.observation_space, Box)
     assert isinstance(env.action_space, Box)
-    state_shape = env.observation_space.shape
+    state_shape = env.observation_space.shape or env.observation_space.n  # type: ignore[attr-defined]
     action_shape = env.action_space.shape
     max_action = env.action_space.high[0]
     log.info(f"Observations shape: {state_shape}")
