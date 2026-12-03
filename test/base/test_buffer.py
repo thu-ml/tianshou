@@ -1633,3 +1633,32 @@ def test_prioritized_reset_removes_old_samples(
     np.testing.assert_array_equal(sampled_obs, np.full(32, 100))
     np.testing.assert_array_equal(sampled.weight, np.ones(32))
     np.testing.assert_array_equal(buffer.get_weight(new_indices), np.ones(1))
+
+
+@pytest.mark.parametrize("buffer_num", [1, 3])
+def test_prioritized_weights_without_weight_norm(buffer_num: int) -> None:
+    alpha, beta = 0.6, 0.4
+    if buffer_num == 1:
+        buffer = PrioritizedReplayBuffer(4, alpha=alpha, beta=beta, weight_norm=False)
+    else:
+        buffer = PrioritizedVectorReplayBuffer(
+            4 * buffer_num, buffer_num, alpha=alpha, beta=beta, weight_norm=False
+        )
+    buffer_ids = np.arange(buffer_num)
+    for step in range(4):
+        batch = cast(
+            RolloutBatchProtocol,
+            Batch(obs=step, act=0, rew=1.0, terminated=False, truncated=False, obs_next=step + 1),
+        )
+        buffer.add(Batch.stack([batch] * buffer_num), buffer_ids=buffer_ids)
+    indices = np.arange(buffer.maxsize)
+    buffer.update_weight(indices, np.linspace(0.25, 4.0, buffer.maxsize))
+
+    # The tree holds priority ** alpha, i.e. the unnormalized sampling probability P(j).
+    # Importance weights are (P(j) / P_min) ** -beta, so the lowest-priority transition
+    # gets weight 1 and all other transitions get smaller weights.
+    sampling_priorities = np.asarray(buffer.weight[indices])
+    expected = (sampling_priorities / sampling_priorities.min()) ** (-beta)
+    np.testing.assert_allclose(buffer.get_weight(indices), expected)
+    sampled, sampled_indices = buffer.sample(64)
+    np.testing.assert_allclose(sampled.weight, expected[sampled_indices])

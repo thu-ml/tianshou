@@ -83,7 +83,8 @@ class PrioritizedReplayBuffer(ReplayBuffer):
         # important sampling weight calculation
         # original formula: ((p_j/p_sum*N)**(-beta))/((p_min/p_sum*N)**(-beta))
         # simplified formula: (p_j/p_min)**(-beta)
-        return (self.weight[index] / self._min_prio) ** (-self._beta)
+        # self.weight stores priority**alpha, but _min_prio is a raw priority
+        return (self.weight[index] / self._min_prio**self._alpha) ** (-self._beta)
 
     def update_weight(self, index: np.ndarray, new_weight: np.ndarray | torch.Tensor) -> None:
         """Update priority weight by index in this buffer.
