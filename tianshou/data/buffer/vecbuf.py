@@ -47,8 +47,7 @@ class PrioritizedVectorReplayBuffer(PrioritizedReplayBufferManager):
     :param buffer_num: the number of PrioritizedReplayBuffer it uses, which are
         under the same configuration.
 
-    Other input arguments (alpha/beta/stack_num/ignore_obs_next/save_only_last_obs/
-    sample_avail) are the same as :class:`~tianshou.data.PrioritizedReplayBuffer`.
+    Other arguments are forwarded to :class:`~tianshou.data.PrioritizedReplayBuffer`.
 
     .. seealso::
 
@@ -60,10 +59,6 @@ class PrioritizedVectorReplayBuffer(PrioritizedReplayBufferManager):
         size = int(np.ceil(total_size / buffer_num))
         buffer_list = [PrioritizedReplayBuffer(size, **kwargs) for _ in range(buffer_num)]
         super().__init__(buffer_list)
-
-    def set_beta(self, beta: float) -> None:
-        for buffer in self.buffers:
-            buffer.set_beta(beta)
 
 
 class HERVectorReplayBuffer(HERReplayBufferManager):

@@ -1668,6 +1668,11 @@ def test_prioritized_weights(
     assert sampled.weight.item() == pytest.approx(expected)
     assert buffer.get_weight(1) == pytest.approx(0.5)
 
+    # Sample both priorities so batch normalization cannot hide a stale beta.
+    buffer.set_beta(1.0)
+    sampled, _ = buffer.sample(0)
+    assert sampled.weight == pytest.approx([1.0, 0.25])
+
     # The minimum can rise both on a priority update and on a circular overwrite.
     buffer.update_weight(np.array([0]), np.array([4.0]))
     assert buffer.get_weight(1) == pytest.approx(1.0)

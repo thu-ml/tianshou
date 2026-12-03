@@ -122,4 +122,5 @@ class PrioritizedReplayBuffer(ReplayBuffer):
         return cast(tuple[PrioBatchProtocol, np.ndarray], super().sample(batch_size=batch_size))
 
     def set_beta(self, beta: float) -> None:
+        """Set the importance sampling exponent for subsequent samples."""
         self._beta = beta
