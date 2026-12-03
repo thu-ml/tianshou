@@ -15,7 +15,7 @@ from tianshou.algorithm.modelbased.icm import ICMOnPolicyWrapper
 from tianshou.algorithm.modelfree.reinforce import ProbabilisticActorPolicy
 from tianshou.algorithm.optim import AdamOptimizerFactory, LRSchedulerFactoryLinear
 from tianshou.data import Collector, CollectStats, VectorReplayBuffer
-from tianshou.env.atari import DQNet
+from tianshou.env.atari import DQNet, frame_stack_buffer_options
 from tianshou.highlevel.logger import LoggerFactoryDefault
 from tianshou.trainer import OnPolicyTrainerParams
 from tianshou.utils.net.discrete import (
@@ -202,15 +202,9 @@ def test_ppo(args: argparse.Namespace = get_args()) -> None:
     if args.resume_path:
         algorithm.load_state_dict(torch.load(args.resume_path, map_location=args.device))
         print("Loaded agent from: ", args.resume_path)
-    # replay buffer: `save_last_obs` and `stack_num` can be removed together
-    # when you have enough RAM
-    buffer = VectorReplayBuffer(
-        args.buffer_size,
-        buffer_num=len(training_envs),
-        ignore_obs_next=True,
-        save_only_last_obs=True,
-        stack_num=args.frames_stack,
-    )
+
+    buffer_options = frame_stack_buffer_options(args.frames_stack)
+    buffer = VectorReplayBuffer(args.buffer_size, buffer_num=len(training_envs), **buffer_options)
     # collector
     training_collector = Collector[CollectStats](
         algorithm, training_envs, buffer, exploration_noise=True
@@ -253,11 +247,7 @@ def test_ppo(args: argparse.Namespace = get_args()) -> None:
         if args.save_buffer_name:
             print(f"Generate buffer with size {args.buffer_size}")
             buffer = VectorReplayBuffer(
-                args.buffer_size,
-                buffer_num=len(test_envs),
-                ignore_obs_next=True,
-                save_only_last_obs=True,
-                stack_num=args.frames_stack,
+                args.buffer_size, buffer_num=len(test_envs), **buffer_options
             )
             collector = Collector[CollectStats](
                 algorithm, test_envs, buffer, exploration_noise=True

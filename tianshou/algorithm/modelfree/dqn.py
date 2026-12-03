@@ -47,7 +47,7 @@ class DiscreteQLearningPolicy(Policy, Generic[TModel]):
         eps_inference: float = 0.0,
     ) -> None:
         """
-        :param model: a model mapping (obs, state, info) to action_values_BA.
+        :param model: a model returning action values and a hidden state.
         :param action_space: the environment's action space
         :param observation_space: the environment's observation space.
         :param eps_training: the epsilon value for epsilon-greedy exploration during training.
@@ -68,7 +68,6 @@ class DiscreteQLearningPolicy(Policy, Generic[TModel]):
             action_scaling=False,
             action_bound_method=None,
         )
-        self.action_space = cast(Discrete, self.action_space)
         self.model = model
         self.eps_training = eps_training
         self.eps_inference = eps_inference
@@ -136,19 +135,29 @@ class DiscreteQLearningPolicy(Policy, Generic[TModel]):
         mask = getattr(obs, "mask", None)
         # TODO: this is convoluted! See also other places where this is done.
         obs_arr = obs.obs if hasattr(obs, "obs") else obs
-        action_values_BA, hidden_BH = model(obs_arr, state=state, info=batch.info)
-        q = self.compute_q_value(action_values_BA, mask)
-        act_B = to_numpy(q.argmax(dim=1))
-        result = Batch(logits=action_values_BA, act=act_B, state=hidden_BH)
+        logits, hidden = model(obs_arr, state=state, info=batch.info)
+        scores = self.compute_q_value(logits, mask)
+        if mask is not None:
+            # A legal Q-value can tie the mask's fill value. Prefer legal maximizers.
+            legal = torch.as_tensor(mask != 0, device=scores.device)
+            best = scores == scores.amax(dim=-1, keepdim=True)
+            scores = torch.where(legal, best.int(), -1)
+        act = to_numpy(scores.argmax(dim=-1))
+        result = Batch(logits=logits, act=act, state=hidden)
         return cast(ModelOutputBatchProtocol, result)
 
     def compute_q_value(self, logits: torch.Tensor, mask: np.ndarray | None) -> torch.Tensor:
         """Compute the q value based on the network's raw output and action mask."""
-        if mask is not None:
-            # the masked q value should be smaller than logits.min()
-            min_value = logits.min() - logits.max() - 1.0
-            logits = logits + to_torch_as(1 - mask, logits) * min_value
-        return logits
+        if mask is None:
+            return logits
+        unavailable = torch.as_tensor(mask == 0, device=logits.device)
+        dtype = logits.dtype
+        minimum = torch.finfo(dtype).min if dtype.is_floating_point else torch.iinfo(dtype).min
+        return logits.masked_fill(unavailable, minimum)
+
+    def _sample_unmasked_actions(self, shape: tuple[int, ...]) -> np.ndarray:
+        action_num = int(cast(Discrete, self.action_space).n)
+        return np.random.rand(*shape, action_num).argmax(axis=-1)
 
     def add_exploration_noise(
         self,
@@ -161,12 +170,14 @@ class DiscreteQLearningPolicy(Policy, Generic[TModel]):
         if isinstance(act, np.ndarray):
             batch_size = len(act)
             rand_mask = np.random.rand(batch_size) < eps
-            self.action_space = cast(Discrete, self.action_space)  # for mypy
-            action_num = int(self.action_space.n)
-            q = np.random.rand(batch_size, action_num)  # [0, 1]
-            if hasattr(batch.obs, "mask"):
-                q += batch.obs.mask
-            rand_act = q.argmax(axis=1)
+            mask = getattr(batch.obs, "mask", None)
+            if mask is None:
+                rand_act = self._sample_unmasked_actions(act.shape)
+            else:
+                mask = to_numpy(mask)
+                scores = np.random.rand(*act.shape, mask.shape[-1])
+                rand_act = np.where(mask, scores, -1.0).argmax(axis=-1)
+                rand_act = np.where(mask.any(axis=-1), rand_act, act)
             act[rand_mask] = rand_act[rand_mask]
             return act  # type: ignore[return-value]
         raise NotImplementedError(
@@ -194,7 +205,7 @@ class QLearningOffPolicyAlgorithm(
         optim: OptimizerFactory,
         gamma: float = 0.99,
         n_step_return_horizon: int = 1,
-        target_update_freq: int = 0,
+        target_update_freq: int | None = None,
     ) -> None:
         """
         :param policy: the policy
@@ -213,17 +224,8 @@ class QLearningOffPolicyAlgorithm(
             the averaging effect). A value of 1 corresponds to standard TD learning with immediate
             bootstrapping, while very large values approach Monte Carlo-like estimation that uses
             complete episode returns.
-        :param target_update_freq: the number of training iterations between each complete update of
-            the target network.
-            Controls how frequently the target Q-network parameters are updated with the current
-            Q-network values.
-            A value of 0 disables the target network entirely, using only a single network for both
-            action selection and bootstrap targets.
-            Higher values provide more stable learning targets but slow down the propagation of new
-            value estimates. Lower positive values allow faster learning but may lead to instability
-            due to rapidly changing targets.
-            Typically set between 100-10000 for DQN variants, with exact values depending on environment
-            complexity.
+        :param target_update_freq: gradient steps between target network updates.
+            ``None`` uses the default of 0, which disables the target network.
         """
         super().__init__(
             policy=policy,
@@ -236,7 +238,7 @@ class QLearningOffPolicyAlgorithm(
             f"n_step_return_horizon should be greater than 0 but got: {n_step_return_horizon}"
         )
         self.n_step = n_step_return_horizon
-        self.target_update_freq = target_update_freq
+        self.target_update_freq = 0 if target_update_freq is None else target_update_freq
         # TODO: 1 would be a more reasonable initialization given how it is incremented
         self._iter = 0
         self.model_old: EvalModeModuleWrapper | None = (
@@ -253,6 +255,24 @@ class QLearningOffPolicyAlgorithm(
     @abstractmethod
     def _target_q(self, buffer: ReplayBuffer, indices: np.ndarray) -> torch.Tensor:
         pass
+
+    def _greedy_target_q(
+        self, buffer: ReplayBuffer, indices: np.ndarray, *, is_double: bool
+    ) -> torch.Tensor:
+        """Return one next-action value per sample, or per branch for BDQN."""
+        batch = Batch(obs=buffer[indices].obs_next, info=[None] * len(indices))
+        result = self.policy(batch, model=None if is_double else self.model_old)
+        target_q = result.logits
+        if is_double and self.use_target_network:
+            target_q = self.policy(batch, model=self.model_old).logits
+        act = torch.as_tensor(result.act, dtype=torch.long, device=target_q.device)
+        next_q = target_q.gather(-1, act.unsqueeze(-1)).squeeze(-1)
+        mask = getattr(batch.obs, "mask", None)
+        if mask is not None:
+            # An empty action set contributes zero, even if all raw logits are -inf.
+            has_action = torch.as_tensor(mask.any(-1), dtype=torch.bool, device=next_q.device)
+            next_q.masked_fill_(~has_action, 0.0)
+        return next_q
 
     def _preprocess_batch(
         self,
@@ -304,7 +324,7 @@ class DQN(
         optim: OptimizerFactory,
         gamma: float = 0.99,
         n_step_return_horizon: int = 1,
-        target_update_freq: int = 0,
+        target_update_freq: int | None = None,
         is_double: bool = True,
         huber_loss_delta: float | None = None,
     ) -> None:
@@ -325,17 +345,8 @@ class DQN(
             the averaging effect). A value of 1 corresponds to standard TD learning with immediate
             bootstrapping, while very large values approach Monte Carlo-like estimation that uses
             complete episode returns.
-        :param target_update_freq: the number of training iterations between each complete update of
-            the target network.
-            Controls how frequently the target Q-network parameters are updated with the current
-            Q-network values.
-            A value of 0 disables the target network entirely, using only a single network for both
-            action selection and bootstrap targets.
-            Higher values provide more stable learning targets but slow down the propagation of new
-            value estimates. Lower positive values allow faster learning but may lead to instability
-            due to rapidly changing targets.
-            Typically set between 100-10000 for DQN variants, with exact values depending on environment
-            complexity.
+        :param target_update_freq: gradient steps between target network updates.
+            ``None`` uses the default of 0, which disables the target network.
         :param is_double: flag indicating whether to use the Double DQN algorithm for target value computation.
             If True, the algorithm uses the online network to select actions and the target network to
             evaluate their Q-values. This approach helps reduce the overestimation bias in Q-learning
@@ -363,20 +374,7 @@ class DQN(
         self.huber_loss_delta = huber_loss_delta
 
     def _target_q(self, buffer: ReplayBuffer, indices: np.ndarray) -> torch.Tensor:
-        obs_next_batch = Batch(
-            obs=buffer[indices].obs_next,
-            info=[None] * len(indices),
-        )  # obs_next: s_{t+n}
-        result = self.policy(obs_next_batch)
-        if self.use_target_network:
-            # target_Q = Q_old(s_, argmax(Q_new(s_, *)))
-            target_q = self.policy(obs_next_batch, model=self.model_old).logits
-        else:
-            target_q = result.logits
-        if self.is_double:
-            return target_q[np.arange(len(result.act)), result.act]
-        # Nature DQN, over estimate
-        return target_q.max(dim=1)[0]
+        return self._greedy_target_q(buffer, indices, is_double=self.is_double)
 
     def _update_with_batch(
         self,
@@ -390,13 +388,12 @@ class DQN(
         td_error = returns - q
 
         if self.huber_loss_delta is not None:
-            y = q.reshape(-1, 1)
-            t = returns.reshape(-1, 1)
-            loss = torch.nn.functional.huber_loss(
-                y, t, delta=self.huber_loss_delta, reduction="mean"
+            per_sample_loss = torch.nn.functional.huber_loss(
+                q, returns, delta=self.huber_loss_delta, reduction="none"
             )
         else:
-            loss = (td_error.pow(2) * weight).mean()
+            per_sample_loss = td_error.pow(2)
+        loss = (per_sample_loss * weight).mean()
 
         batch.weight = td_error  # prio-buffer
         self.optim.step(loss)

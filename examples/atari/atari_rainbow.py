@@ -19,7 +19,7 @@ from tianshou.data import (
     PrioritizedVectorReplayBuffer,
     VectorReplayBuffer,
 )
-from tianshou.env.atari import RainbowNet, make_atari_env
+from tianshou.env.atari import RainbowNet, frame_stack_buffer_options, make_atari_env
 from tianshou.highlevel.logger import LoggerFactoryDefault
 from tianshou.trainer import OffPolicyTrainerParams
 
@@ -131,27 +131,18 @@ def main(
         algorithm.load_state_dict(torch.load(resume_path, map_location=device))
         log.info(f"Loaded agent from: {resume_path}")
 
-    # replay buffer: `save_last_obs` and `stack_num` can be removed together
-    # when you have enough RAM
+    buffer_options = frame_stack_buffer_options(frames_stack)
     buffer: VectorReplayBuffer | PrioritizedVectorReplayBuffer
     if no_priority:
-        buffer = VectorReplayBuffer(
-            buffer_size,
-            buffer_num=len(training_envs),
-            ignore_obs_next=True,
-            save_only_last_obs=True,
-            stack_num=frames_stack,
-        )
+        buffer = VectorReplayBuffer(buffer_size, buffer_num=len(training_envs), **buffer_options)
     else:
         buffer = PrioritizedVectorReplayBuffer(
             buffer_size,
             buffer_num=len(training_envs),
-            ignore_obs_next=True,
-            save_only_last_obs=True,
-            stack_num=frames_stack,
             alpha=alpha,
             beta=beta,
             weight_norm=not no_weight_norm,
+            **buffer_options,
         )
 
     # collector
@@ -217,11 +208,9 @@ def main(
             buffer = PrioritizedVectorReplayBuffer(
                 buffer_size,
                 buffer_num=len(test_envs),
-                ignore_obs_next=True,
-                save_only_last_obs=True,
-                stack_num=frames_stack,
                 alpha=alpha,
                 beta=beta,
+                **buffer_options,
             )
             collector = Collector[CollectStats](
                 algorithm, test_envs, buffer, exploration_noise=True

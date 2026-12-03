@@ -15,7 +15,7 @@ from tianshou.algorithm.modelfree.discrete_sac import DiscreteSACPolicy
 from tianshou.algorithm.modelfree.sac import AutoAlpha
 from tianshou.algorithm.optim import AdamOptimizerFactory
 from tianshou.data import Collector, CollectStats, VectorReplayBuffer
-from tianshou.env.atari import DQNet, make_atari_env
+from tianshou.env.atari import DQNet, frame_stack_buffer_options, make_atari_env
 from tianshou.highlevel.logger import LoggerFactoryDefault
 from tianshou.trainer import OffPolicyTrainerParams
 from tianshou.utils.net.discrete import (
@@ -155,15 +155,8 @@ def main(
         algorithm.load_state_dict(torch.load(resume_path, map_location=device))
         log.info(f"Loaded agent from: {resume_path}")
 
-    # replay buffer: `save_last_obs` and `stack_num` can be removed together
-    # when you have enough RAM
-    buffer = VectorReplayBuffer(
-        buffer_size,
-        buffer_num=len(training_envs),
-        ignore_obs_next=True,
-        save_only_last_obs=True,
-        stack_num=frames_stack,
-    )
+    buffer_options = frame_stack_buffer_options(frames_stack)
+    buffer = VectorReplayBuffer(buffer_size, buffer_num=len(training_envs), **buffer_options)
     # collector
     training_collector = Collector[CollectStats](
         algorithm, training_envs, buffer, exploration_noise=True
@@ -212,13 +205,7 @@ def main(
         test_envs.seed(seed)
         if save_buffer_name:
             log.info(f"Generate buffer with size {buffer_size}")
-            buffer = VectorReplayBuffer(
-                buffer_size,
-                buffer_num=len(test_envs),
-                ignore_obs_next=True,
-                save_only_last_obs=True,
-                stack_num=frames_stack,
-            )
+            buffer = VectorReplayBuffer(buffer_size, buffer_num=len(test_envs), **buffer_options)
             collector = Collector[CollectStats](
                 algorithm, test_envs, buffer, exploration_noise=True
             )

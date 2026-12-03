@@ -14,7 +14,7 @@ from tianshou.algorithm.algorithm_base import Algorithm
 from tianshou.algorithm.modelfree.fqf import FQFPolicy
 from tianshou.algorithm.optim import AdamOptimizerFactory, RMSpropOptimizerFactory
 from tianshou.data import Collector, CollectStats, VectorReplayBuffer
-from tianshou.env.atari import DQNet, make_atari_env
+from tianshou.env.atari import DQNet, frame_stack_buffer_options, make_atari_env
 from tianshou.highlevel.logger import LoggerFactoryDefault
 from tianshou.trainer import OffPolicyTrainerParams
 from tianshou.utils.net.discrete import FractionProposalNetwork, FullQuantileFunction
@@ -121,15 +121,8 @@ def main(
         algorithm.load_state_dict(torch.load(resume_path, map_location=device))
         log.info(f"Loaded agent from: {resume_path}")
 
-    # replay buffer: `save_last_obs` and `stack_num` can be removed together
-    # when you have enough RAM
-    buffer = VectorReplayBuffer(
-        buffer_size,
-        buffer_num=len(training_envs),
-        ignore_obs_next=True,
-        save_only_last_obs=True,
-        stack_num=frames_stack,
-    )
+    buffer_options = frame_stack_buffer_options(frames_stack)
+    buffer = VectorReplayBuffer(buffer_size, buffer_num=len(training_envs), **buffer_options)
 
     # collectors
     training_collector = Collector[CollectStats](
@@ -187,13 +180,7 @@ def main(
         test_envs.seed(seed)
         if save_buffer_name:
             log.info(f"Generate buffer with size {buffer_size}")
-            buffer = VectorReplayBuffer(
-                buffer_size,
-                buffer_num=len(test_envs),
-                ignore_obs_next=True,
-                save_only_last_obs=True,
-                stack_num=frames_stack,
-            )
+            buffer = VectorReplayBuffer(buffer_size, buffer_num=len(test_envs), **buffer_options)
             collector = Collector[CollectStats](
                 algorithm, test_envs, buffer, exploration_noise=True
             )
