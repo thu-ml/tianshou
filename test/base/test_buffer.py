@@ -616,6 +616,7 @@ def test_segtree() -> None:
         assert naive[:index].sum() <= scalar <= naive[: index + 1].sum()
     tree = SegmentTree(10)
     tree[np.arange(3)] = np.array([0.1, 0, 0.1])
+    assert tree.min_positive() == 0.1
     assert np.allclose(
         tree.get_prefix_sum_idx(np.array([0, 0.1, 0.1 + 1e-6, 0.2 - 1e-6])),
         [0, 0, 2, 2],
@@ -665,6 +666,7 @@ def test_pickle() -> None:
                 ),
             ),
         )
+    pbuf.update_weight(np.array([0, 1]), np.array([0.25, 4.0]))
     # save & load
     _vbuf = pickle.loads(pickle.dumps(vbuf))
     _pbuf = pickle.loads(pickle.dumps(pbuf))
@@ -674,7 +676,9 @@ def test_pickle() -> None:
     assert np.allclose(_pbuf.act, pbuf.act)
     # make sure the meta var is identical
     assert _vbuf.stack_num == vbuf.stack_num
-    assert np.allclose(_pbuf.weight[np.arange(len(_pbuf))], pbuf.weight[np.arange(len(pbuf))])
+    indices = np.arange(len(pbuf))
+    np.testing.assert_allclose(_pbuf.weight[indices], pbuf.weight[indices])
+    np.testing.assert_allclose(_pbuf.get_weight(indices), pbuf.get_weight(indices))
 
 
 def test_hdf5() -> None:
@@ -1590,6 +1594,16 @@ def test_get_vector_replay_buffer_indices(
         buffer.get_buffer_indices(6, 3)
 
 
+def _prioritized_buffer(
+    total_size: int, buffer_num: int, *, weight_norm: bool = True
+) -> PrioritizedReplayBuffer:
+    if buffer_num == 1:
+        return PrioritizedReplayBuffer(total_size, alpha=0.5, beta=0.5, weight_norm=weight_norm)
+    return PrioritizedVectorReplayBuffer(
+        total_size, buffer_num, alpha=0.5, beta=0.5, weight_norm=weight_norm
+    )
+
+
 @pytest.mark.parametrize("buffer_num", [1, 3])
 @pytest.mark.parametrize("keep_statistics", [False, True])
 def test_prioritized_reset_removes_old_samples(
@@ -1597,10 +1611,7 @@ def test_prioritized_reset_removes_old_samples(
     keep_statistics: bool,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    if buffer_num == 1:
-        buffer = PrioritizedReplayBuffer(4, alpha=0.5, beta=0.5)
-    else:
-        buffer = PrioritizedVectorReplayBuffer(4 * buffer_num, buffer_num, alpha=0.5, beta=0.5)
+    buffer = _prioritized_buffer(4 * buffer_num, buffer_num)
     buffer_ids = np.arange(buffer_num)
     for step in range(4):
         batch = cast(
@@ -1635,30 +1646,32 @@ def test_prioritized_reset_removes_old_samples(
     np.testing.assert_array_equal(buffer.get_weight(new_indices), np.ones(1))
 
 
-@pytest.mark.parametrize("buffer_num", [1, 3])
-def test_prioritized_weights_without_weight_norm(buffer_num: int) -> None:
-    alpha, beta = 0.6, 0.4
-    if buffer_num == 1:
-        buffer = PrioritizedReplayBuffer(4, alpha=alpha, beta=beta, weight_norm=False)
-    else:
-        buffer = PrioritizedVectorReplayBuffer(
-            4 * buffer_num, buffer_num, alpha=alpha, beta=beta, weight_norm=False
-        )
-    buffer_ids = np.arange(buffer_num)
-    for step in range(4):
-        batch = cast(
-            RolloutBatchProtocol,
-            Batch(obs=step, act=0, rew=1.0, terminated=False, truncated=False, obs_next=step + 1),
-        )
-        buffer.add(Batch.stack([batch] * buffer_num), buffer_ids=buffer_ids)
-    indices = np.arange(buffer.maxsize)
-    buffer.update_weight(indices, np.linspace(0.25, 4.0, buffer.maxsize))
+@pytest.mark.parametrize("buffer_num", [1, 2])
+@pytest.mark.parametrize(("weight_norm", "expected"), [(False, 0.5), (True, 1.0)])
+def test_prioritized_weights(
+    buffer_num: int,
+    weight_norm: bool,
+    expected: float,
+    dummy_rollout_batch: RolloutBatchProtocol,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    buffer = _prioritized_buffer(2, buffer_num, weight_norm=weight_norm)
+    row = Batch.stack([dummy_rollout_batch])
+    for buffer_id in (0, buffer_num - 1):
+        buffer.add(row, buffer_ids=[buffer_id])
+    buffer.update_weight(np.arange(2), np.array([0.25, 4.0]))
 
-    # The tree holds priority ** alpha, i.e. the unnormalized sampling probability P(j).
-    # Importance weights are (P(j) / P_min) ** -beta, so the lowest-priority transition
-    # gets weight 1 and all other transitions get smaller weights.
-    sampling_priorities = np.asarray(buffer.weight[indices])
-    expected = (sampling_priorities / sampling_priorities.min()) ** (-beta)
-    np.testing.assert_allclose(buffer.get_weight(indices), expected)
-    sampled, sampled_indices = buffer.sample(64)
-    np.testing.assert_allclose(sampled.weight, expected[sampled_indices])
+    # Sample only the higher priority so batch and buffer normalization differ.
+    monkeypatch.setattr(np.random, "rand", lambda size: np.full(size, 0.9))
+    sampled, indices = buffer.sample(1)
+    assert indices.item() == 1
+    assert sampled.weight.item() == pytest.approx(expected)
+    assert buffer.get_weight(1) == pytest.approx(0.5)
+
+    # The minimum can rise both on a priority update and on a circular overwrite.
+    buffer.update_weight(np.array([0]), np.array([4.0]))
+    assert buffer.get_weight(1) == pytest.approx(1.0)
+    buffer.update_weight(np.array([0]), np.array([0.0]))
+    assert buffer.get_weight(1) < 0.5
+    buffer.add(row, buffer_ids=[0])
+    assert buffer.get_weight(1) == pytest.approx(1.0)

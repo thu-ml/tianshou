@@ -36,16 +36,24 @@ class PrioritizedReplayBuffer(ReplayBuffer):
         assert alpha > 0.0
         assert beta >= 0.0
         self._alpha, self._beta = alpha, beta
-        self._max_prio = self._min_prio = 1.0
+        self._max_prio = 1.0
         # save weight directly in this class instead of self._meta
         self.weight = SegmentTree(size)
         self.__eps = np.finfo(np.float32).eps.item()
-        self.options.update(alpha=alpha, beta=beta)
+        self.options.update(alpha=alpha, beta=beta, weight_norm=weight_norm)
         self._weight_norm = weight_norm
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        super().__setstate__(state)
+        if "weight_norm" not in self.options:
+            # Older vector buffers retained the requested setting only on their children.
+            if "buffers" in state:
+                self._weight_norm = self.buffers[0]._weight_norm
+            self.options["weight_norm"] = self._weight_norm
 
     def reset(self, keep_statistics: bool = False) -> None:
         super().reset(keep_statistics=keep_statistics)
-        self._max_prio = self._min_prio = 1.0
+        self._max_prio = 1.0
         # A prioritized buffer manager owns the tree; its children have no weight attribute.
         if "weight" in self.__dict__:
             self.weight = SegmentTree(self.maxsize)
@@ -80,11 +88,8 @@ class PrioritizedReplayBuffer(ReplayBuffer):
         the sampling process (some transition tuples are sampled more often so their
         losses are weighted less).
         """
-        # important sampling weight calculation
-        # original formula: ((p_j/p_sum*N)**(-beta))/((p_min/p_sum*N)**(-beta))
-        # simplified formula: (p_j/p_min)**(-beta)
-        # self.weight stores priority**alpha, but _min_prio is a raw priority
-        return (self.weight[index] / self._min_prio**self._alpha) ** (-self._beta)
+        # Both values are sampling priorities (p ** alpha). Empty leaves have zero mass.
+        return (self.weight[index] / self.weight.min_positive()) ** (-self._beta)
 
     def update_weight(self, index: np.ndarray, new_weight: np.ndarray | torch.Tensor) -> None:
         """Update priority weight by index in this buffer.
@@ -95,7 +100,6 @@ class PrioritizedReplayBuffer(ReplayBuffer):
         weight = np.abs(to_numpy(new_weight)) + self.__eps
         self.weight[index] = weight**self._alpha
         self._max_prio = max(self._max_prio, weight.max())
-        self._min_prio = min(self._min_prio, weight.min())
 
     def __getitem__(self, index: IndexType) -> PrioBatchProtocol:
         indices: Sequence[int] | np.ndarray
