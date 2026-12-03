@@ -30,11 +30,8 @@ class TrainingConfig(ToStringMixin):
     For online training, the number of training steps in each epoch is indirectly determined by
     :attr:`epoch_num_steps`: As many training steps will be performed as are required in
     order to reach :attr:`epoch_num_steps` total steps in the training environments.
-    Specifically, if the number of transitions collected per step is `c` (see
-    :attr:`collection_step_num_env_steps`) and :attr:`epoch_num_steps` is set to `s`, then the number
-    of training steps per epoch is `ceil(s / c)`.
-    Therefore, if `max_epochs = e`, the total number of environment steps taken during training
-    can be computed as `e * ceil(s / c) * c`.
+    The last collection can overshoot this target. Only completed transitions
+    count toward it; an automatic reset does not count as a step.
 
     For offline training, the number of training steps per epoch is equal to :attr:`epoch_num_steps`.
     """
@@ -70,11 +67,8 @@ class TrainingConfig(ToStringMixin):
 
     This is mutually exclusive with :attr:`collection_step_num_episodes`, and one of the two must be set.
 
-    Note that the exact number can be reached only if this is a multiple of the number of
-    training environments being used, as each training environment will produce the same
-    (non-zero) number of transitions.
-    Specifically, if this is set to `n` and `m` training environments are used, then the total
-    number of transitions collected per collection step is `ceil(n / m) * m =: c`.
+    This is a lower bound. Each reply is processed in full, but a reply
+    can contain both transitions and initial observations.
 
     See :attr:`max_epochs` for information on the total number of environment steps being
     collected during training.
@@ -82,9 +76,9 @@ class TrainingConfig(ToStringMixin):
 
     collection_step_num_episodes: int | None = None
     """
-    the number of episodes to collect in each collection step before the network update within
-    each training step. If this is set, the number of environment steps collected in each
-    collection step is the sum of the lengths of the episodes collected.
+    The number of episodes to finish before the network update. Synchronous
+    collection is exact; asynchronous collection may finish more. A resumed
+    episode can include transitions from a previous collection.
 
     This is mutually exclusive with :attr:`collection_step_num_env_steps`, and one of the two must be set.
     """
@@ -155,15 +149,6 @@ class TrainingConfig(ToStringMixin):
                 f"Setting test_step_num_episodes to num_test_envs ({self.num_test_envs}) since it was -1."
             )
             self.test_step_num_episodes = self.num_test_envs
-        if (
-            self.test_step_num_episodes != 0
-            and self.test_step_num_episodes % self.num_test_envs != 0
-        ):
-            log.warning(
-                f"Number of test episodes ({self.test_step_num_episodes} "
-                f"is not divisible by the number of test environments ({self.num_test_envs}). "
-                f"This can cause unnecessary memory usage, it is recommended to adjust this.",
-            )
 
         assert (
             sum(
@@ -187,11 +172,8 @@ class OnlineTrainingConfig(TrainingConfig):
 
     This is mutually exclusive with :attr:`collection_step_num_episodes`, and one of the two must be set.
 
-    Note that the exact number can be reached only if this is a multiple of the number of
-    training environments being used, as each training environment will produce the same
-    (non-zero) number of transitions.
-    Specifically, if this is set to `n` and `m` training environments are used, then the total
-    number of transitions collected per collection step is `ceil(n / m) * m =: c`.
+    This is a lower bound. Each reply is processed in full, but a reply
+    can contain both transitions and initial observations.
 
     See :attr:`max_epochs` for information on the total number of environment steps being
     collected during training.
@@ -199,9 +181,9 @@ class OnlineTrainingConfig(TrainingConfig):
 
     collection_step_num_episodes: int | None = None
     """
-    the number of episodes to collect in each collection step before the network update within
-    each training step. If this is set, the number of environment steps collected in each
-    collection step is the sum of the lengths of the episodes collected.
+    The number of episodes to finish before the network update. Synchronous
+    collection is exact; asynchronous collection may finish more. A resumed
+    episode can include transitions from a previous collection.
 
     This is mutually exclusive with :attr:`collection_step_num_env_steps`, and one of the two must be set.
     """

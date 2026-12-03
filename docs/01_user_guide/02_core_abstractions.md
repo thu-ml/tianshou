@@ -86,36 +86,72 @@ during training and convenience during inference.
 
 ## Collector
 
-The class **{class}`~tianshou.data.Collector`** bridges the gap between the policy and the environment(s), 
-managing the process of gathering experience data. 
-It enables efficient interaction with both single environments and vectorized environments (multiple parallel environments).
+Use {class}`~tianshou.data.Collector` with a single Gymnasium environment,
+a Tianshou vector environment, or a native Gymnasium EnvPool. The environment
+selects synchronous or asynchronous collection. Call `collector.reset()` once,
+then call `collect(n_step=...)` or `collect(n_episode=...)` to continue the same stream.
 
-### Data Collection
+### Episode boundaries
 
-The Collector's primary method, {meth}`~tianshou.data.Collector.collect`, orchestrates the environment interaction loop. It can collect either:
-- a specified number of steps (`n_step`): useful for maintaining consistent training batch sizes
-- a specified number of episodes (`n_episode`): useful for evaluation or when episode-level statistics are important
+Vector environments return a dictionary of columns on both `reset` and `step`.
+The policy sees these columns as a `Batch` in `batch.info`. For example, if workers
+2 and 0 report `{"score": 3}` and `{}`, the columns include `env_id=[2, 0]` and
+`score=[3, 0]`. Tianshou uses `Batch.stack` defaults for missing values; a field
+absent from every worker can be absent from the reply.
 
-During collection, the Collector ...
-1. obtains observations from the environment(s),
-2. calls the policy to compute actions,
-3. steps the environment(s) with these actions,
-4. stores the resulting transitions (observation, action, reward, next observation, termination flags, and info) in the replay buffer,
-5. manages episode boundaries and reset logic,
-6. collects statistics such as episode returns, lengths, and collection speed.
+Under next-step autoreset, a terminal row contains the actual final observation.
+The next request for that worker ignores its action and returns an initial
+observation. If a reply has `env_id=[2, 0]` and `elapsed_step=[0, 3]`, only
+worker 0 contributes a transition. The collector never samples an action for a
+terminal observation and never writes a reset to replay.
 
-### Hooks and Extensibility
+- `n_step` is a lower bound. Use `result.n_collected_steps` for the actual number.
+- `n_episode` is exact in synchronous mode. Asynchronous collection processes
+  the whole reply, so multiple episodes can finish together. Actions still in
+  flight can return in a later call. Use synchronous environments for evaluation
+  and on-policy training.
 
-The Collector supports customization through hooks that can be triggered at different points in the collection process:
-- **step hooks**: called after each environment step
-- **episode done hooks**: called when episodes complete
+### Explicit resets
 
-These hooks enable custom logging, curriculum learning, or other dynamic behaviors during data collection.
+`reset_env()` and `collect(reset_before_collect=True, ...)` keep replay and
+reject unfinished episodes. Use `reset()` to discard replay and restart.
+Use `gym_reset_kwargs` only for explicit, full resets of Tianshou environments.
+Configure a native EnvPool (including seeds) when creating it. To restart a
+native async EnvPool with outstanding requests, use a new pool.
+A trainer continues a live prefill and starts each evaluation after `test_fn`,
+using separate environments and replay.
 
-### Vectorized Environments
+### Hooks
 
-The Collector seamlessly handles vectorized environments, where multiple environment instances run in parallel. 
-This significantly speeds up data collection while maintaining correct episode boundaries and statistics for each environment instance.
+Use synchronous collection with a dedicated empty buffer and `stack_num=1`.
+Hooks may observe and return `None`, or return a dictionary of numeric or boolean
+arrays with fixed keys, shapes and dtypes. The first axis indexes transitions.
+
+```python
+from tianshou.data import Collector
+from tianshou.data.collector import EpisodeRolloutHookMCReturn, StepHookInput
+
+
+def annotate(step: StepHookInput):
+    return {"positive": step.rew > 0}
+
+
+collector = Collector(
+    policy, envs, on_step_hook=annotate, on_episode_done_hook=EpisodeRolloutHookMCReturn()
+)
+collector.reset()
+collector.collect(n_episode=2)
+data = collector.buffer[:]
+positive = data.policy.step.positive
+returns = data.policy.episode.mc_return_to_go
+```
+
+Step hooks see only real transitions. `StepHookAddActionDistribution` records
+categorical probabilities or normal parameters, not random actions. Episode
+hooks require `n_episode`, scalar fields per transition, and non-cached replay
+large enough to retain each complete episode. The collector reserves
+`policy.step`, `policy.episode` and `policy.hidden_state`. Return recurrent
+state in the policy result's `state` field.
 
 ## Trainer
 

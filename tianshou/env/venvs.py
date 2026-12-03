@@ -5,6 +5,7 @@ import gymnasium as gym
 import numpy as np
 import torch
 
+from tianshou.data.batch import Batch
 from tianshou.env.utils import ENV_TYPE, gym_new_venv_step_type
 from tianshou.env.worker import (
     DummyEnvWorker,
@@ -53,9 +54,9 @@ class BaseVectorEnv:
 
         envs.seed(2)  # which is equal to the next line
         envs.seed([2, 3, 4, 5, 6, 7, 8, 9])  # set specific seed for each env
-        obs = envs.reset()  # reset all environments
-        obs = envs.reset([0, 5, 7])  # reset 3 specific environments
-        obs, rew, done, info = envs.step([1] * 8)  # step synchronously
+        obs, info = envs.reset()  # reset all environments
+        obs, info = envs.reset([0, 5, 7])  # reset 3 specific environments
+        obs, rew, terminated, truncated, info = envs.step([1] * 8)
         envs.render()  # render all environments
         envs.close()  # close all environments
 
@@ -109,14 +110,9 @@ class BaseVectorEnv:
             f"timeout is {timeout}, it should be positive if provided!"
         )
         self.is_async = self.wait_num != len(env_fns) or timeout is not None
-        self.waiting_conn: list[EnvWorker] = []
-        # environments in self.ready_id is actually ready
-        # but environments in self.waiting_id are just waiting when checked,
-        # and they may be ready now, but this is not known until we check it
-        # in the step() function
-        self.waiting_id: list[int] = []
-        # all environments are ready in the beginning
-        self.ready_id = list(range(self.env_num))
+        self._waiting: dict[EnvWorker, int] = {}
+        # Zero means that the next request starts an episode, not an action.
+        self._next_step = np.zeros(self.env_num, dtype=int)
         self.is_closed = False
 
     def _assert_is_not_closed(self) -> None:
@@ -158,8 +154,7 @@ class BaseVectorEnv:
         """
         self._assert_is_not_closed()
         id = self._wrap_id(id)
-        if self.is_async:
-            self._assert_id(id)
+        self._assert_id(id)
 
         return [self.workers[j].get_env_attr(key) for j in id]
 
@@ -181,8 +176,7 @@ class BaseVectorEnv:
         """
         self._assert_is_not_closed()
         id = self._wrap_id(id)
-        if self.is_async:
-            self._assert_id(id)
+        self._assert_id(id)
         for j in id:
             self.workers[j].set_env_attr(key, value)
 
@@ -194,133 +188,122 @@ class BaseVectorEnv:
             return list(range(self.env_num))
         return [id] if np.isscalar(id) else id  # type: ignore
 
-    def _assert_id(self, id: list[int] | np.ndarray) -> None:
-        for i in id:
-            assert i not in self.waiting_id, (
-                f"Cannot interact with environment {i} which is stepping now."
-            )
-            assert i in self.ready_id, f"Can only interact with ready environments {self.ready_id}."
+    def _assert_id(self, ids: list[int] | np.ndarray) -> None:
+        if not len(ids) or len(set(ids)) != len(ids):
+            raise ValueError("Expected distinct, non-empty environment IDs.")
+        for i in ids:
+            if not 0 <= i < self.env_num or self.workers[i] in self._waiting:
+                raise ValueError(f"Environment {i} is not available for a new request.")
 
-    # TODO: for now, has to be kept in sync with reset in EnvPoolMixin
-    #  In particular, can't rename env_id to env_ids
+    def _start_reset(self, env_id: int | list[int] | np.ndarray | None, **kwargs: Any) -> None:
+        if env_id is None:
+            # A full restart is a barrier: no reply from the old run may survive.
+            while self._waiting:
+                worker, _ = self._waiting.popitem()
+                worker.recv()
+        ids = self._wrap_id(env_id)
+        self._submit(ids, None, **kwargs)
+
     def reset(
         self,
         env_id: int | list[int] | np.ndarray | None = None,
         **kwargs: Any,
-    ) -> tuple[np.ndarray, np.ndarray]:
-        """Reset the state of some envs and return initial observations.
-
-        If id is None, reset the state of all the environments and return
-        initial observations, otherwise reset the specific environments with
-        the given id, either an int or a list.
-        """
+    ) -> tuple[np.ndarray, dict[str, Any]]:
+        """Reset the requested workers and wait for all of them, in request order."""
         self._assert_is_not_closed()
-        env_id = self._wrap_id(env_id)
-        if self.is_async:
-            self._assert_id(env_id)
+        self._start_reset(env_id, **kwargs)
+        workers = [self.workers[i] for i in self._wrap_id(env_id)]
+        obs, _, _, _, info = self._receive(workers)
+        return obs, info
 
-        # send(None) == reset() in worker
-        for id in env_id:
-            self.workers[id].send(None, **kwargs)
-        ret_list = [self.workers[id].recv() for id in env_id]
+    def async_reset(self, **kwargs: Any) -> None:
+        """Start fresh episodes for all workers. Retrieve the initial rows with recv()."""
+        self._assert_is_not_closed()
+        self._start_reset(None, **kwargs)
 
-        assert (
-            isinstance(ret_list[0], tuple | list)
-            and len(ret_list[0]) == 2
-            and isinstance(ret_list[0][1], dict)
-        ), "The environment does not adhere to the Gymnasium's API."
+    def send(
+        self,
+        action: np.ndarray | torch.Tensor,
+        env_id: int | list[int] | np.ndarray | None = None,
+    ) -> None:
+        """Submit one request per ID. The request after a terminal step ignores its action."""
+        self._assert_is_not_closed()
+        ids = self._wrap_id(env_id)
+        if len(action) != len(ids):
+            raise ValueError("Expected one action per environment ID.")
+        self._submit(ids, action)
 
-        obs_list = [r[0] for r in ret_list]
+    def _submit(
+        self,
+        ids: list[int] | np.ndarray,
+        action: np.ndarray | torch.Tensor | None,
+        **kwargs: Any,
+    ) -> None:
+        self._assert_id(ids)
+        if action is None:
+            self._next_step[ids] = 0
+        try:
+            for row, i in enumerate(ids):
+                worker = self.workers[i]
+                act = action[row] if action is not None and self._next_step[i] else None
+                worker.send(act, **kwargs)
+                self._waiting[worker] = i
+        except Exception:
+            # Drain just this submission. Older async requests are still valid.
+            for i in ids:
+                worker = self.workers[i]
+                if worker in self._waiting:
+                    del self._waiting[worker]
+                    worker.recv()
+            raise
 
-        if isinstance(obs_list[0], tuple):  # type: ignore
-            raise TypeError(
-                "Tuple observation space is not supported. ",
-                "Please change it to array or dict space",
-            )
-        return _stack_observations(obs_list), np.array([r[1] for r in ret_list])
+    def recv(self) -> gym_new_venv_step_type:
+        """Receive the next batch, including any initial observations (elapsed_step == 0)."""
+        self._assert_is_not_closed()
+        if not self._waiting:
+            raise RuntimeError("No pending requests. Call send() or async_reset() first.")
+        workers = list(self._waiting)
+        if not self.is_async:
+            return self._receive(workers)
+        ready: list[EnvWorker] = []
+        while not ready:
+            ready = self.worker_class.wait(workers, min(self.wait_num, len(workers)), self.timeout)
+        return self._receive(ready)
+
+    def _receive(self, workers: list[EnvWorker]) -> gym_new_venv_step_type:
+        ids = np.array([self._waiting.pop(w) for w in workers])
+        elapsed = self._next_step[ids]
+        results = [w.recv() for w in workers]
+        if (elapsed == 0).any():
+            # Mixed batches can contain vector rewards and two-item reset replies.
+            zero = np.zeros_like(next((r[1] for r in results if len(r) == 5), 0.0))
+            for i, result in enumerate(results):
+                if len(result) == 2:
+                    results[i] = result[0], zero, np.array(False), np.array(False), result[1]
+        obs, rew, terminated, truncated, infos = zip(*results, strict=True)
+        if isinstance(obs[0], tuple):
+            raise TypeError("Use arrays or dictionaries instead of tuple observations.")
+        term, trunc = np.stack(terminated), np.stack(truncated)
+        info: Batch = Batch.stack(infos)
+        info.env_id = ids
+        info.elapsed_step = elapsed
+        result = _stack_observations(obs), np.stack(rew), term, trunc, info.to_dict()
+        self._next_step[ids] = np.where(term | trunc, 0, elapsed + 1)
+        return result
 
     def step(
         self,
-        action: np.ndarray | torch.Tensor | None,
-        id: int | list[int] | np.ndarray | None = None,
+        action: np.ndarray | torch.Tensor,
+        env_id: int | list[int] | np.ndarray | None = None,
     ) -> gym_new_venv_step_type:
-        """Run one timestep of some environments' dynamics.
+        """Send actions and receive a batch. Each row belongs to its info["env_id"].
 
-        If id is None, run one timestep of all the environments` dynamics;
-        otherwise run one timestep for some environments with given id,  either
-        an int or a list. When the end of episode is reached, you are
-        responsible for calling reset(id) to reset this environment`s state.
-
-        Accept a batch of action and return a tuple (batch_obs, batch_rew,
-        batch_done, batch_info) in numpy format.
-
-        :param numpy.ndarray action: a batch of action provided by the agent.
-            If the venv is async, the action can be None, which will result
-            in all arrays in the returned tuple being empty.
-
-        :return: A tuple consisting of either:
-
-            * ``obs`` a numpy.ndarray, the agent's observation of current environments
-            * ``rew`` a numpy.ndarray, the amount of rewards returned after \
-                previous actions
-            * ``terminated`` a numpy.ndarray, whether these episodes have been \
-                terminated
-            * ``truncated`` a numpy.ndarray, whether these episodes have been truncated
-            * ``info`` a numpy.ndarray, contains auxiliary diagnostic \
-                information (helpful for debugging, and sometimes learning)
-
-        For the async simulation:
-
-        Provide the given action to the environments. The action sequence
-        should correspond to the ``id`` argument, and the ``id`` argument
-        should be a subset of the ``env_id`` in the last returned ``info``
-        (initially they are env_ids of all the environments). If action is
-        None, fetch unfinished step() calls instead.
+        Like EnvPool, a request before the first step or after termination or
+        truncation returns the initial observation, zero reward and false flags.
+        In async mode replies may include workers submitted in earlier calls.
         """
-        self._assert_is_not_closed()
-        id = self._wrap_id(id)
-        if not self.is_async:
-            if action is None:
-                raise ValueError("action must be not-None for non-async")
-            assert len(action) == len(id)
-            for i, j in enumerate(id):
-                self.workers[j].send(action[i])
-            result = []
-            for j in id:
-                env_return = self.workers[j].recv()
-                env_return[-1]["env_id"] = j
-                result.append(env_return)
-        else:
-            if action is not None:
-                self._assert_id(id)
-                assert len(action) == len(id)
-                for act, env_id in zip(action, id, strict=True):
-                    self.workers[env_id].send(act)
-                    self.waiting_conn.append(self.workers[env_id])
-                    self.waiting_id.append(env_id)
-                self.ready_id = [x for x in self.ready_id if x not in id]
-            ready_conns: list[EnvWorker] = []
-            while not ready_conns:
-                ready_conns = self.worker_class.wait(self.waiting_conn, self.wait_num, self.timeout)
-            result = []
-            for conn in ready_conns:
-                waiting_index = self.waiting_conn.index(conn)
-                self.waiting_conn.pop(waiting_index)
-                env_id = self.waiting_id.pop(waiting_index)
-                # env_return can be (obs, reward, done, info) or
-                # (obs, reward, terminated, truncated, info)
-                env_return = conn.recv()
-                env_return[-1]["env_id"] = env_id  # Add `env_id` to info
-                result.append(env_return)
-                self.ready_id.append(env_id)
-        obs_list, rew_list, term_list, trunc_list, info_list = tuple(zip(*result, strict=True))
-        return (
-            _stack_observations(obs_list),
-            np.stack(rew_list),
-            np.stack(term_list),
-            np.stack(trunc_list),
-            np.stack(info_list),
-        )
+        self.send(action, env_id)
+        return self.recv()
 
     def seed(self, seed: int | list[int] | None = None) -> list[list[int] | None]:
         """Set the seed for all environments.
@@ -345,9 +328,9 @@ class BaseVectorEnv:
     def render(self, **kwargs: Any) -> list[Any]:
         """Render all of the environments."""
         self._assert_is_not_closed()
-        if self.is_async and len(self.waiting_id) > 0:
+        if self._waiting:
             raise RuntimeError(
-                f"Environments {self.waiting_id} are still stepping, cannot render them now.",
+                f"Environments {list(self._waiting.values())} are still stepping, cannot render them now.",
             )
         return [w.render(**kwargs) for w in self.workers]
 

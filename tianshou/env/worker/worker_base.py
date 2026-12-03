@@ -27,7 +27,7 @@ class EnvWorker(ABC):
         pass
 
     @abstractmethod
-    def send(self, action: np.ndarray | None) -> None:
+    def send(self, action: np.ndarray | None, **kwargs: Any) -> None:
         """Send action signal to low-level worker.
 
         When action is None, it indicates sending "reset" signal; otherwise
@@ -38,10 +38,7 @@ class EnvWorker(ABC):
     def recv(self) -> gym_new_venv_step_type | tuple[np.ndarray, dict]:
         """Receive result from low-level worker.
 
-        If the last "send" function sends a NULL action, it only returns a
-        single observation; otherwise it returns a tuple of (obs, rew, done,
-        info) or (obs, rew, terminated, truncated, info), based on whether
-        the environment is using the old step API or the new one.
+        A reset returns (obs, info); a step returns the Gymnasium five-tuple.
         """
         return self.result
 

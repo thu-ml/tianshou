@@ -7,7 +7,8 @@ from torch.distributions import Categorical, Normal
 
 from tianshou.algorithm.algorithm_base import TrainingStats, TrainingStatsWrapper
 from tianshou.data import Batch, CollectStats
-from tianshou.data.collector import CollectStepBatchProtocol, get_stddev_from_dist
+from tianshou.data.collector import get_stddev_from_dist
+from tianshou.data.types import RolloutBatchProtocol
 
 
 class DummyTrainingStatsWrapper(TrainingStatsWrapper):
@@ -71,7 +72,7 @@ class TestStats:
         dist: torch.distributions.Distribution,
     ) -> None:
         step_batch = cast(
-            CollectStepBatchProtocol,
+            RolloutBatchProtocol,
             Batch(
                 info={},
                 obs=np.array([1, 2, 3]),
@@ -80,13 +81,12 @@ class TestStats:
                 rew=np.array(1.0),
                 done=np.array(False),
                 terminated=np.array(False),
-                dist=dist,
             ).to_at_least_2d(),
         )
         stats = CollectStats()
         for _ in range(10):
-            stats.update_at_step_batch(step_batch)
-        stats.refresh_all_sequence_stats()
+            stats._record(step_batch, dist, np.array([], dtype=int), np.array([]))
+        stats._finalize(1.0)
         assert stats.n_collected_steps == 10
         assert stats.pred_dist_std_array is not None
         assert np.allclose(stats.pred_dist_std_array, get_stddev_from_dist(dist))

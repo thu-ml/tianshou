@@ -117,7 +117,7 @@ def test_replaybuffer(size: int = 10, bufsize: int = 20) -> None:
     batch.done = np.array([True])
     batch.terminated = np.array([False])
     batch.truncated = np.array([True])
-    batch.info.e = np.zeros([1, 4])  # type: ignore
+    batch.info.e = np.zeros([1, 4])
     batch: RolloutBatchProtocol = Batch.stack([batch])
     ptr, ep_rew, ep_len, ep_idx = b.add(batch, buffer_ids=[0])
     assert ptr.shape == (1,)
@@ -963,9 +963,9 @@ def test_replaybuffermanager() -> None:
     assert buf.prev(-1) == buf.prev(np.array([buf.maxsize - 1]))[0]
     assert buf.next(-1) == buf.next(np.array([buf.maxsize - 1]))[0]
     batch = buf._meta
-    batch.info = np.ones(buf.maxsize)
+    batch.info = Batch(value=np.ones(buf.maxsize))
     buf.set_batch(batch)
-    assert np.allclose(buf.buffers[-1].info, [1] * 5)
+    assert np.allclose(buf.buffers[-1].info.value, [1] * 5)
     assert buf.sample_indices(-1).tolist() == []
     assert np.array([ReplayBuffer(0, ignore_obs_next=True)]).dtype == object
 

@@ -46,15 +46,21 @@ class VectorEnvWrapper(BaseVectorEnv):
         self,
         env_id: int | list[int] | np.ndarray | None = None,
         **kwargs: Any,
-    ) -> tuple[np.ndarray, np.ndarray]:
+    ) -> tuple[np.ndarray, dict[str, Any]]:
         return self.venv.reset(env_id, **kwargs)
 
-    def step(
+    def async_reset(self, **kwargs: Any) -> None:
+        self.venv.async_reset(**kwargs)
+
+    def send(
         self,
-        action: np.ndarray | torch.Tensor | None,
-        id: int | list[int] | np.ndarray | None = None,
-    ) -> gym_new_venv_step_type:
-        return self.venv.step(action, id)
+        action: np.ndarray | torch.Tensor,
+        env_id: int | list[int] | np.ndarray | None = None,
+    ) -> None:
+        self.venv.send(action, env_id)
+
+    def recv(self) -> gym_new_venv_step_type:
+        return self.venv.recv()
 
     def seed(self, seed: int | list[int] | None = None) -> list[list[int] | None]:
         return self.venv.seed(seed)
@@ -89,34 +95,18 @@ class VectorEnvNormObs(VectorEnvWrapper):
         self,
         env_id: int | list[int] | np.ndarray | None = None,
         **kwargs: Any,
-    ) -> tuple[np.ndarray, np.ndarray]:
+    ) -> tuple[np.ndarray, dict[str, Any]]:
         obs, info = self.venv.reset(env_id, **kwargs)
+        return self._norm_obs(obs), info
 
-        if isinstance(obs, tuple):  # type: ignore
-            raise TypeError(
-                "Tuple observation space is not supported. ",
-                "Please change it to array or dict space",
-            )
-
-        if self.obs_rms and self.update_obs_rms:
-            self.obs_rms.update(obs)
-        obs = self._norm_obs(obs)
-        return obs, info
-
-    def step(
-        self,
-        action: np.ndarray | torch.Tensor | None,
-        id: int | list[int] | np.ndarray | None = None,
-    ) -> gym_new_venv_step_type:
-        step_results = self.venv.step(action, id)
-        if self.obs_rms and self.update_obs_rms:
-            self.obs_rms.update(step_results[0])
-        return (self._norm_obs(step_results[0]), *step_results[1:])
+    def recv(self) -> gym_new_venv_step_type:
+        obs, rew, terminated, truncated, info = self.venv.recv()
+        return self._norm_obs(obs), rew, terminated, truncated, info
 
     def _norm_obs(self, obs: np.ndarray) -> np.ndarray:
-        if self.obs_rms:
-            return self.obs_rms.norm(obs)  # type: ignore
-        return obs
+        if self.update_obs_rms:
+            self.obs_rms.update(obs)
+        return self.obs_rms.norm(obs)  # type: ignore
 
     def set_obs_rms(self, obs_rms: RunningMeanStd) -> None:
         """Use the supplied running statistics and their clipping threshold."""

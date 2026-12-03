@@ -1,16 +1,16 @@
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from typing import Any, cast
+from unittest.mock import Mock
 
 import gymnasium as gym
 import numpy as np
 import pytest
-import tqdm
+import torch
 
 import tianshou.data.collector as collector_module
 from test.base.env import MoveToRightEnv, NXEnv
-from tianshou.algorithm.algorithm_base import Policy, episode_mc_return_to_go
+from tianshou.algorithm.algorithm_base import Policy, TrainingStats, episode_mc_return_to_go
 from tianshou.data import (
-    AsyncCollector,
     Batch,
     CachedReplayBuffer,
     Collector,
@@ -21,14 +21,19 @@ from tianshou.data import (
 )
 from tianshou.data.batch import BatchProtocol
 from tianshou.data.collector import (
-    CollectActionBatchProtocol,
-    EpisodeBatchProtocol,
     EpisodeRolloutHookMCReturn,
     EpisodeRolloutHookMerged,
-    StepHook,
+    StepHookAddActionDistribution,
+    StepHookInput,
 )
 from tianshou.data.types import ObsBatchProtocol, RolloutBatchProtocol
-from tianshou.env import DummyVectorEnv, SubprocVectorEnv
+from tianshou.env import DummyVectorEnv, SubprocVectorEnv, VectorEnvNormObs
+from tianshou.trainer import (
+    OfflineTrainerParams,
+    OffPolicyTrainer,
+    OffPolicyTrainerParams,
+    OnPolicyTrainerParams,
+)
 
 try:
     import envpool
@@ -40,23 +45,18 @@ class MaxActionPolicy(Policy):
     def __init__(
         self,
         action_space: gym.spaces.Space | None = None,
-        dict_state: bool = False,
         need_state: bool = True,
-        action_shape: Sequence[int] | int | None = None,
     ) -> None:
         """Mock policy for testing, will always return an array of ones of the shape of the action space.
         Note that this doesn't make much sense for discrete action space (the output is then intepreted as
         logits, meaning all actions would be equally likely).
 
         :param action_space: the action space of the environment. If None, a dummy Box space will be used.
-        :param bool dict_state: if the observation of the environment is a dict
         :param bool need_state: if the policy needs the hidden state (for RNN)
         """
         action_space = action_space or gym.spaces.Box(-1, 1, (1,))
         super().__init__(action_space=action_space)
-        self.dict_state = dict_state
         self.need_state = need_state
-        self.action_shape = action_shape
 
     def forward(
         self,
@@ -71,16 +71,7 @@ class MaxActionPolicy(Policy):
                 state += np.int_(1)
             elif isinstance(state, dict) and state.get("hidden") is not None:
                 state["hidden"] += np.int_(1)
-        if self.dict_state:
-            if self.action_shape:
-                action_shape = self.action_shape
-            elif isinstance(batch.obs, Batch):
-                action_shape = len(batch.obs["index"])
-            else:
-                action_shape = len(batch.obs)
-            return Batch(act=np.ones(action_shape), state=state)
-        action_shape = self.action_shape if self.action_shape else len(batch.obs)
-        return Batch(act=np.ones(action_shape), state=state)
+        return Batch(act=np.ones(len(batch.obs)), state=state)
 
 
 @pytest.fixture()
@@ -131,13 +122,7 @@ def test_collector() -> None:
     rews = np.zeros(100)
     rews[:3] = [0, 1, 0]
     assert np.allclose(c_single_env.buffer.rew, rews)
-    # At this point, the buffer contains obs 0 -> 1 -> 0
-
-    # At start we have 3 entries in the buffer
-    # We collect 3 episodes, in addition to the transitions we have collected before
-    # 0 -> 1 -> 0 -> 0 (reset at collection start) -> 1 -> done (0) -> 1 -> done(0)
-    # obs_next: 1 -> 2 -> 1 -> 1 (reset at collection start) -> 2 -> 1 -> 2 -> 1 -> 2
-    # In total, we will have 3 + 6 = 9 entries in the buffer
+    # Finish the live episode and collect two more without writing resets.
     c_single_env.collect(n_episode=3)
     assert len(c_single_env.buffer) == 8
     assert np.allclose(c_single_env.buffer.obs[:10, 0], [0, 1, 0, 1, 0, 1, 0, 1, 0, 0])
@@ -203,34 +188,27 @@ def test_collector() -> None:
     rews[valid_indices] = [0, 1, 1, 0, 1, 0, 0, 1]
     assert np.allclose(c_subproc_venv_4_envs.buffer.rew, rews)
     c_subproc_venv_4_envs.collect(n_episode=4, random=True)
+    c_subproc_venv_4_envs.close()
 
     c_dummy_venv_4_envs = Collector[CollectStats](
         policy,
         dummy_venv_4_envs,
         VectorReplayBuffer(total_size=100, buffer_num=4),
     )
-    c_dummy_venv_4_envs.reset()
-    c_dummy_venv_4_envs.collect(n_episode=7)
-    obs1 = obs.copy()
-    obs1[[4, 5, 28, 29, 30]] = [0, 1, 0, 1, 2]
-    obs2 = obs.copy()
-    obs2[[28, 29, 30, 54, 55, 56, 57]] = [0, 1, 2, 0, 1, 2, 3]
-    c2obs = c_dummy_venv_4_envs.buffer.obs[:, 0]
-    assert np.all(c2obs == obs1) or np.all(c2obs == obs2)
-    c_dummy_venv_4_envs.reset_env()
-    c_dummy_venv_4_envs.reset_buffer()
-    assert c_dummy_venv_4_envs.collect(n_episode=8).n_collected_episodes == 8
-    valid_indices = [4, 5, 28, 29, 30, 54, 55, 56, 57]
-    obs[valid_indices] = [0, 1, 0, 1, 2, 0, 1, 2, 3]
-    assert np.all(c_dummy_venv_4_envs.buffer.obs[:, 0] == obs)
-    keys[valid_indices] = [1, 1, 1, 1, 1, 1, 1, 1, 1]
-    assert np.allclose(c_dummy_venv_4_envs.buffer.info["key"], keys)
-    for e in c_dummy_venv_4_envs.buffer.info["env"][valid_indices]:
-        assert isinstance(e, MoveToRightEnv)
-    env_ids[valid_indices] = [0, 0, 1, 1, 1, 2, 2, 2, 2]
-    assert np.allclose(c_dummy_venv_4_envs.buffer.info["env_id"], env_ids)
-    rews[valid_indices] = [0, 1, 0, 0, 1, 0, 0, 0, 1]
-    assert np.allclose(c_dummy_venv_4_envs.buffer.rew, rews)
+    for n_episode in (7, 8):
+        c_dummy_venv_4_envs.reset()
+        stats = c_dummy_venv_4_envs.collect(n_episode=n_episode)
+        assert stats.n_collected_episodes == n_episode
+        for i, buf in enumerate(c_dummy_venv_4_envs.buffer.buffers):
+            length = i + 2
+            times = np.tile(np.arange(length), (stats.lens == length).sum())
+            data = buf[:]
+            np.testing.assert_array_equal(data.obs[:, 0], times)
+            np.testing.assert_array_equal(data.obs_next[:, 0], times + 1)
+            np.testing.assert_array_equal(data.rew, times + 1 == length)
+            assert np.all(data.info.env_id == i)
+            assert np.all(data.info.key == 1)
+            assert all(isinstance(e, MoveToRightEnv) for e in data.info.env)
     c_dummy_venv_4_envs.collect(n_episode=4, random=True)
 
     # test corner case
@@ -255,144 +233,56 @@ def test_collector() -> None:
         c_suproc_new.reset()
         c_suproc_new.collect(n_step=6)
         assert c_suproc_new.buffer.obs.dtype == object
+        c_suproc_new.close()
 
 
-@pytest.fixture()
-def async_collector_and_env_lens() -> tuple[AsyncCollector, list[int]]:
-    env_lens = [2, 3, 4, 5]
-    env_fns = [lambda x=i: MoveToRightEnv(size=x, sleep=0.001, random_sleep=True) for i in env_lens]
-
-    venv = SubprocVectorEnv(env_fns, wait_num=len(env_fns) - 1)
-    policy = MaxActionPolicy()
-    bufsize = 60
-    async_collector = AsyncCollector(
-        policy,
-        venv,
-        VectorReplayBuffer(total_size=bufsize * 4, buffer_num=4),
-    )
-    async_collector.reset()
-    return async_collector, env_lens
-
-
-class TestAsyncCollector:
-    def test_collect_without_argument_gives_error(
-        self,
-        async_collector_and_env_lens: tuple[AsyncCollector, list[int]],
-    ) -> None:
-        c1, env_lens = async_collector_and_env_lens
+def test_async_subprocess_collection() -> None:
+    sizes = [2, 3, 4, 5]
+    env_fns = [lambda n=n: MoveToRightEnv(n, sleep=0.001, random_sleep=True) for n in sizes]
+    env = SubprocVectorEnv(env_fns, wait_num=3)
+    # A multiple of every episode length keeps physical slots aligned even after wrapping.
+    replay = VectorReplayBuffer(60 * len(sizes), len(sizes))
+    collector = Collector[CollectStats](MaxActionPolicy(), env, replay)
+    try:
+        collector.reset()
         with pytest.raises(ValueError):
-            c1.collect()
+            collector.collect()
+        assert collector.collect(n_episode=1).n_collected_episodes >= 1
 
-    def test_collect_one_episode_async(
-        self,
-        async_collector_and_env_lens: tuple[AsyncCollector, list[int]],
-    ) -> None:
-        c1, env_lens = async_collector_and_env_lens
-        result = c1.collect(n_episode=1)
-        assert result.n_collected_episodes >= 1
-
-    def test_enough_episodes_two_collection_cycles_n_episode_without_reset(
-        self,
-        async_collector_and_env_lens: tuple[AsyncCollector, list[int]],
-    ) -> None:
-        c1, env_lens = async_collector_and_env_lens
-        n_episode = 2
-        result_c1 = c1.collect(n_episode=n_episode, reset_before_collect=False)
-        assert result_c1.n_collected_episodes >= n_episode
-        result_c2 = c1.collect(n_episode=n_episode, reset_before_collect=False)
-        assert result_c2.n_collected_episodes >= n_episode
-
-    def test_enough_episodes_two_collection_cycles_n_episode_with_reset(
-        self,
-        async_collector_and_env_lens: tuple[AsyncCollector, list[int]],
-    ) -> None:
-        c1, env_lens = async_collector_and_env_lens
-        n_episode = 2
-        result_c1 = c1.collect(n_episode=n_episode, reset_before_collect=True)
-        assert result_c1.n_collected_episodes >= n_episode
-        result_c2 = c1.collect(n_episode=n_episode, reset_before_collect=True)
-        assert result_c2.n_collected_episodes >= n_episode
-
-    def test_enough_episodes_and_correct_obs_indices_and_obs_next_iterative_collection_cycles_n_episode(
-        self,
-        async_collector_and_env_lens: tuple[AsyncCollector, list[int]],
-    ) -> None:
-        c1, env_lens = async_collector_and_env_lens
-        ptr = [0, 0, 0, 0]
-        bufsize = 60
-        for n_episode in tqdm.trange(1, 30, desc="test async n_episode"):
-            result = c1.collect(n_episode=n_episode)
-            assert result.n_collected_episodes >= n_episode
-            # check buffer data, obs and obs_next, env_id
-            for i, count in enumerate(np.bincount(result.lens, minlength=6)[2:]):
-                env_len = i + 2
-                total = env_len * count
-                indices = np.arange(ptr[i], ptr[i] + total) % bufsize
-                ptr[i] = (ptr[i] + total) % bufsize
-                seq = np.arange(env_len)
-                buf = c1.buffer.buffers[i]
-                assert np.all(buf.info.env_id[indices] == i)
-                assert np.all(buf.obs[indices].reshape(count, env_len) == seq)
-                assert np.all(buf.obs_next[indices].reshape(count, env_len) == seq + 1)
-
-    def test_enough_episodes_and_correct_obs_indices_and_obs_next_iterative_collection_cycles_n_step(
-        self,
-        async_collector_and_env_lens: tuple[AsyncCollector, list[int]],
-    ) -> None:
-        c1, env_lens = async_collector_and_env_lens
-        bufsize = 60
-        ptr = [0, 0, 0, 0]
-        for n_step in tqdm.trange(1, 15, desc="test async n_step"):
-            result = c1.collect(n_step=n_step)
-            assert result.n_collected_steps >= n_step
-            for i, count in enumerate(np.bincount(result.lens, minlength=6)[2:]):
-                env_len = i + 2
-                total = env_len * count
-                indices = np.arange(ptr[i], ptr[i] + total) % bufsize
-                ptr[i] = (ptr[i] + total) % bufsize
-                seq = np.arange(env_len)
-                buf = c1.buffer.buffers[i]
-                assert np.all(buf.info.env_id[indices] == i)
-                assert np.all(buf.obs[indices].reshape(count, env_len) == seq)
-                assert np.all(buf.obs_next[indices].reshape(count, env_len) == seq + 1)
-
-    def test_enough_episodes_and_correct_obs_indices_and_obs_next_iterative_collection_cycles_first_n_episode_then_n_step(
-        self,
-        async_collector_and_env_lens: tuple[AsyncCollector, list[int]],
-    ) -> None:
-        c1, env_lens = async_collector_and_env_lens
-        bufsize = 60
-        ptr = [0, 0, 0, 0]
-        for n_episode in tqdm.trange(1, 30, desc="test async n_episode"):
-            result = c1.collect(n_episode=n_episode)
-            assert result.n_collected_episodes >= n_episode
-            # check buffer data, obs and obs_next, env_id
-            for i, count in enumerate(np.bincount(result.lens, minlength=6)[2:]):
-                env_len = i + 2
-                total = env_len * count
-                indices = np.arange(ptr[i], ptr[i] + total) % bufsize
-                ptr[i] = (ptr[i] + total) % bufsize
-                seq = np.arange(env_len)
-                buf = c1.buffer.buffers[i]
-                assert np.all(buf.info.env_id[indices] == i)
-                assert np.all(buf.obs[indices].reshape(count, env_len) == seq)
-                assert np.all(buf.obs_next[indices].reshape(count, env_len) == seq + 1)
-        # test async n_step, for now the buffer should be full of data, thus no bincount stuff as above
-        for n_step in tqdm.trange(1, 15, desc="test async n_step"):
-            result = c1.collect(n_step=n_step)
-            assert result.n_collected_steps >= n_step
-            for i in range(4):
-                env_len = i + 2
-                seq = np.arange(env_len)
-                buf = c1.buffer.buffers[i]
-                assert np.all(buf.info.env_id == i)
-                assert np.all(buf.obs.reshape(-1, env_len) == seq)
-                assert np.all(buf.obs_next.reshape(-1, env_len) == seq + 1)
+        # Restart with replies outstanding, then switch budgets twice without resetting.
+        collector.reset()
+        completed = np.zeros(len(sizes), dtype=int)
+        for by_episode, limit in [(False, 15), (True, 30), (False, 15)]:
+            for budget in range(1, limit):
+                if by_episode:
+                    stats = collector.collect(n_episode=budget)
+                    assert stats.n_collected_episodes >= budget
+                else:
+                    stats = collector.collect(n_step=budget)
+                    assert stats.n_collected_steps >= budget
+                completed += np.bincount(stats.lens, minlength=6)[2:]
+                transitions = 0
+                for i, buf in enumerate(replay.buffers):
+                    size = sizes[i]
+                    slots = np.arange(len(buf))
+                    if not len(slots):
+                        continue
+                    np.testing.assert_array_equal(buf.info.env_id[slots], i)
+                    np.testing.assert_array_equal(buf.obs[slots, 0], slots % size)
+                    np.testing.assert_array_equal(buf.obs_next[slots, 0], slots % size + 1)
+                    np.testing.assert_array_equal(buf.info.elapsed_step[slots], slots % size + 1)
+                    # Count both completed episodes and the live tail of each worker.
+                    transitions += (
+                        completed[i] * size + int(buf.obs_next[buf.last_index[0], 0]) % size
+                    )
+                assert transitions == collector.collect_step
+    finally:
+        collector.close()
 
 
 def test_collector_with_dict_state() -> None:
     env = MoveToRightEnv(size=5, sleep=0, dict_state=True)
-    policy = MaxActionPolicy(dict_state=True)
+    policy = MaxActionPolicy()
     c0 = Collector[CollectStats](policy, env, ReplayBuffer(size=100))
     c0.reset()
     c0.collect(n_step=3)
@@ -409,115 +299,22 @@ def test_collector_with_dict_state() -> None:
         VectorReplayBuffer(total_size=100, buffer_num=4),
     )
     c1.reset()
-    c1.collect(n_step=12)
+    initial = c1.collect(n_step=12)
     result = c1.collect(n_episode=8)
     assert result.n_collected_episodes == 8
-    lens = np.bincount(result.lens)
-    assert (result.n_collected_steps == 21 and np.all(lens == [0, 0, 2, 2, 2, 2])) or (
-        result.n_collected_steps == 20 and np.all(lens == [0, 0, 3, 1, 2, 2])
-    )
-    batch, _ = c1.buffer.sample(10)
+    assert initial.n_collected_steps >= 12
+    assert len(c1.buffer) == initial.n_collected_steps + result.n_collected_steps
     c0.buffer.update(c1.buffer)
-    assert len(c0.buffer) in [42, 43]
-    cur_obs = c0.buffer[:].obs
-    assert isinstance(cur_obs, Batch)
-    if len(c0.buffer) == 42:
-        assert np.all(
-            cur_obs.index[..., 0]
-            == [
-                0,
-                1,
-                2,
-                3,
-                4,
-                0,
-                1,
-                2,
-                3,
-                4,
-                0,
-                1,
-                0,
-                1,
-                0,
-                1,
-                0,
-                1,
-                0,
-                1,
-                2,
-                0,
-                1,
-                2,
-                0,
-                1,
-                2,
-                3,
-                0,
-                1,
-                2,
-                3,
-                0,
-                1,
-                2,
-                3,
-                4,
-                0,
-                1,
-                2,
-                3,
-                4,
-            ],
-        ), cur_obs.index[..., 0]
-    else:
-        assert np.all(
-            cur_obs.index[..., 0]
-            == [
-                0,
-                1,
-                2,
-                3,
-                4,
-                0,
-                1,
-                2,
-                3,
-                4,
-                0,
-                1,
-                0,
-                1,
-                0,
-                1,
-                0,
-                1,
-                2,
-                0,
-                1,
-                2,
-                0,
-                1,
-                2,
-                0,
-                1,
-                2,
-                3,
-                0,
-                1,
-                2,
-                3,
-                0,
-                1,
-                2,
-                3,
-                4,
-                0,
-                1,
-                2,
-                3,
-                4,
-            ],
-        ), cur_obs.index[..., 0]
+    batch = c0.buffer[:]
+    assert isinstance(batch.obs, Batch)
+    expected = [np.arange(5), np.arange(5)]
+    for i, size in enumerate([2, 3, 4, 5]):
+        count = np.count_nonzero(np.concatenate([initial.lens, result.lens]) == size)
+        assert len(c1.buffer.buffers[i]) == count * size
+        expected.extend([np.arange(size)] * count)
+    np.testing.assert_array_equal(batch.obs.index[:, 0], np.concatenate(expected))
+    assert isinstance(batch.obs_next, Batch)
+    np.testing.assert_array_equal(batch.obs_next.index[:, 0], np.concatenate(expected) + 1)
     c2 = Collector[CollectStats](
         policy,
         envs,
@@ -551,113 +348,19 @@ def test_collector_with_multi_agent() -> None:
         VectorReplayBuffer(total_size=100, buffer_num=4),
     )
     c_multi_env_ma.reset()
-    multi_env_returns = c_multi_env_ma.collect(n_step=12).returns
-    # each env makes 3 steps, the first two envs are done and result in two finished episodes
-    assert multi_env_returns.shape == (2, 4) and np.all(multi_env_returns == 1), multi_env_returns
-    multi_env_returns = c_multi_env_ma.collect(n_episode=8).returns
-    assert multi_env_returns.shape == (8, 4)
-    assert np.all(multi_env_returns == 1)
-    batch, _ = c_multi_env_ma.buffer.sample(10)
-    print(batch)
+    steps = c_multi_env_ma.collect(n_step=12)
+    episodes = c_multi_env_ma.collect(n_episode=8)
+    assert episodes.n_collected_episodes == 8
+    for stats in (steps, episodes):
+        assert stats.returns.shape == (stats.n_collected_episodes, 4)
+        assert np.all(stats.returns == 1)
     c_single_env.buffer.update(c_multi_env_ma.buffer)
-    assert len(c_single_env.buffer) in [42, 43]
-    if len(c_single_env.buffer) == 42:
-        multi_env_returns = np.array(
-            [
-                0,
-                0,
-                0,
-                0,
-                1,
-                0,
-                0,
-                0,
-                0,
-                1,
-                0,
-                1,
-                0,
-                1,
-                0,
-                1,
-                0,
-                1,
-                0,
-                0,
-                1,
-                0,
-                0,
-                1,
-                0,
-                0,
-                0,
-                1,
-                0,
-                0,
-                0,
-                1,
-                0,
-                0,
-                0,
-                0,
-                1,
-                0,
-                0,
-                0,
-                0,
-                1,
-            ],
-        )
-    else:
-        multi_env_returns = np.array(
-            [
-                0,
-                0,
-                0,
-                0,
-                1,
-                0,
-                0,
-                0,
-                0,
-                1,
-                0,
-                1,
-                0,
-                1,
-                0,
-                1,
-                0,
-                0,
-                1,
-                0,
-                0,
-                1,
-                0,
-                0,
-                1,
-                0,
-                0,
-                0,
-                1,
-                0,
-                0,
-                0,
-                1,
-                0,
-                0,
-                0,
-                0,
-                1,
-                0,
-                0,
-                0,
-                0,
-                1,
-            ],
-        )
-    assert np.all(c_single_env.buffer[:].rew == [[x] * 4 for x in multi_env_returns])
-    assert np.all(c_single_env.buffer[:].done == multi_env_returns)
+    data = c_single_env.buffer[:]
+    assert len(data) == 10 + steps.n_collected_steps + episodes.n_collected_steps
+    np.testing.assert_array_equal(
+        data.done, data.info.elapsed_step == np.r_[np.full(10, 5), 2 + data.info.env_id[10:]]
+    )
+    np.testing.assert_array_equal(data.rew, np.repeat(data.done[:, None], 4, axis=1))
     c2 = Collector[CollectStats](
         policy,
         envs,
@@ -717,307 +420,497 @@ def test_collector_with_atari_setting() -> None:
     # atari multi buffer
     env_fns = [lambda x=i: MoveToRightEnv(size=x, sleep=0, array_state=True) for i in [2, 3, 4, 5]]
     envs = DummyVectorEnv(env_fns)
-    c3 = Collector[CollectStats](policy, envs, VectorReplayBuffer(total_size=100, buffer_num=4))
-    c3.reset()
-    c3.collect(n_step=12)
-    result_cached_buffer_collect_9_episodes = c3.collect(n_episode=9)
-    assert result_cached_buffer_collect_9_episodes.n_collected_episodes == 9
-    assert result_cached_buffer_collect_9_episodes.n_collected_steps == 23
-    assert c3.buffer.obs.shape == (100, 4, 84, 84)
-    obs = np.zeros_like(c3.buffer.obs)
-    obs[np.arange(8)] = reference_obs[[0, 1, 0, 1, 0, 1, 0, 1]]
-    obs[np.arange(25, 34)] = reference_obs[[0, 1, 2, 0, 1, 2, 0, 1, 2]]
-    obs[np.arange(50, 58)] = reference_obs[[0, 1, 2, 3, 0, 1, 2, 3]]
-    obs[np.arange(75, 85)] = reference_obs[[0, 1, 2, 3, 4, 0, 1, 2, 3, 4]]
-    assert np.all(obs == c3.buffer.obs)
-    obs_next = np.zeros_like(c3.buffer.obs_next)
-    obs_next[np.arange(8)] = reference_obs[[1, 2, 1, 2, 1, 2, 1, 2]]
-    obs_next[np.arange(25, 34)] = reference_obs[[1, 2, 3, 1, 2, 3, 1, 2, 3]]
-    obs_next[np.arange(50, 58)] = reference_obs[[1, 2, 3, 4, 1, 2, 3, 4]]
-    obs_next[np.arange(75, 85)] = reference_obs[[1, 2, 3, 4, 5, 1, 2, 3, 4, 5]]
-    assert np.all(obs_next == c3.buffer.obs_next)
-    c4 = Collector[CollectStats](
-        policy,
-        envs,
-        VectorReplayBuffer(
-            total_size=100,
-            buffer_num=4,
-            stack_num=4,
-            ignore_obs_next=True,
-            save_only_last_obs=True,
+    buffers = [
+        VectorReplayBuffer(100, 4),
+        VectorReplayBuffer(100, 4, stack_num=4, ignore_obs_next=True, save_only_last_obs=True),
+        CachedReplayBuffer(
+            ReplayBuffer(100, stack_num=4, ignore_obs_next=True, save_only_last_obs=True), 4, 10
         ),
-    )
-    c4.reset()
-    c4.collect(n_step=12)
-    result_cached_buffer_collect_9_episodes = c4.collect(n_episode=9)
-    assert result_cached_buffer_collect_9_episodes.n_collected_episodes == 9
-    assert result_cached_buffer_collect_9_episodes.n_collected_steps == 23
-    assert c4.buffer.obs.shape == (100, 84, 84)
-    obs = np.zeros_like(c4.buffer.obs)
-    slice_obs = reference_obs[:, -1]
-    obs[np.arange(8)] = slice_obs[[0, 1, 0, 1, 0, 1, 0, 1]]
-    obs[np.arange(25, 34)] = slice_obs[[0, 1, 2, 0, 1, 2, 0, 1, 2]]
-    obs[np.arange(50, 58)] = slice_obs[[0, 1, 2, 3, 0, 1, 2, 3]]
-    obs[np.arange(75, 85)] = slice_obs[[0, 1, 2, 3, 4, 0, 1, 2, 3, 4]]
-    assert np.all(c4.buffer.obs == obs)
-    obs_next = np.zeros([len(c4.buffer), 4, 84, 84])
-    ref_index = np.array(
-        [
-            1,
-            1,
-            1,
-            1,
-            1,
-            1,
-            1,
-            1,
-            1,
-            2,
-            2,
-            1,
-            2,
-            2,
-            1,
-            2,
-            2,
-            1,
-            2,
-            3,
-            3,
-            1,
-            2,
-            3,
-            3,
-            1,
-            2,
-            3,
-            4,
-            4,
-            1,
-            2,
-            3,
-            4,
-            4,
-        ],
-    )
-    obs_next[:, -1] = slice_obs[ref_index]
-    ref_index -= 1
-    ref_index[ref_index < 0] = 0
-    obs_next[:, -2] = slice_obs[ref_index]
-    ref_index -= 1
-    ref_index[ref_index < 0] = 0
-    obs_next[:, -3] = slice_obs[ref_index]
-    ref_index -= 1
-    ref_index[ref_index < 0] = 0
-    obs_next[:, -4] = slice_obs[ref_index]
-    assert np.all(obs_next == c4.buffer[:].obs_next)
+        None,
+    ]
+    for buffer in buffers:
+        collector = Collector[CollectStats](policy, envs, buffer)
+        collector.reset()
+        initial = collector.collect(n_step=12)
+        assert len(collector.buffer) == initial.n_collected_steps >= 12
+        if isinstance(buffer, CachedReplayBuffer):
+            assert len(buffer.main_buffer) == sum(initial.lens)
 
-    buf = ReplayBuffer(100, stack_num=4, ignore_obs_next=True, save_only_last_obs=True)
-    collector_cached_buffer = Collector[CollectStats](policy, envs, CachedReplayBuffer(buf, 4, 10))
-    collector_cached_buffer.reset()
-    result_cached_buffer_collect_12_steps = collector_cached_buffer.collect(n_step=12)
-    assert len(buf) == 5
-    assert len(collector_cached_buffer.buffer) == 12
-    result_cached_buffer_collect_9_episodes = collector_cached_buffer.collect(n_episode=9)
-    assert result_cached_buffer_collect_9_episodes.n_collected_episodes == 9
-    assert result_cached_buffer_collect_9_episodes.n_collected_steps == 23
-    assert len(buf) == 35
-    assert np.all(
-        buf.obs[: len(buf)]
-        == slice_obs[
-            [
-                0,
-                1,
-                0,
-                1,
-                2,
-                0,
-                1,
-                0,
-                1,
-                2,
-                3,
-                0,
-                1,
-                2,
-                3,
-                4,
-                0,
-                1,
-                0,
-                1,
-                2,
-                0,
-                1,
-                0,
-                1,
-                2,
-                3,
-                0,
-                1,
-                2,
-                0,
-                1,
-                2,
-                3,
-                4,
-            ]
-        ],
-    )
-    assert np.all(
-        buf[:].obs_next[:, -1]
-        == slice_obs[
-            [
-                1,
-                1,
-                1,
-                2,
-                2,
-                1,
-                1,
-                1,
-                2,
-                3,
-                3,
-                1,
-                2,
-                3,
-                4,
-                4,
-                1,
-                1,
-                1,
-                2,
-                2,
-                1,
-                1,
-                1,
-                2,
-                3,
-                3,
-                1,
-                2,
-                2,
-                1,
-                2,
-                3,
-                4,
-                4,
-            ]
-        ],
-    )
-    assert len(buf) == len(collector_cached_buffer.buffer)
-
-    # test buffer=None
-    collector_default_buffer = Collector[CollectStats](policy, envs)
-    collector_default_buffer.reset()
-    result_default_buffer_collect_12_steps = collector_default_buffer.collect(n_step=12)
-    for key in ["n_collected_episodes", "n_collected_steps", "returns", "lens"]:
-        assert np.allclose(
-            getattr(result_default_buffer_collect_12_steps, key),
-            getattr(result_cached_buffer_collect_12_steps, key),
-        )
-    result2 = collector_default_buffer.collect(n_episode=9)
-    for key in ["n_collected_episodes", "n_collected_steps", "returns", "lens"]:
-        assert np.allclose(
-            getattr(result2, key),
-            getattr(result_cached_buffer_collect_9_episodes, key),
-        )
+        more = collector.collect(n_episode=9)
+        assert more.n_collected_episodes == 9
+        assert len(collector.buffer) == initial.n_collected_steps + more.n_collected_steps
+        lengths = np.concatenate([initial.lens, more.lens])
+        if isinstance(buffer, CachedReplayBuffer):
+            assert len(buffer.main_buffer) == len(buffer)
+            expected = lengths  # Cached replay publishes episodes in completion order.
+        else:
+            expected = np.sort(lengths)  # Ordinary replay groups the workers by ID.
+        times = np.concatenate([np.arange(length) for length in expected])
+        terminal = np.concatenate([np.arange(length) == length - 1 for length in expected])
+        data = collector.buffer[:]
+        assert isinstance(data.obs, np.ndarray) and isinstance(data.obs_next, np.ndarray)
+        np.testing.assert_array_equal(data.done, terminal)
+        if buffer is not None and buffer.stack_num == 4:
+            assert buffer.obs.shape[1:] == (84, 84)
+            history = np.arange(-3, 1)
+            last_frames = reference_obs[:, -1]
+            np.testing.assert_array_equal(
+                data.obs, last_frames[np.maximum(times[:, None] + history, 0)]
+            )
+            # Reconstructed next observations repeat the last frame at episode boundaries.
+            next_times = times + ~terminal
+            np.testing.assert_array_equal(
+                data.obs_next, last_frames[np.maximum(next_times[:, None] + history, 0)]
+            )
+        else:
+            np.testing.assert_array_equal(data.obs, reference_obs[times])
+            np.testing.assert_array_equal(data.obs_next, reference_obs[times + 1])
 
 
 @pytest.mark.skipif(envpool is None, reason="EnvPool doesn't support this platform")
-def test_collector_envpool_gym_reset_return_info() -> None:
-    envs = envpool.make_gymnasium("Pendulum-v1", num_envs=4, gym_reset_return_info=True)
-    policy = MaxActionPolicy(action_shape=(len(envs), 1))
-
-    c0 = Collector[CollectStats](
-        policy,
-        envs,
-        VectorReplayBuffer(len(envs) * 10, len(envs)),
-        exploration_noise=True,
+@pytest.mark.parametrize("batch_size", [4, 2])
+def test_collector_envpool(batch_size: int) -> None:
+    envs = envpool.make_gymnasium(
+        "Pendulum-v1",
+        num_envs=4,
+        batch_size=batch_size,
+        max_episode_steps=2,
     )
-    c0.reset()
-    c0.collect(n_step=8)
-    env_ids = np.zeros(len(envs) * 10)
-    env_ids[[0, 1, 10, 11, 20, 21, 30, 31]] = [0, 0, 1, 1, 2, 2, 3, 3]
-    assert np.allclose(c0.buffer.info["env_id"], env_ids)
+
+    class PendulumPolicy(MaxActionPolicy):
+        def forward(self, batch: ObsBatchProtocol, *args: Any, **kwargs: Any) -> Batch:
+            return Batch(act=np.ones((len(batch.obs), 1), dtype=np.float32))
+
+    replay = VectorReplayBuffer(160, 4)
+    collector = Collector[CollectStats](PendulumPolicy(envs.action_space), envs, replay)
+    try:
+        with pytest.raises(ValueError, match="Reset options"):
+            collector.reset(gym_reset_kwargs={"seed": 17})
+        collector.reset()
+        assert collector.is_async == (batch_size < len(envs))
+        stats = [collector.collect(n_step=17) for _ in range(2)]
+        if collector.is_async:
+            with pytest.raises(ValueError, match="outstanding"):
+                collector.reset()
+        assert sum(s.n_collected_steps for s in stats) == len(replay)
+        assert sum(s.n_collected_episodes for s in stats) == replay[:].done.sum()
+        for i, buffer in enumerate(replay.buffers):
+            data = buffer[:]
+            assert data.act.shape == (len(buffer), 1)
+            assert np.all(data.info.env_id == i)
+            np.testing.assert_array_equal(data.info.elapsed_step, 1 + np.arange(len(buffer)) % 2)
+            np.testing.assert_array_equal(data.done, data.info.elapsed_step == 2)
+            mid = ~data.done[:-1]
+            np.testing.assert_array_equal(data.obs[1:][mid], data.obs_next[:-1][mid])
+    finally:
+        collector.close()
 
 
 def test_collector_with_vector_env() -> None:
-    env_fns = [lambda x=i: MoveToRightEnv(size=x, sleep=0) for i in [1, 8, 9, 10]]
+    sizes = [1, 8, 9, 10]
+    env_fns = [lambda size=size: MoveToRightEnv(size) for size in sizes]
+    env = DummyVectorEnv(env_fns)
+    replay = VectorReplayBuffer(400, 4)
+    collector = Collector[CollectStats](MaxActionPolicy(), env, replay)
+    collector.reset()
+    np.testing.assert_array_equal(collector.collect(n_episode=2).lens, [1, 8])
+    assert collector.collect(n_episode=10).n_collected_episodes == 10
+    for _ in range(2):
+        assert 20 <= collector.collect(n_step=20).n_collected_steps < 24
+    assert len(replay) == collector.collect_step
+    assert replay[:].done.sum() == collector.collect_episode
+    for size, buffer in zip(sizes, replay.buffers, strict=True):
+        data = buffer[:]
+        times = np.arange(len(buffer)) % size
+        np.testing.assert_array_equal(data.obs[:, 0], times)
+        np.testing.assert_array_equal(data.obs_next[:, 0], times + 1)
+        np.testing.assert_array_equal(data.done, times + 1 == size)
 
-    dum = DummyVectorEnv(env_fns)
-    policy = MaxActionPolicy()
 
-    c2 = Collector[CollectStats](
-        policy,
-        dum,
-        VectorReplayBuffer(total_size=100, buffer_num=4),
+@pytest.mark.parametrize("wait_num", [3, 2])
+def test_action_alignment_across_calls(monkeypatch: pytest.MonkeyPatch, wait_num: int) -> None:
+    class Worker(gym.Env):
+        action_space = gym.spaces.Discrete(40)
+
+        def __init__(self, rank: int) -> None:
+            self.rank = rank
+
+        def reset(self, **kwargs: Any) -> tuple[np.ndarray, dict]:
+            self.t = 0
+            return np.array([self.rank, 0]), {"x": 0.75}
+
+        def step(self, action: int) -> tuple[np.ndarray, float, bool, bool, dict]:
+            assert action == self.rank * 10 + self.t
+            self.t += 1
+            return np.array([self.rank, self.t]), float(action), self.t > self.rank, False, {"x": 1}
+
+    class RecurrentPolicy(MaxActionPolicy):
+        calls = 0
+
+        def forward(self, batch: ObsBatchProtocol, state: Any = None, **kwargs: Any) -> Batch:
+            ids, times = np.asarray(batch.obs).T
+            np.testing.assert_array_equal(batch.info.env_id, ids)
+            np.testing.assert_array_equal(batch.info.elapsed_step, times)
+            np.testing.assert_array_equal(batch.info.x, np.where(times == 0, 0.75, 1))
+            np.testing.assert_array_equal(0 if state is None else state[:, 0].detach(), times)
+            assert np.all(times <= ids)
+            self.calls += len(times)
+            return Batch(
+                act=10.0 * ids + times,
+                state=torch.tensor(times + 1, dtype=torch.float32, requires_grad=True)[
+                    :, None
+                ].expand(-1, 2),
+                policy=Batch(version=np.full(len(ids), version)),
+            )
+
+        def map_action(self, act: Any) -> np.ndarray:
+            return act.astype(int)
+
+    env = DummyVectorEnv(
+        [lambda: Worker(0), lambda: Worker(1), lambda: Worker(2)], wait_num=wait_num
     )
+    # Reverse ready IDs; the last initial reply arrives alongside an earlier worker's step.
+    monkeypatch.setattr(env.worker_class, "wait", lambda workers, n, timeout: workers[:n][::-1])
+    policy = RecurrentPolicy()
+    noise = Mock(side_effect=lambda act, batch: act + 0.25)
+    monkeypatch.setattr(policy, "add_exploration_noise", noise)
+    replay = VectorReplayBuffer(120, 3)
+    collector = Collector[CollectStats](policy, env, replay, exploration_noise=True)
+    collector.reset()
+    version = 1
+    first = collector.collect(n_step=1)
+    version = 2
+    middle = collector.collect(n_episode=1)
+    final = collector.collect(n_step=16)
+    assert len(replay) == sum(s.n_collected_steps for s in (first, middle, final))
+    assert sum(len(call.args[0]) for call in noise.call_args_list) == policy.calls
+    assert 0 <= policy.calls - len(replay) <= 3 - wait_num
+    assert middle.n_collected_episodes == (2 if collector.is_async else 1)
+    versions = replay[:].policy.version
+    assert np.count_nonzero(versions == 1) == wait_num
+    for i, buffer in enumerate(replay.buffers):
+        data = buffer[:]
+        times = np.arange(len(buffer)) % (i + 1)
+        np.testing.assert_array_equal(data.obs[:, 1], times)
+        np.testing.assert_array_equal(data.obs_next[:, 1], times + 1)
+        np.testing.assert_array_equal(data.info.elapsed_step, times + 1)
+        assert not data.policy.hidden_state.requires_grad
+        np.testing.assert_array_equal(data.policy.hidden_state[:, 0], times + 1)
+        np.testing.assert_array_equal(data.act, i * 10 + times + 0.25)
+        np.testing.assert_array_equal(data.rew, i * 10 + times)
 
-    c2.reset()
 
-    c1r = c2.collect(n_episode=2)
-    assert np.array_equal(np.array([1, 8]), c1r.lens)
-    c2r = c2.collect(n_episode=10)
-    assert np.array_equal(np.array([1, 1, 1, 1, 1, 1, 1, 8, 9, 10]), c2r.lens)
-    c3r = c2.collect(n_step=20)
-    assert np.array_equal(np.array([1, 1, 1, 1, 1]), c3r.lens)
-    c4r = c2.collect(n_step=20)
-    assert np.array_equal(np.array([1, 1, 1, 8, 1, 9, 1, 10]), c4r.lens)
+def test_random_action_count(monkeypatch: pytest.MonkeyPatch) -> None:
+    env = DummyVectorEnv([lambda: MoveToRightEnv(1), lambda: MoveToRightEnv(3)])
+    collector = Collector[CollectStats](MaxActionPolicy(), env)
+    sample = Mock(return_value=1)
+    for space in collector.action_space:
+        monkeypatch.setattr(space, "sample", sample)
+    stats = collector.collect(n_step=11, random=True, reset_before_collect=True)
+    assert len(collector.buffer) == stats.n_collected_steps == sample.call_count
 
 
-def test_async_collector_with_vector_env() -> None:
-    env_fns = [lambda x=i: MoveToRightEnv(size=x, sleep=0) for i in [1, 8, 9, 10]]
+def test_explicit_reset_and_live_statistics() -> None:
+    env = MoveToRightEnv(3)
+    collector = Collector[CollectStats](MaxActionPolicy(), env)
+    options = {"options": {"state": 2}}
+    collector.reset(gym_reset_kwargs=options)
+    with pytest.raises(ValueError, match="explicit reset"):
+        collector.collect(n_step=1, gym_reset_kwargs=options)
+    assert env.steps == 0
+    assert collector.collect(n_episode=2).lens.tolist() == [1, 3]
+    collector.collect(n_step=1, reset_before_collect=True)
+    assert len(collector.buffer) == 5
+    with pytest.raises(ValueError, match="unfinished"):
+        collector.collect(n_step=1, reset_before_collect=True)
+    assert env.index == 1
+    collector.reset_buffer(keep_statistics=True)
+    assert collector.collect(n_episode=1).lens.tolist() == [3]
+    assert len(collector.buffer) == 2
+    collector.collect(n_step=2)
+    collector.reset_buffer(keep_statistics=True)
+    collector.reset_env()
+    assert collector.collect(n_episode=1).lens.tolist() == [3]
 
-    dum = DummyVectorEnv(env_fns)
+
+@pytest.mark.parametrize("mixed", [False, True])
+def test_failed_autoreset(monkeypatch: pytest.MonkeyPatch, mixed: bool) -> None:
+    first, second = MoveToRightEnv(2 if mixed else 1), MoveToRightEnv(1)
+    env = DummyVectorEnv([lambda: first, lambda: second])
+    collector = Collector[CollectStats](MaxActionPolicy(), env)
+    collector.collect(n_step=2, reset_before_collect=True)
+    with monkeypatch.context() as patch:
+        patch.setattr(second, "reset", Mock(side_effect=RuntimeError("reset failed")))
+        with pytest.raises(RuntimeError, match="reset failed"):
+            collector.collect(n_step=1)
+    assert len(collector.buffer) == 2
+    if mixed:
+        with pytest.raises(ValueError, match="reset"):
+            collector.collect(n_step=1)
+        collector.reset()
+    assert collector.collect(n_step=2).n_collected_steps == 2
+    assert len(collector.buffer) == (2 if mixed else 4)
+
+
+def test_trainer_continues_prefill_and_resets_evaluation(monkeypatch: pytest.MonkeyPatch) -> None:
     policy = MaxActionPolicy()
-    c1 = AsyncCollector(
-        policy,
-        dum,
-        VectorReplayBuffer(total_size=100, buffer_num=4),
+    train = Collector[CollectStats](policy, MoveToRightEnv(3))
+    train.collect(n_step=2, reset_before_collect=True)
+    test_env = VectorEnvNormObs(DummyVectorEnv([lambda: MoveToRightEnv(1)]), update_obs_rms=False)
+    reset = Mock(wraps=test_env.reset)
+    monkeypatch.setattr(test_env, "reset", reset)
+    test = Collector[CollectStats](policy, test_env)
+    trainer = OffPolicyTrainer(
+        Mock(),
+        OffPolicyTrainerParams(
+            training_collector=train,
+            collection_step_num_env_steps=1,
+            test_collector=test,
+            test_fn=lambda epoch, step: test_env.obs_rms.update(np.array([[1.0], [3.0]])),
+        ),
     )
+    trainer.reset()
+    assert reset.call_count == 1
+    np.testing.assert_allclose(np.asarray(test.buffer[:].obs), [[-2.0]])
+    stats = trainer._collect_training_data()
+    assert stats.lens.tolist() == [3]
+    assert train.collect_step == 1
+    np.testing.assert_array_equal(np.asarray(train.buffer[:].obs_next), [[1], [2], [3]])
 
-    c1r = c1.collect(n_episode=10, reset_before_collect=True)
-    assert np.array_equal(np.array([1, 1, 1, 1, 1, 1, 1, 1, 8, 1, 9]), c1r.lens)
-    c2r = c1.collect(n_step=20)
-    assert np.array_equal(np.array([1, 10, 1, 1, 1, 1]), c2r.lens)
+
+def test_training_guards() -> None:
+    invalid = MoveToRightEnv(1)
+    invalid.metadata = {"autoreset_mode": "SameStep"}
+    with pytest.raises(ValueError, match="next-step"):
+        Collector[CollectStats](MaxActionPolicy(), invalid)
+    env = DummyVectorEnv([lambda: MoveToRightEnv(1), lambda: MoveToRightEnv(2)], wait_num=1)
+    policy = MaxActionPolicy()
+    async_collector = Collector[CollectStats](policy, env)
+    with pytest.raises(ValueError, match="On-policy"):
+        OnPolicyTrainerParams(training_collector=async_collector)
+    train = Collector[CollectStats](policy, MoveToRightEnv(1))
+    with pytest.raises(ValueError, match="synchronous"):
+        OffPolicyTrainerParams(training_collector=train, test_collector=async_collector)
+    assert not async_collector.is_initialized and not len(async_collector.buffer)
+    test = Collector[CollectStats](policy, VectorEnvNormObs(train.env))
+    with pytest.raises(ValueError, match="separate environments"):
+        OffPolicyTrainerParams(training_collector=train, test_collector=test)
+    test = Collector[CollectStats](policy, MoveToRightEnv(1), train.buffer)
+    with pytest.raises(ValueError, match="separate replay"):
+        OffPolicyTrainerParams(training_collector=train, test_collector=test)
+    with pytest.raises(ValueError, match="offline dataset"):
+        OfflineTrainerParams(buffer=train.buffer, test_collector=test)
 
 
-class StepHookAddFieldToBatch(StepHook):
-    def __call__(
-        self,
-        action_batch: CollectActionBatchProtocol,
-        rollout_batch: RolloutBatchProtocol,
-    ) -> None:
-        rollout_batch.set_array_at_key(np.array([1]), "added_by_hook")
+@pytest.mark.parametrize("dist_kind", ["categorical", "normal", "unsupported"])
+def test_distribution_hook(dist_kind: str) -> None:
+    class DistPolicy(MaxActionPolicy):
+        def forward(self, batch: ObsBatchProtocol, *args: Any, **kwargs: Any) -> Batch:
+            ids = torch.as_tensor(batch.info.env_id, dtype=torch.float32)
+            dist: torch.distributions.Distribution
+            if dist_kind == "categorical":
+                dist = torch.distributions.Categorical(logits=torch.stack([ids, -ids], dim=1))
+            elif dist_kind == "normal":
+                dist = torch.distributions.Independent(
+                    torch.distributions.Normal(ids[:, None], (1 + ids)[:, None]), 1
+                )
+            else:
+                dist = torch.distributions.Bernoulli(logits=ids)
+            return Batch(act=np.ones(len(ids)), dist=dist)
+
+    env = DummyVectorEnv([lambda: MoveToRightEnv(1), lambda: MoveToRightEnv(3)])
+    collector = Collector[CollectStats](
+        DistPolicy(), env, on_step_hook=StepHookAddActionDistribution()
+    )
+    collector.reset()
+    with pytest.raises(ValueError, match="random"):
+        collector.collect(n_step=1, random=True)
+    if dist_kind == "unsupported":
+        with pytest.raises(TypeError, match="Bernoulli"):
+            collector.collect(n_step=1)
+        assert env.get_env_attr("steps") == [0, 0]
+        return
+    stats = collector.collect(n_episode=5)
+    data = collector.buffer[:]
+    fields = data.policy.step
+    ids = data.info.env_id
+    assert stats.pred_dist_std_array is not None
+    assert stats.pred_dist_std_array.shape == (len(ids), 1)
+    if dist_kind == "categorical":
+        np.testing.assert_allclose(fields.probs[:, 0], 1 / (1 + np.exp(-2 * ids)))
+    else:
+        np.testing.assert_array_equal(fields.loc[:, 0], ids)
+        np.testing.assert_array_equal(fields.scale[:, 0], 1 + ids)
+        np.testing.assert_array_equal(np.sort(stats.pred_dist_std_array[:, 0]), 1 + ids)
+
+
+def test_hook_failure_boundaries() -> None:
+    policy = MaxActionPolicy()
+    hook = EpisodeRolloutHookMCReturn()
+    env = MoveToRightEnv(3)
+    collector = Collector[CollectStats](policy, env, ReplayBuffer(2), on_episode_done_hook=hook)
+    collector.reset()
+    with pytest.raises(ValueError, match="n_episode"):
+        collector.collect(n_step=1)
+    assert env.steps == 0
+    with pytest.raises(ValueError, match="fit"):
+        collector.collect(n_episode=1)
+    with pytest.raises(ValueError, match="Incomplete"):
+        collector.reset_env()
+    assert len(collector.buffer) == 2
+    collector.reset()
+    assert not len(collector.buffer)
+
+    with pytest.raises(ValueError, match="non-cached"):
+        Collector[CollectStats](
+            policy, env, CachedReplayBuffer(ReplayBuffer(6), 1, 4), on_episode_done_hook=hook
+        )
+    with pytest.raises(ValueError, match="stack_num"):
+        Collector[CollectStats](
+            policy, env, ReplayBuffer(8, stack_num=2), on_episode_done_hook=hook
+        )
+    with pytest.raises(ValueError, match="synchronous"):
+        Collector[CollectStats](
+            policy,
+            DummyVectorEnv([lambda: env, lambda: MoveToRightEnv(2)], wait_num=1),
+            on_step_hook=lambda _: None,
+        )
+
+
+def test_step_hook_fields_are_fixed() -> None:
+    outputs = iter([{"a": np.ones(1)}, {"a": np.ones(1, dtype=bool)}])
+    collector = Collector[CollectStats](
+        MaxActionPolicy(), MoveToRightEnv(1), on_step_hook=lambda _: next(outputs)
+    )
+    collector.collect(n_step=1, reset_before_collect=True)
+    with pytest.raises(ValueError, match="fixed"):
+        collector.collect(n_step=1)
+    assert len(collector.buffer) == 1
+    with pytest.raises(ValueError, match="another collector"):
+        Collector[CollectStats](MaxActionPolicy(), MoveToRightEnv(1), collector.buffer)
+
+
+def test_stats_callbacks_do_not_own_counts() -> None:
+    class Observer(CollectStats):
+        def update_at_step_batch(self, step_batch: RolloutBatchProtocol, dist: Any = None) -> None:
+            assert np.all(step_batch.info.elapsed_step > 0)
+
+        def update_at_episode_done(
+            self, episode_lens: np.ndarray, episode_returns: np.ndarray
+        ) -> None:
+            assert np.all(episode_lens == 4)
+
+    collector = Collector[Observer](
+        MaxActionPolicy(), MoveToRightEnv(4), ReplayBuffer(2), collect_stats_class=Observer
+    )
+    result = collector.collect(n_episode=2, reset_before_collect=True)
+    assert result.n_collected_steps == 8 and result.n_collected_episodes == 2
+    np.testing.assert_array_equal(result.lens, [4, 4])
+    np.testing.assert_array_equal(result.returns, [1, 1])
+
+
+def test_episode_quota_retry_keeps_idle_workers(monkeypatch: pytest.MonkeyPatch) -> None:
+    short, long = MoveToRightEnv(1), MoveToRightEnv(4)
+    env = DummyVectorEnv([lambda: short, lambda: long])
+    policy = MaxActionPolicy()
+    collector = Collector[CollectStats](policy, env)
+    collector.collect(n_step=2, reset_before_collect=True)
+    # The short worker returns FIRST while the long one sits out this call.
+    with monkeypatch.context() as patch:
+        patch.setattr(policy, "forward", Mock(side_effect=ValueError("policy failed")))
+        with pytest.raises(ValueError, match="policy failed"):
+            collector.collect(n_episode=1)
+    assert (short.steps, long.steps) == (1, 1)
+    assert collector.collect(n_episode=1).n_collected_steps == 1
+    assert (short.steps, long.steps) == (2, 1)
+    assert collector.collect(n_step=1).n_collected_steps == 1
+    assert (short.steps, long.steps) == (2, 2)
+
+
+def test_reset_safety_with_cached_replay() -> None:
+    replay = CachedReplayBuffer(ReplayBuffer(0), 1, 4)
+    collector = Collector[CollectStats](MaxActionPolicy(), MoveToRightEnv(3), replay)
+    collector.collect(n_step=1, reset_before_collect=True)
+    with pytest.raises(ValueError, match="unfinished"):
+        collector.reset_env()
+    assert collector.collect(n_episode=1).lens.tolist() == [3]
+    collector.reset_env()
+    assert collector.collect(n_episode=1).lens.tolist() == [3]
+
+
+@pytest.mark.parametrize("async_mode", [True, False])
+def test_invalid_reply(monkeypatch: pytest.MonkeyPatch, async_mode: bool) -> None:
+    env = DummyVectorEnv(
+        [lambda: MoveToRightEnv(1), lambda: MoveToRightEnv(2)], wait_num=1 if async_mode else 2
+    )
+    collector = Collector[CollectStats](MaxActionPolicy(), env)
+    collector.reset()
+    recv = env.recv
+
+    def invalid() -> Any:
+        *data, info = recv()
+        if async_mode:
+            info["elapsed_step"][1] = 0
+        else:
+            info["env_id"] = info["env_id"][::-1]
+        return *data, info
+
+    monkeypatch.setattr(env, "recv", invalid)
+    with pytest.raises(ValueError, match=r"Unexpected|in order"):
+        collector.collect(n_step=1)
+    assert len(collector.buffer) == 0 and not collector.is_initialized
+
+
+def test_training_uses_actual_step_count() -> None:
+    env = DummyVectorEnv([lambda: MoveToRightEnv(1), lambda: MoveToRightEnv(2)])
+    collector = Collector[CollectStats](MaxActionPolicy(), env)
+    algorithm = Mock()
+    algorithm.update.return_value = TrainingStats()
+    trainer = OffPolicyTrainer(
+        algorithm,
+        OffPolicyTrainerParams(training_collector=collector, collection_step_num_env_steps=6),
+    )
+    trainer.reset()
+    stats = trainer._collect_training_data()
+    assert stats.n_collected_steps == len(collector.buffer) == 7
+    trainer._update_step(stats)
+    assert algorithm.update.call_count == stats.n_collected_steps
 
 
 class TestCollectStatsAndHooks:
     @staticmethod
-    def test_on_step_hook(collector_with_single_env: Collector) -> None:
-        collector_with_single_env.set_on_step_hook(StepHookAddFieldToBatch())
-        collect_stats = collector_with_single_env.collect(n_step=3)
-        assert collect_stats.n_collected_steps == 3
-        # a was added by the hook
-        assert np.array_equal(
-            collector_with_single_env.buffer[:].added_by_hook,
-            np.array([1, 1, 1]),
+    def test_on_step_hook() -> None:
+        def extra(step: StepHookInput) -> dict[str, np.ndarray]:
+            step.rew[:] = -42
+            return {"teacher": step.act.copy()}
+
+        collector = Collector[CollectStats](
+            MaxActionPolicy(), MoveToRightEnv(2), on_step_hook=extra
         )
+        stats = collector.collect(n_step=3, reset_before_collect=True)
+        data = collector.buffer[:]
+        assert stats.n_collected_steps == 3
+        np.testing.assert_array_equal(data.policy.step.teacher, [1, 1, 1])
+        np.testing.assert_array_equal(data.rew, [0, 1, 0])
 
     @staticmethod
-    def test_episode_mc_hook(collector_with_single_env: Collector) -> None:
-        collector_with_single_env.set_on_episode_done_hook(EpisodeRolloutHookMCReturn())
-        collector_with_single_env.collect(n_episode=1)
-        collected_batch = collector_with_single_env.buffer[:]
-        return_to_go = collected_batch.get(EpisodeRolloutHookMCReturn.MC_RETURN_TO_GO_KEY)
-        full_return = collected_batch.get(EpisodeRolloutHookMCReturn.FULL_EPISODE_MC_RETURN_KEY)
-        assert np.array_equal(return_to_go, episode_mc_return_to_go(collected_batch.rew))
-        assert np.array_equal(full_return, np.ones(5) * return_to_go[0])
+    def test_episode_mc_hook() -> None:
+        collector = Collector[CollectStats](
+            MaxActionPolicy(),
+            MoveToRightEnv(5),
+            ReplayBuffer(5),
+            on_episode_done_hook=EpisodeRolloutHookMCReturn(),
+        )
+        collector.collect(n_episode=2, reset_before_collect=True)
+        data = collector.buffer[:]
+        fields = data.policy.episode
+        expected = episode_mc_return_to_go(data.rew)
+        np.testing.assert_array_equal(fields.mc_return_to_go, expected)
+        np.testing.assert_array_equal(fields.full_episode_mc_return, np.full(5, expected[0]))
 
     @staticmethod
     def test_merged_episode_hooks_combine_non_overlapping_results() -> None:
-        episode_batch = cast(EpisodeBatchProtocol, Batch())
+        episode_batch = cast(RolloutBatchProtocol, Batch())
         first_value = np.array([1.0])
         second_value = np.array([2.0])
 
@@ -1035,14 +928,14 @@ class TestCollectStatsAndHooks:
 
     @staticmethod
     def test_merged_episode_hooks_reject_overlapping_results() -> None:
-        episode_batch = cast(EpisodeBatchProtocol, Batch())
+        episode_batch = cast(RolloutBatchProtocol, Batch())
         calls: list[str] = []
 
-        def first_hook(episode_batch: EpisodeBatchProtocol) -> dict[str, np.ndarray]:
+        def first_hook(episode_batch: RolloutBatchProtocol) -> dict[str, np.ndarray]:
             calls.append("first")
             return {"shared": np.array([1.0])}
 
-        def second_hook(episode_batch: EpisodeBatchProtocol) -> dict[str, np.ndarray]:
+        def second_hook(episode_batch: RolloutBatchProtocol) -> dict[str, np.ndarray]:
             calls.append("second")
             return {"shared": np.array([2.0])}
 

@@ -1,5 +1,18 @@
 # Unreleased
 
+**Breaking changes:**
+* Vector environments now follow EnvPool's next-step autoreset protocol. Use
+  `step(action, env_id=...)` and read `info["env_id"]` and `info["elapsed_step"]`
+  from the column dictionary. An elapsed step of zero is a reset, not a transition.
+* Use `Collector` instead of `BaseCollector` or `AsyncCollector`. Scheduling comes
+  from the environment. Step counts and asynchronous episode counts are lower
+  bounds. Use synchronous collection for on-policy training, evaluation and hooks.
+* Collector resets no longer return observations. Explicit environment resets
+  keep completed replay; call `reset()` to discard unfinished data. Training now
+  resumes prefill, and evaluation resets once after `test_fn`.
+* [Collector hooks](docs/01_user_guide/02_core_abstractions.md#hooks) return
+  extra arrays under `policy.step` or `policy.episode` instead of mutating the rollout.
+
 **Enhancements:**
 * `VectorEnvNormObs` now accepts `clip_max` to bound normalized observations (default `10.0`).
 

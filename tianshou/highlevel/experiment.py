@@ -34,7 +34,7 @@ from sensai.util.logging import datetime_tag
 from sensai.util.string import ToStringMixin
 
 from tianshou.algorithm import Algorithm
-from tianshou.data import BaseCollector, Collector, CollectStats, InfoStats
+from tianshou.data import Collector, CollectStats, InfoStats
 from tianshou.env import BaseVectorEnv
 from tianshou.evaluation.launcher import ExpLauncher, RegisteredExpLauncher
 from tianshou.evaluation.rliable_evaluation import load_and_eval_experiment
@@ -362,8 +362,8 @@ class Experiment(ToStringMixin):
             policy = self.algorithm_factory.create_algorithm(envs, self.config.device)
 
             log.info("Creating collectors")
-            training_collector: BaseCollector | None = None
-            test_collector: BaseCollector | None = None
+            training_collector: Collector | None = None
+            test_collector: Collector | None = None
             if self.config.train:
                 (
                     training_collector,
@@ -423,6 +423,7 @@ class Experiment(ToStringMixin):
 
         world = self.create_experiment_world(
             override_experiment_name=run_name,
+            reset_collectors=False,
             logger_run_id=logger_run_id,
             raise_error_on_dirname_collision=raise_error_on_dirname_collision,
         )
@@ -449,6 +450,7 @@ class Experiment(ToStringMixin):
                     world.training_collector.collect(
                         n_step=self.training_config.start_timesteps,
                         random=self.training_config.start_timesteps_random,
+                        reset_before_collect=True,
                     )
 
                 log.info("Starting training")

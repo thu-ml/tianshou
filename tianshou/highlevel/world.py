@@ -4,7 +4,7 @@ from typing import TYPE_CHECKING, Optional
 
 if TYPE_CHECKING:
     from tianshou.algorithm import Algorithm
-    from tianshou.data import BaseCollector
+    from tianshou.data import Collector
     from tianshou.highlevel.env import Environments
     from tianshou.highlevel.logger import TLogger
     from tianshou.trainer import Trainer
@@ -16,8 +16,8 @@ class World:
 
     envs: "Environments"
     algorithm: "Algorithm"
-    training_collector: Optional["BaseCollector"] = None
-    test_collector: Optional["BaseCollector"] = None
+    training_collector: Optional["Collector"] = None
+    test_collector: Optional["Collector"] = None
     logger: "TLogger"
     persist_directory: str
     restore_directory: str | None

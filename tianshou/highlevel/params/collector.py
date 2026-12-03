@@ -1,7 +1,7 @@
 from abc import ABC, abstractmethod
 
 from tianshou.algorithm import Algorithm
-from tianshou.data import BaseCollector, Collector, ReplayBuffer
+from tianshou.data import Collector, ReplayBuffer
 from tianshou.env import BaseVectorEnv
 
 
@@ -13,7 +13,7 @@ class CollectorFactory(ABC):
         vector_env: BaseVectorEnv,
         buffer: ReplayBuffer | None = None,
         exploration_noise: bool = False,
-    ) -> BaseCollector:
+    ) -> Collector:
         """
         Creates a collector for the given algorithm and vectorized environment.
 
@@ -33,7 +33,7 @@ class CollectorFactoryDefault(CollectorFactory):
         vector_env: BaseVectorEnv,
         buffer: ReplayBuffer | None = None,
         exploration_noise: bool = False,
-    ) -> BaseCollector:
+    ) -> Collector:
         return Collector(
             algorithm.policy, vector_env, buffer=buffer, exploration_noise=exploration_noise
         )

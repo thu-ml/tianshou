@@ -8,7 +8,7 @@ from tianshou.env.pettingzoo_env import PettingZooEnv
 
 ENV_TYPE = gymnasium.Env | PettingZooEnv
 
-gym_new_venv_step_type = tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]
+gym_new_venv_step_type = tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, dict[str, Any]]
 
 
 class CloudpickleWrapper:

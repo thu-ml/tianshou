@@ -26,15 +26,11 @@ from tianshou.data.stats import (
 )
 from tianshou.data.collector import (
     Collector,
-    AsyncCollector,
     CollectStats,
     CollectStatsBase,
-    BaseCollector,
 )
 
 __all__ = [
-    "AsyncCollector",
-    "BaseCollector",
     "Batch",
     "CachedReplayBuffer",
     "CollectStats",
