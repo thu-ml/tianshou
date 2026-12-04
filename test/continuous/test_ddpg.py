@@ -1,11 +1,16 @@
 import argparse
 import os
+from pathlib import Path
+from unittest.mock import Mock
 
 import gymnasium as gym
 import numpy as np
+import pytest
 import torch
+from torch.optim.optimizer import register_optimizer_step_post_hook
 from torch.utils.tensorboard import SummaryWriter
 
+from examples.mujoco import mujoco_ddpg
 from test.determinism_test import AlgorithmDeterminismTest
 from tianshou.algorithm import DDPG
 from tianshou.algorithm.algorithm_base import Algorithm
@@ -150,3 +155,33 @@ def test_ddpg(args: argparse.Namespace = get_args(), enable_assertions: bool = T
 def test_ddpg_determinism() -> None:
     main_fn = lambda args: test_ddpg(args, enable_assertions=False)
     AlgorithmDeterminismTest("continuous_ddpg", main_fn, get_args()).run()
+
+
+def test_mujoco_ddpg_multibinary_observations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class BinaryPendulum(gym.ObservationWrapper):
+        def __init__(self) -> None:
+            super().__init__(gym.make("Pendulum-v1", max_episode_steps=2))
+            self.observation_space = gym.spaces.MultiBinary(3)
+
+        def observation(self, observation: np.ndarray) -> np.ndarray:
+            return (observation > 0).astype(np.int8)
+
+    envs = BinaryPendulum(), DummyVectorEnv([BinaryPendulum]), DummyVectorEnv([BinaryPendulum])
+    monkeypatch.setattr(mujoco_ddpg, "make_mujoco_env", Mock(return_value=envs))
+
+    optimizer_step = Mock()
+    with register_optimizer_step_post_hook(optimizer_step):
+        mujoco_ddpg.main(
+            persistence_base_dir=str(tmp_path),
+            device="cpu",
+            hidden_sizes=[8],
+            num_test_envs=1,
+            start_timesteps=2,
+            epoch=1,
+            epoch_num_steps=1,
+            batch_size=2,
+            buffer_size=4,
+        )
+    optimizer_step.assert_called()

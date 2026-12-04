@@ -1,6 +1,11 @@
 # Unreleased
 
 **Enhancements:**
+* MuJoCo helpers such as `make_mujoco_env` now ship in `tianshou.env.mujoco`.
+  The source tree still supports `examples.mujoco.mujoco_env` and, when running scripts
+  from `examples/mujoco/`, the short `mujoco_env` import.
+* Import Atari networks and wrappers directly from `tianshou.env.atari` or keep using
+  its `atari_network` and `atari_wrapper` submodules.
 * `VectorEnvNormObs` now accepts `clip_max` to bound normalized observations (default `10.0`).
 
 **Fixes:**

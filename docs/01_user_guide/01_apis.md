@@ -270,7 +270,7 @@ Three main configuration objects are required when constructing an experiment bu
    - Defines how to create and configure environments
    - Existing factories:
      - {class}`~tianshou.highlevel.env.EnvFactoryRegistered` - For the creation of environments registered in Gymnasium
-     - {class}`~tianshou.highlevel.env.atari.atari_wrapper.AtariEnvFactory` - For Atari environments with preprocessing
+     - {class}`~tianshou.env.atari.atari_wrapper.AtariEnvFactory` - For Atari environments with preprocessing
    - Custom factories for your own environments can be created by subclassing {class}`~tianshou.highlevel.env.EnvFactory`
 
 2. **Experiment Configuration** ({class}`~tianshou.highlevel.experiment.ExperimentConfig`): 
@@ -295,7 +295,7 @@ Make sure to use a modern IDE to take advantage of auto-completion and inline do
 ### Factories
 
 The high-level API uses factories extensively:
-- **Model Factories**: Create neural networks (e.g., {class}`~tianshou.highlevel.module.intermediate.IntermediateModuleFactoryAtariDQN`)
+- **Model Factories**: Create neural networks (e.g., {class}`~tianshou.env.atari.atari_network.IntermediateModuleFactoryAtariDQN`)
 - **Environment Factories**: Create and configure environments
 - **Optimizer Factories**: Create optimizers with specific configurations
 

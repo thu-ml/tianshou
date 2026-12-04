@@ -1,7 +1,10 @@
+import subprocess
 import sys
 import time
 from collections.abc import Callable
 from copy import deepcopy
+from pathlib import Path
+from textwrap import dedent
 from typing import Any, Literal
 
 import gymnasium as gym
@@ -51,6 +54,32 @@ def recurse_comp(a: np.ndarray | list | tuple | dict, b: Any) -> np.bool_ | bool
             return np.array([recurse_comp(a[k], b[k]) for k in a]).all()
     except Exception:
         return False
+
+
+def test_env_helper_imports_without_extras() -> None:
+    # Other tests import Atari during collection, so start with a clean module cache.
+    script = dedent(
+        """
+        import sys
+
+        sys.modules.update(dict.fromkeys(("ale_py", "cv2", "envpool", "mujoco")))
+        from tianshou.env import atari, mujoco
+        from tianshou.env.atari import atari_network, atari_wrapper
+        from examples.mujoco import mujoco_env as legacy
+
+        assert atari.DQNet is atari_network.DQNet
+        assert atari.make_atari_env is atari_wrapper.make_atari_env
+
+        sys.path.insert(0, "examples/mujoco")
+        import mujoco_env
+
+        for module in (legacy, mujoco_env):
+            assert module.make_mujoco_env is mujoco.make_mujoco_env
+            assert module.MujocoEnvFactory is mujoco.MujocoEnvFactory
+            assert module.MujocoEnvObsRmsPersistence is mujoco.MujocoEnvObsRmsPersistence
+        """
+    )
+    subprocess.run([sys.executable, "-c", script], cwd=Path(__file__).parents[2], check=True)
 
 
 def test_async_env(size: int = 10000, num: int = 8, sleep: float = 0.1) -> None:
