@@ -18,7 +18,7 @@
 >     at the type level and ensuring that all inheritance relationships are meaningful.
 > 
 > Because of the extent of the changes, this version is not backwards compatible with previous versions of Tianshou.
-> For migration information, please see the [change log](CHANGELOG.md). 
+> For migration information, see the [change log](https://github.com/thu-ml/tianshou/blob/master/CHANGELOG.md).
 
 **Tianshou** ([天授](https://baike.baidu.com/item/%E5%A4%A9%E6%8E%88)) is a reinforcement learning (RL) library based on pure PyTorch and [Gymnasium](https://github.com/Farama-Foundation/Gymnasium). Tianshou's main features at a glance are:
 
@@ -132,8 +132,7 @@ Available extras are:
     Also note that there may be compatibility issues with macOS newer than
     Monterey.
 
-Otherwise, you can install the latest release from PyPI (currently
-far behind the master) with the following command:
+To install the latest release from PyPI, run
 
 ```bash
 $ pip install tianshou
