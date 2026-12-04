@@ -1,5 +1,5 @@
 import warnings
-from typing import Generic, TypeVar
+from typing import Any, Generic, TypeVar
 
 import numpy as np
 import torch
@@ -82,6 +82,18 @@ class QRDQN(
         )
         warnings.filterwarnings("ignore", message="Using a target size")
 
+    @staticmethod
+    def _select_target_quantiles(
+        next_dist: torch.Tensor, act: np.ndarray, obs_next: Any
+    ) -> torch.Tensor:
+        next_q = next_dist[np.arange(len(act)), act, :]
+        mask = getattr(obs_next, "mask", None)
+        if mask is not None:
+            # An empty action set contributes zero, even if all raw quantiles are -inf.
+            has_action = torch.as_tensor(mask.any(-1), dtype=torch.bool, device=next_q.device)
+            next_q = next_q.masked_fill(~has_action.unsqueeze(-1), 0.0)
+        return next_q
+
     def _target_q(self, buffer: ReplayBuffer, indices: np.ndarray) -> torch.Tensor:
         obs_next_batch = Batch(
             obs=buffer[indices].obs_next,
@@ -94,7 +106,7 @@ class QRDQN(
             next_batch = self.policy(obs_next_batch)
             act = next_batch.act
             next_dist = next_batch.logits
-        return next_dist[np.arange(len(act)), act, :]
+        return self._select_target_quantiles(next_dist, act, obs_next_batch.obs)
 
     def _update_with_batch(
         self,

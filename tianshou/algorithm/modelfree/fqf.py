@@ -177,7 +177,7 @@ class FQF(QRDQN[FQFPolicy]):
             next_batch = self.policy(obs_next_batch)
             act = next_batch.act
             next_dist = next_batch.logits
-        return next_dist[np.arange(len(act)), act, :]
+        return self._select_target_quantiles(next_dist, act, obs_next_batch.obs)
 
     def _update_with_batch(
         self,
