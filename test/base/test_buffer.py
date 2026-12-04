@@ -1680,3 +1680,34 @@ def test_prioritized_weights(
     assert buffer.get_weight(1) < 0.5
     buffer.add(row, buffer_ids=[0])
     assert buffer.get_weight(1) == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize("buffer_num", [1, 3])
+def test_prioritized_sample_avail(buffer_num: int) -> None:
+    buffer: PrioritizedReplayBuffer
+    if buffer_num == 1:
+        buffer = PrioritizedReplayBuffer(8, alpha=0.5, beta=0.5, stack_num=3, sample_avail=True)
+    else:
+        buffer = PrioritizedVectorReplayBuffer(
+            8 * buffer_num, buffer_num, alpha=0.5, beta=0.5, stack_num=3, sample_avail=True
+        )
+    # Each child holds one episode of 6 steps, so only the last 4 have 2 predecessors.
+    for step in range(6):
+        batch = Batch(
+            obs=step,
+            act=0,
+            rew=0.0,
+            terminated=step == 5,
+            truncated=False,
+            obs_next=step + 1,
+        )
+        buffer.add(Batch.stack([batch] * buffer_num), buffer_ids=np.arange(buffer_num))
+    available = buffer.sample_indices(0)
+    assert len(available) == 4 * buffer_num
+    # Give the transitions without a full frame stack the largest priority.
+    unavailable = np.setdiff1d(np.arange(buffer.maxsize), available)
+    buffer.update_weight(unavailable, np.full(len(unavailable), 100.0))
+
+    sampled = buffer.sample_indices(256)
+    assert len(sampled) == 256
+    assert set(sampled.tolist()) <= set(available.tolist())
