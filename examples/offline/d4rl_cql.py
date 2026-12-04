@@ -10,7 +10,7 @@ import numpy as np
 import torch
 from torch.utils.tensorboard import SummaryWriter
 
-from examples.offline.utils import load_buffer_d4rl
+from examples.offline.utils import load_buffer_d4rl, load_buffer_minari
 from tianshou.algorithm import CQL
 from tianshou.algorithm.algorithm_base import Algorithm
 from tianshou.algorithm.modelfree.sac import AutoAlpha, SACPolicy
@@ -43,6 +43,12 @@ def get_args() -> argparse.Namespace:
         type=str,
         default="hopper-expert-v2",
         help="The name of the OpenAI Gym environment to use for expert data collection.",
+    )
+    parser.add_argument(
+        "--minari_dataset",
+        type=str,
+        default=None,
+        help="The id of a Minari dataset (e.g. mujoco/hopper/expert-v0) to use instead of D4RL.",
     )
     parser.add_argument(
         "--buffer_size",
@@ -343,8 +349,11 @@ def test_cql() -> None:
         collector.collect(n_episode=1, render=1 / 35)
 
     if not args.watch:
-        replay_buffer = load_buffer_d4rl(args.expert_data_task)
-        # D4RL stores environment actions. The SAC policy and CQL critic use [-1, 1].
+        if args.minari_dataset is not None:
+            replay_buffer = load_buffer_minari(args.minari_dataset)
+        else:
+            replay_buffer = load_buffer_d4rl(args.expert_data_task)
+        # D4RL and Minari store environment actions. The SAC policy and CQL critic use [-1, 1].
         if np.any(env.action_space.low != -1) or np.any(env.action_space.high != 1):
             replay_buffer.set_array_at_key(policy.map_action_inverse(replay_buffer.act), "act")
         # train
