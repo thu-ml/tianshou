@@ -1439,6 +1439,10 @@ def test_from_data() -> None:
     next_obs = batch.obs_next
     assert isinstance(next_obs, np.ndarray)
     assert np.array_equal(next_obs, 4 * np.ones((3, 3), dtype="uint8"))
+    # the data is one unfinished episode that starts at index 0 and ends at index 9
+    assert np.array_equal(buf.next(np.arange(10)), [*range(1, 10), 9])
+    assert np.array_equal(buf.prev(np.arange(10)), [0, *range(9)])
+    assert np.array_equal(buf.unfinished_index(), [9])
     os.remove(path)
 
 

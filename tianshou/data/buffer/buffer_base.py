@@ -292,6 +292,8 @@ class ReplayBuffer:
         batch = cast(RolloutBatchProtocol, batch)
         buf.set_batch(batch)
         buf._size = size
+        # the last transition of the data is the most recently added one
+        buf.last_index[0] = size - 1
         return buf
 
     def reset(self, keep_statistics: bool = False) -> None:
