@@ -10,28 +10,34 @@ Following [Section 2 and Figure 2 of the Tianshou paper](https://jmlr.org/papers
 
 ## 1. Scope and usage
 
-Support three trainers, a standalone collector, EnvPool and a Python `SubprocVecEnv`, ordinary PyTorch networks, recurrent training over finite histories, single-frame Atari storage, n-step returns, PER, GAE, HER, ICM, and [25 algorithms plus Double and Dueling options](algorithms.md). Multi-agent support covers simultaneous moves with stable player IDs. A dynamics model may plan actions or produce short rollouts. The scope excludes PSRL, a high-level configuration API, environment hooks, a separate asynchronous collector and a complete world-model training system.
+Support three trainers, a standalone collector, EnvPool and a Python `SubprocVectorEnv`, ordinary PyTorch networks, recurrent training over finite histories, single-frame Atari storage, n-step returns, PER, GAE, HER, ICM, and [25 algorithms plus Double and Dueling options](algorithms.md). Multi-agent support covers simultaneous moves with stable player IDs. A dynamics model may plan actions or produce short rollouts. The scope excludes PSRL, a high-level configuration API, environment hooks, a separate asynchronous collector and a complete world-model training system.
 
 The tables define acceptance criteria. A default applies to the specified mode. Document how alternatives change the results. The following calls illustrate the intended usage. Names, argument order and example values can change.
 
 ```python
+from tianshou.data import ReplayBuffer
+from tianshou.policy import DQNPolicy
+
+buffer = ReplayBuffer(size=4096, alpha=0.6)
+policy = DQNPolicy(model=q, estimation_step=3)
+
 # Act independently, supplying masks and memory as needed.
 decision = policy(decision_batch)
 
 # Optionally collect random legal actions before off-policy training.
-collector.collect(random_policy, store=replay.add, steps=512)
+collector.collect(random_policy, store=buffer.add, n_step=512)
 
 # Keep these calls fixed when swapping networks. Set history_len at sampling time if needed.
-collector.collect(policy, store=replay.add, steps=256)
-batch = replay.sample(128)
-metrics = policy.update(batch, replay=replay)
+collector.collect(policy, store=buffer.add, n_step=256)
+batch = buffer.sample(128)
+metrics = policy.update(batch, buffer=buffer)
 
 # Discrete behavioral cloning can learn directly from pairs.
 bc.update({"obs": observations, "act": actions})
 
 # Evaluate separately without writing to training replay.
 policy.eval()
-test_collector.collect(policy, episodes=10)
+test_collector.collect(policy, n_episode=10)
 
 # Networks can run on their own. A feedforward model returns (y, None).
 y, next_state = net(obs, state=None)
@@ -64,7 +70,7 @@ Capacity C, frames per observation K, history length L and return horizon n are 
 
 | Component | Observable behavior | Verification |
 | --- | --- | --- |
-| Replay | Bounded replay evicts globally in insertion order by default. Neighbors must be consecutive, visible steps from the same source, environment, player and episode. | Compare against the last C rows after interleaving, wrapping, clearing and refilling. For `A0, B0, B1, A1` the successor of A0 is A1. A gap ends the segment. Never skip a missing step or count the last reward twice. |
+| `ReplayBuffer` | Bounded replay evicts globally in insertion order by default. Neighbors must be consecutive, visible steps from the same source, environment, player and episode. | Compare against the last C rows after interleaving, wrapping, clearing and refilling. For `A0, B0, B1, A1` the successor of A0 is A1. A gap ends the segment. Never skip a missing step or count the last reward twice. |
 | Full and random sampling | A full read covers each row once and preserves enough information to recover segment order. Random sampling chooses anchors from the requested distribution, uniform with replacement by default. Identity travels with each sample. | Trace shuffled, sliced, repeated and grouped samples. An old sample cannot address new data after clearing. If writes can overwrite data before an update, use a snapshot or reject stale reads and writes. |
 | Frame stacks | K counts frames in one observation. Atari storage adds one frame per continuous step plus segment boundary data. Recover both current and next stacks. | Compare both stacks pixel by pixel against uncompressed data for K = 1, capacity below K, interleaving, life loss, resets, mid-episode starts and overwrite. Check incremental storage over a long unbroken segment. |
 | Training history | Sampling selects the last L observations up to and including each anchor, in chronological order, stopping at invisible predecessors and episode boundaries. The policy selects the reward horizon starting at that anchor. | Sample different lengths from the same replay with the same network. Check against a backward walk per stream. Vary K, L and n independently, for example `4, 8, 3`. At fixed anchors, changing L preserves frame contents, rewards and sampling weights. |
@@ -95,7 +101,7 @@ By default, on-policy training starts from the behavior state immediately before
 
 ## 5. Policy updates
 
-Replay determines temporal adjacency. Policies decide how to use it. TD methods share n-step returns. Policy gradients share return and advantage calculations. A new algorithm can specialize its action distribution, estimate, target or loss through shared functions or inheritance. A single public `update` is sufficient. A family may pass prepared targets to an internal `learn` when that step is useful across algorithms.
+`ReplayBuffer` determines temporal adjacency. Policies decide how to use it. TD methods share n-step returns. Policy gradients share return and advantage calculations. A new algorithm can specialize its action distribution, estimate, target or loss through shared functions or inheritance. A single public `update` is sufficient. A family may pass prepared targets to an internal `learn` when that step is useful across algorithms.
 
 ### Returns and advantages
 
@@ -127,8 +133,8 @@ One policy `update` can include several optimizer steps. Count environment steps
 
 | Component | Observable behavior | Verification |
 | --- | --- | --- |
-| OnPolicyTrainer | Collect one behavior version per round. Settle its outstanding actions before updating once on the whole round. Do not silently overwrite unconsumed data. Isolate a successfully consumed round from the next. | Mark actions by version. With five environments returning two at a time, check for missing and mixed rows. An undersized buffer cannot overwrite pending data. Inject a learning failure. Retain the data for inspection, with no silent retry or false success. |
-| OffPolicyTrainer | Reuse past data and allow outstanding actions between rounds. Resample for every update. With nonnegative fixed rate r and S completed, eligible steps from zero, schedule `floor(S × r)` updates. | Repartition the same steps, including overshoot and several calls. A decimal rate of 0.29 over 100,000 steps must yield 29,000 updates. Compare the counts and carry into future steps. Different update times may change parameters. |
+| OnpolicyTrainer | Collect one behavior version per round. Settle its outstanding actions before updating once on the whole round. Do not silently overwrite unconsumed data. Isolate a successfully consumed round from the next. | Mark actions by version. With five environments returning two at a time, check for missing and mixed rows. An undersized buffer cannot overwrite pending data. Inject a learning failure. Retain the data for inspection, with no silent retry or false success. |
+| OffpolicyTrainer | Reuse past data and allow outstanding actions between rounds. Resample for every update. With nonnegative fixed rate r and S completed, eligible steps from zero, schedule `floor(S × r)` updates. | Repartition the same steps, including overshoot and several calls. A decimal rate of 0.29 over 100,000 steps must yield 29,000 updates. Compare the counts and carry into future steps. Different update times may change parameters. |
 | OfflineTrainer | Learn from supplied data for a given update budget without a training environment. Sampling metadata can change. Preserve demonstrations. | Compare counts and updates to a hand-written loop over fixed data. Check the original records and avoid fabricating feedback or an environment. |
 | Evaluation and statistics | Evaluation can skip storage entirely. Isolate its data, state and counts from training. | Insert an evaluation and compare training replay, unfinished episodes, optimizer, memory and counters. Holding training randomness fixed must preserve the next training result. |
 

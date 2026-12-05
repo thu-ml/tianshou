@@ -6,7 +6,7 @@ import numpy as np
 import torch
 from optree import tree_map_
 
-from .data import put, take
+from .buffer import put, take
 
 
 def receive(env):
@@ -50,21 +50,25 @@ def send(env, ids, slots, action):
     env.send(action, ids)
 
 
-def check_budget(steps, episodes):
-    budget = steps if episodes is None else episodes
+def check_budget(n_step, n_episode):
+    budget = n_step if n_episode is None else n_episode
     if (
-        (steps is not None and episodes is not None)
+        (n_step is not None and n_episode is not None)
         or type(budget) is not int
         or budget < 1
     ):
-        raise ValueError("supply positive steps or episodes")
+        raise ValueError("supply one positive step or episode budget")
 
 
 @dataclass
-class Collected:
-    steps: int = 0
+class CollectStats:
+    n_collected_steps: int = 0
     returns: list = field(default_factory=list)
-    lengths: list = field(default_factory=list)
+    lens: list = field(default_factory=list)
+
+    @property
+    def n_collected_episodes(self):
+        return len(self.returns)
 
 
 class Collector:
@@ -102,7 +106,7 @@ class Collector:
             store(rows)
         self.returns[pending] += feedback["rew"][live]
         stepped = np.unique(owner[live])
-        stats.steps += len(stepped)
+        stats.n_collected_steps += len(stepped)
         self.lengths[stepped] += 1
         self.active[slots] = False
         self.done[slots] = done
@@ -115,7 +119,7 @@ class Collector:
         for e in np.unique(owner[live & done]):
             group = [e] if self.layout is None else np.sort(self.layout[e])
             stats.returns.append(self.returns[group])
-            stats.lengths.append(self.lengths[e])
+            stats.lens.append(self.lengths[e])
             self.returns[group] = self.lengths[e] = 0
         put(self.frame, slots, frame, self.size)
         return ids
@@ -142,17 +146,17 @@ class Collector:
         self.ready[ids] = False
 
     @torch.no_grad()
-    def collect(self, policy, *, store=None, steps=None, episodes=None, drain=False):
+    def collect(self, policy, *, store=None, n_step=None, n_episode=None, drain=False):
         """Collect at least the requested budget. Drain outstanding actions before an on-policy update."""
-        check_budget(steps, episodes)
-        stats = Collected()
+        check_budget(n_step, n_episode)
+        stats = CollectStats()
         if self.ready.any():
             self._send(np.flatnonzero(self.ready).astype(np.int32), policy)
         while True:
             ids = self._receive(store, stats)
-            if stats.steps >= (steps or np.inf) or len(stats.returns) >= (
-                episodes or np.inf
-            ):
+            if stats.n_collected_steps >= (
+                n_step or np.inf
+            ) or stats.n_collected_episodes >= (n_episode or np.inf):
                 break
             self._send(ids, policy)
         if drain:

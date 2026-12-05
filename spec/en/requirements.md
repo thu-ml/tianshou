@@ -19,7 +19,7 @@ The [use cases](#use-cases) give each user goal a stable number. The [requiremen
 ### Connecting and collecting environments
 
 - [ ] **08** Collect a full EnvPool batch or receive the environments that finish first. Keep the collector and training loop unchanged.
-- [ ] **09** Run custom Python environments in parallel with `SubprocVecEnv` and see the cause of worker errors.
+- [ ] **09** Run custom Python environments in parallel with `SubprocVectorEnv` and see the cause of worker errors.
 - [ ] **10** Collect across calls by steps or completed episodes. Inspect actual counts, episode lengths and returns.
 - [ ] **11** Optionally prefill replay with random legal actions before off-policy learning to avoid repeatedly sampling the first few transitions. Skip this with sufficient data.
 - [ ] **12** Use nested dictionary observations and recover regular strings, tuples, structured records and mutable objects from `info` as they were when collected.
@@ -80,15 +80,15 @@ The [use cases](#use-cases) give each user goal a stable number. The [requiremen
 | --- | --- | --- | --- |
 | 01, 02 | Act, collect, sample and update independently. | Match a direct decision and memory with a collector call given the same inputs and random choices. Match one manual update to the trainer on fixed samples in the same order. | [Usage](README.md#1-scope-and-usage) · [Actions](README.md#4-networks-actions-and-memory) |
 | 10, 11 | Collect by step or episode and optionally prefill replay. | Pass a random policy to the ordinary collector. Store experience without learning. Batch sizes, resets and player count must preserve actual step counts. Carry unfinished episodes between calls. | [Collection](README.md#2-environments-collection-and-batches) |
-| 03 | Reuse data in `OffPolicyTrainer`. | Resample for each update and carry fractional credit across rounds. Exactly 100,000 eligible steps at rate 0.29 schedule 29,000 updates under any partition. | [Off-policy scheduling](README.md#6-three-training-loops) |
-| 04 | Use each policy version's data in a separate `OnPolicyTrainer` round. | Drain outstanding actions for five environments with two results per receive. Prevent silent overwrites when short of capacity. A learning failure must leave the round unconsumed. | [On-policy scheduling](README.md#6-three-training-loops) |
+| 03 | Reuse data in `OffpolicyTrainer`. | Resample for each update and carry fractional credit across rounds. Exactly 100,000 eligible steps at rate 0.29 schedule 29,000 updates under any partition. | [Off-policy scheduling](README.md#6-three-training-loops) |
+| 04 | Use each policy version's data in a separate `OnpolicyTrainer` round. | Drain outstanding actions for five environments with two results per receive. Prevent silent overwrites when short of capacity. A learning failure must leave the round unconsumed. | [On-policy scheduling](README.md#6-three-training-loops) |
 | 05 | Use GAE and multiple PPO epochs. | Compute advantages within trajectories. In a full epoch, use each anchor once including a partial last batch. Keep old probabilities, actions, advantages and value targets aligned. | [GAE](README.md#returns-and-advantages) · [PPO](algorithms.md#policy-gradients) |
 
 ### Environments and data
 
 | Cases | Requirement | Minimum check | Specification |
 | --- | --- | --- | --- |
-| 08, 09 | Use one collector for EnvPool and Python `SubprocVecEnv`. | Check full Python batches and full or reordered partial EnvPool results. Pair actions and results per environment. Surface worker exceptions and stop collection after close. | [Environments](README.md#2-environments-collection-and-batches) |
+| 08, 09 | Use one collector for EnvPool and Python `SubprocVectorEnv`. | Check full Python batches and full or reordered partial EnvPool results. Pair actions and results per environment. Surface worker exceptions and stop collection after close. | [Environments](README.md#2-environments-collection-and-batches) |
 | 12 | Preserve nested observations and regular, copyable metadata. | Slice, duplicate and reorder strings, structured records and objects. Reuse environment buffers without corrupting history. Convert only numerical inputs required by the model. | [Batches](README.md#2-environments-collection-and-batches) · [Inputs](README.md#4-networks-actions-and-memory) |
 | 15 | Distinguish termination, external time limits and reset. | Use different current and final action masks. Suppress terminal estimates, bootstrap at time limits and never substitute a reset observation. | [Counterexample](README.md#2-environments-collection-and-batches) · [Boundaries](README.md#returns-and-advantages) |
 

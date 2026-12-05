@@ -3,7 +3,7 @@
 import numpy as np
 
 
-class SubprocVecEnv:
+class SubprocVectorEnv:
     def __init__(self, env_fns, *, seed=None, **opts):
         from gymnasium.vector import AsyncVectorEnv, AutoresetMode
 

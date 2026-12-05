@@ -4,7 +4,8 @@ Read the [plan](PLAN.md) and the relevant use cases in [English](spec/en/require
 
 ## Design
 
-- Keep the manual loop usable. A collector pairs actions and feedback. Replay owns storage, sample identity and chronology. A policy chooses targets and losses. The three trainers schedule collection and updates.
+- Use established Tianshou 0.4.x names for equivalent public concepts. Keep one name per concept and make examples use the same imports and keywords as the implementation.
+- Keep the manual loop usable. A collector pairs actions and feedback. `ReplayBuffer` owns storage, sample identity and chronology. A policy chooses targets and losses. The three trainers schedule collection and updates.
 - Resolve configuration where it belongs. Keep live state separate. A model accepts one observation batch and optional memory and returns predictions and optional memory. Changing the network should leave policy, sampling and trainer calls intact.
 - Share work in the algorithm family that needs it. A new TD loss should reuse n-step targets and priority feedback. A new training schedule should leave replay and learning math alone.
 - Prefer changes that keep the next edit local. Compare throughput at equal work and count all code required by each alternative. Treat a difference of roughly ten lines as a tie.

@@ -7,20 +7,23 @@ from torch.nn import functional as F
 from torch.nn.utils import parameters_to_vector, vector_to_parameters
 from torch.optim import Adam
 
-from .data import take
-from .policy import Policy, _forward, features, mask, masked, optimize, states
+from ..data import take
+from ..utils.net.common import features, optimize
+from .base import BasePolicy, _forward, mask, masked, states
 
 
-def gae(b, value, tail, gamma, lam):
-    tail = tail.masked_fill(torch.as_tensor(b["terminated"], device=value.device), 0)
-    td = torch.as_tensor(b["rew"], device=value.device) + gamma * tail - value
+def gae(batch, value, tail, gamma, gae_lambda):
+    tail = tail.masked_fill(
+        torch.as_tensor(batch["terminated"], device=value.device), 0
+    )
+    td = torch.as_tensor(batch["rew"], device=value.device) + gamma * tail - value
     for i in reversed(range(len(td) - 1)):
-        if not b["end"][i]:
-            td[i] += gamma * lam * td[i + 1]
+        if not batch["end"][i]:
+            td[i] += gamma * gae_lambda * td[i + 1]
     return td
 
 
-class PG(Policy):
+class PGPolicy(BasePolicy):
     save_state = True
 
     def __init__(
@@ -29,18 +32,18 @@ class PG(Policy):
         critic=None,
         *,
         continuous=False,
-        gamma=0.99,
-        lam=0.95,
+        discount_factor=0.99,
+        gae_lambda=0.95,
         icm=None,
         optim=Adam,
     ):
         super().__init__()
-        if not 0 <= gamma <= 1 or not 0 <= lam <= 1:
+        if not 0 <= discount_factor <= 1 or not 0 <= gae_lambda <= 1:
             raise ValueError("invalid discount or GAE parameter")
         self.actor, self.critic = actor, critic
-        self.continuous, self.gamma = continuous, gamma
-        self.lam = lam
-        self.opt = optim(self.parameters())
+        self.continuous, self.gamma = continuous, discount_factor
+        self.gae_lambda = gae_lambda
+        self.optim = optim(self.parameters())
         self.icm = icm
 
     def evaluate(self, obs, state, valid):
@@ -70,51 +73,51 @@ class PG(Policy):
         a = dist.sample() if self.training else dist.mode
         return (a.tanh() if self.continuous else a), state
 
-    def likelihood(self, dist, b):
-        a = torch.as_tensor(b["act"])
+    def likelihood(self, dist, batch):
+        a = torch.as_tensor(batch["act"])
         if self.continuous:
             a = a.clamp(-1 + 1e-6, 1 - 1e-6)
             return dist.log_prob(a.atanh()) - torch.log(1 - a.square()).sum(-1)
         return dist.log_prob(a)
 
-    def prepare(self, b, x):
-        return {} if self.icm is None else {"icm": self.icm.augment(b)}
+    def prepare(self, batch, x):
+        return {} if self.icm is None else {"icm": self.icm.augment(batch)}
 
-    def update(self, b, *, replay):
+    def update(self, batch, *, buffer):
         device = self.device
-        x = self.inputs(replay, b)
-        b = dict(b)
-        extra = self.prepare(b, x)
-        b["act"] = torch.as_tensor(b["act"], device=device)
+        x = self.inputs(buffer, batch)
+        batch = dict(batch)
+        extra = self.prepare(batch, x)
+        batch["act"] = torch.as_tensor(batch["act"], device=device)
         with torch.no_grad():
-            old, v, state = self.evaluate(*x, mask(b["info"]))
-            b["logp"] = self.likelihood(old, b)
+            old, v, state = self.evaluate(*x, mask(batch["info"]))
+            batch["logp"] = self.likelihood(old, batch)
             if v is None:
-                v = tail = torch.zeros(len(b["act"]), device=device)
-                lam = 1.0
+                v = tail = torch.zeros(len(batch["act"]), device=device)
+                gae_lambda = 1.0
             else:
-                tail = self.value(features(b["obs_next"], device), state)
-                lam = self.lam
-            adv = gae(b, v, tail, self.gamma, lam)
-            b["adv"], b["returns"] = adv, adv + v
-        return self.learn(replay, b, old, x) | extra
+                tail = self.value(features(batch["obs_next"], device), state)
+                gae_lambda = self.gae_lambda
+            adv = gae(batch, v, tail, self.gamma, gae_lambda)
+            batch["adv"], batch["returns"] = adv, adv + v
+        return self.learn(buffer, batch, old, x) | extra
 
-    def loss(self, b, logp):
-        return -(b["adv"] * logp).mean()
+    def loss(self, batch, logp):
+        return -(batch["adv"] * logp).mean()
 
-    def learn(self, replay, b, old, x):
-        return {"policy": self.update_minibatch(b, x)}
+    def learn(self, buffer, batch, old, x):
+        return {"policy": self.update_minibatch(batch, x)}
 
-    def update_minibatch(self, b, x):
-        dist, value, _ = self.evaluate(*x, mask(b["info"]))
-        loss = self.loss(b, self.likelihood(dist, b))
+    def update_minibatch(self, batch, x):
+        dist, value, _ = self.evaluate(*x, mask(batch["info"]))
+        loss = self.loss(batch, self.likelihood(dist, batch))
         if value is not None:
-            mse = F.mse_loss(value, b["returns"])
+            mse = F.mse_loss(value, batch["returns"])
             loss += 0.5 * mse - 0.01 * dist.entropy().mean()
-        return optimize(self.opt, loss)
+        return optimize(self.optim, loss)
 
 
-class A2C(PG):
+class A2CPolicy(PGPolicy):
     def evaluate(self, obs, state, valid):
         if self.critic is not None:
             return super().evaluate(obs, state, valid)
@@ -122,32 +125,32 @@ class A2C(PG):
         return self.distribution(params, valid), value.flatten(), state
 
 
-class PPO(A2C):
-    def __init__(self, *args, epochs=2, batch_size=32, **opts):
+class PPOPolicy(A2CPolicy):
+    def __init__(self, *args, repeat=2, batch_size=32, **opts):
         super().__init__(*args, **opts)
-        if any(type(k) is not int or k < 1 for k in (epochs, batch_size)):
-            raise ValueError("epochs and batch size must be positive integers")
-        self.epochs, self.batch_size = epochs, batch_size
+        if any(type(k) is not int or k < 1 for k in (repeat, batch_size)):
+            raise ValueError("repeat and batch_size must be positive integers")
+        self.repeat, self.batch_size = repeat, batch_size
 
-    def loss(self, b, logp):
-        adv = b["adv"]
-        ratio = (logp - b["logp"]).exp()
+    def loss(self, batch, logp):
+        adv = batch["adv"]
+        ratio = (logp - batch["logp"]).exp()
         return -torch.minimum(adv * ratio, adv * ratio.clamp(0.8, 1.2)).mean()
 
-    def learn(self, replay, b, old, x):
+    def learn(self, buffer, batch, old, x):
         values = []
-        device = b["act"].device
-        tensors = {k: v for k, v in b.items() if isinstance(v, torch.Tensor)}
-        arrays = {k: v for k, v in b.items() if k not in tensors}
-        for _ in range(self.epochs):
-            order = np.random.permutation(len(b["act"]))
+        device = batch["act"].device
+        tensors = {k: v for k, v in batch.items() if isinstance(v, torch.Tensor)}
+        arrays = {k: v for k, v in batch.items() if k not in tensors}
+        for _ in range(self.repeat):
+            order = np.random.permutation(len(batch["act"]))
             index = torch.as_tensor(order, device=device)
             shuffled = {k: v.index_select(0, index) for k, v in tensors.items()}
             for start in range(0, len(order), self.batch_size):
                 sl = slice(start, start + self.batch_size)
                 part = take(arrays, order[sl])
                 part.update({k: v[sl] for k, v in shuffled.items()})
-                values.append(self.update_minibatch(part, self.inputs(replay, part)))
+                values.append(self.update_minibatch(part, self.inputs(buffer, part)))
         return {"policy": float(np.mean(values))}
 
 
@@ -171,21 +174,23 @@ def conjugate_gradient(product, g):
     return x
 
 
-class NPG(A2C):
+class NPGPolicy(A2CPolicy):
     backtracks = 0
 
     def __init__(self, actor, critic, **opts):
         super().__init__(actor, critic, **opts)
 
-    def learn(self, replay, b, old, x):
+    def learn(self, buffer, batch, old, x):
         obs, state = x
         h = None if state is None else state[0]
         params = list(self.actor.parameters())
 
         def objective():
-            dist = self.distribution(_forward(self.actor, obs, h)[0], mask(b["info"]))
-            ratio = (self.likelihood(dist, b) - b["logp"]).exp()
-            gain = (ratio * b["adv"]).mean()
+            dist = self.distribution(
+                _forward(self.actor, obs, h)[0], mask(batch["info"])
+            )
+            ratio = (self.likelihood(dist, batch) - batch["logp"]).exp()
+            gain = (ratio * batch["adv"]).mean()
             return gain, kl_divergence(old, dist).mean()
 
         gain, _ = objective()
@@ -210,36 +215,46 @@ class NPG(A2C):
             else:
                 vector_to_parameters(start, params)
             new, kl = objective()
-        loss = F.mse_loss(self.value(*x), b["returns"])
-        return {"value": optimize(self.opt, loss), "gain": new.item(), "kl": kl.item()}
+        loss = F.mse_loss(self.value(*x), batch["returns"])
+        return {
+            "value": optimize(self.optim, loss),
+            "gain": new.item(),
+            "kl": kl.item(),
+        }
 
 
-class TRPO(NPG):
+class TRPOPolicy(NPGPolicy):
     backtracks = 10
 
 
-class GAIL(PPO):
+class GAILPolicy(PPOPolicy):
     def __init__(
-        self, actor, critic, expert, discriminator, actions, *, optim=Adam, **opts
+        self, actor, critic, expert_buffer, disc_net, actions, *, optim=Adam, **opts
     ):
         super().__init__(actor, critic, optim=optim, **opts)
-        self.expert, self.disc, self.actions = expert, discriminator, actions
-        self.disc_opt = optim(discriminator.parameters())
+        self.expert_buffer, self.disc_net, self.actions = (
+            expert_buffer,
+            disc_net,
+            actions,
+        )
+        self.disc_optim = optim(disc_net.parameters())
 
-    def score(self, b, x):
-        a = torch.as_tensor(b["act"], device=self.device)
+    def score(self, batch, x):
+        a = torch.as_tensor(batch["act"], device=self.device)
         if not self.continuous:
             a = F.one_hot(a.long(), self.actions).float()
-        return _forward(self.disc, x, action=a)[0].flatten()
+        return _forward(self.disc_net, x, action=a)[0].flatten()
 
-    def prepare(self, b, x):
-        expert = self.expert.sample(len(b["act"]), history_len=b.get("history_len"))
-        x_expert, _ = self.inputs(self.expert, expert)
+    def prepare(self, batch, x):
+        expert = self.expert_buffer.sample(
+            len(batch["act"]), history_len=batch.get("history_len")
+        )
+        x_expert, _ = self.inputs(self.expert_buffer, expert)
         obs, _ = x
         loss = (
             F.softplus(-self.score(expert, x_expert)).mean()
-            + F.softplus(self.score(b, obs)).mean()
+            + F.softplus(self.score(batch, obs)).mean()
         )
-        disc = optimize(self.disc_opt, loss)
-        b["rew"] = F.softplus(self.score(b, obs)).detach().cpu().numpy()
-        return dict(super().prepare(b, x), discriminator=disc)
+        disc_loss = optimize(self.disc_optim, loss)
+        batch["rew"] = F.softplus(self.score(batch, obs)).detach().cpu().numpy()
+        return dict(super().prepare(batch, x), discriminator=disc_loss)
