@@ -8,6 +8,12 @@ from .data.collector import check_budget
 from .policy import BasePolicy
 
 
+def check_collection(collector, n_step, n_episode):
+    check_budget(n_step, n_episode)
+    if collector.buffer is None:
+        raise ValueError("training requires a collector with a buffer")
+
+
 @dataclass
 class TrainStats:
     steps: int = 0
@@ -30,32 +36,33 @@ class TrainStats:
 class OnpolicyTrainer:
     """Finish the current rollout, update once, then retire its rows."""
 
-    policy: BasePolicy
-    buffer: ReplayBuffer
     train_collector: Collector
     step_per_collect: int | None = None
     episode_per_collect: int | None = None
     history_len: int | None = None
 
     def __post_init__(self):
-        check_budget(self.step_per_collect, self.episode_per_collect)
+        check_collection(
+            self.train_collector, self.step_per_collect, self.episode_per_collect
+        )
 
     def run(self, rounds=1):
+        collector = self.train_collector
+        buffer = collector.buffer
         stats = TrainStats()
         for _ in range(rounds):
-            if len(self.buffer):
+            if len(buffer):
                 raise ValueError("on-policy data must be consumed before collection")
-            result = self.train_collector.collect(
-                self.policy,
-                store=self.buffer.add_without_overwrite,
+            result = collector.collect(
                 n_step=self.step_per_collect,
                 n_episode=self.episode_per_collect,
                 drain=True,
+                overwrite=False,
             )
             stats.collected(result)
-            batch = self.buffer.sample(history_len=self.history_len)
-            stats.updated(batch, self.policy.update(batch, buffer=self.buffer))
-            self.buffer.reset()
+            batch = buffer.sample(history_len=self.history_len)
+            stats.updated(batch, collector.policy.update(batch, buffer=buffer))
+            buffer.reset()
         return stats
 
 
@@ -84,10 +91,8 @@ class OfflineTrainer:
 class OffpolicyTrainer:
     """Accrue updates for completed steps, keeping fractional credit between calls."""
 
-    policy: BasePolicy
-    buffer: ReplayBuffer
-    batch_size: int
     train_collector: Collector
+    batch_size: int
     step_per_collect: int | None = None
     episode_per_collect: int | None = None
     update_per_step: float = 1.0
@@ -101,15 +106,17 @@ class OffpolicyTrainer:
             or self.update_per_step < 0
         ):
             raise ValueError("invalid batch size or update rate")
-        check_budget(self.step_per_collect, self.episode_per_collect)
+        check_collection(
+            self.train_collector, self.step_per_collect, self.episode_per_collect
+        )
         self._rate = Fraction(str(self.update_per_step))
 
     def run(self, rounds=1):
+        collector = self.train_collector
+        buffer = collector.buffer
         stats = TrainStats()
         for _ in range(rounds):
-            result = self.train_collector.collect(
-                self.policy,
-                store=self.buffer.add,
+            result = collector.collect(
                 n_step=self.step_per_collect,
                 n_episode=self.episode_per_collect,
             )
@@ -119,8 +126,6 @@ class OffpolicyTrainer:
                 self._rate.denominator,
             )
             for _ in range(due):
-                batch = self.buffer.sample(
-                    self.batch_size, history_len=self.history_len
-                )
-                stats.updated(batch, self.policy.update(batch, buffer=self.buffer))
+                batch = buffer.sample(self.batch_size, history_len=self.history_len)
+                stats.updated(batch, collector.policy.update(batch, buffer=buffer))
         return stats

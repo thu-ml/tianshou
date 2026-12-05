@@ -15,7 +15,7 @@
 表中的性质用于验收相应功能。标有“默认”的条款只约束该模式，选择其他变体时要写清哪些结果会变。下面是建议的调用方式，名字、参数次序和示例数值都可以调整。
 
 ```python
-from tianshou.data import ReplayBuffer
+from tianshou.data import Collector, ReplayBuffer
 from tianshou.policy import DQNPolicy
 
 buffer = ReplayBuffer(size=4096, alpha=0.6)
@@ -24,11 +24,13 @@ policy = DQNPolicy(model=q, estimation_step=3)
 # 独立决策，可以传入动作掩码和记忆。
 decision = policy(decision_batch)
 
+collector = Collector(policy, env, buffer)
+
 # 可选。刚开始做 off-policy 训练时，先收集一批随机经验。
-collector.collect(random_policy, store=buffer.add, n_step=512)
+collector.collect(n_step=512, random=True)
 
 # 换网络不必改这三行。要比较不同窗口，可另在采样时指定 history_len。
-collector.collect(policy, store=buffer.add, n_step=256)
+collector.collect(n_step=256)
 batch = buffer.sample(128)
 metrics = policy.update(batch, buffer=buffer)
 
@@ -36,14 +38,18 @@ metrics = policy.update(batch, buffer=buffer)
 bc.update({"obs": observations, "act": actions})
 
 # 独立评估可以不写回放。
+test_collector = Collector(policy, test_env)
 policy.eval()
-test_collector.collect(policy, n_episode=10)
+test_collector.collect(n_episode=10)
+policy.train()
 
 # 网络也能独立调用。前馈网络返回 (y, None)。
 y, next_state = net(obs, state=None)
 ```
 
-示例中将批次放在 `update` 的首位，按需提供回放来源。TD 算法可向它查询后继、回写优先级。只用示范的算法无需虚构环境或回放池。三个 Trainer 提供常用循环，手写同样的步骤应有相同效果。
+创建 Collector 时传一次策略、环境和可选的回放池。省略回放池时，采集只返回统计结果。两个在线 Trainer 直接使用训练 Collector 的策略和回放池。手写同样的采集和更新步骤应得到相同结果。
+
+示例中将批次放在 `update` 的首位，按需提供回放来源。TD 算法可向它查询后继、回写优先级。只用示范的算法无需虚构环境或回放池。
 
 ## 2. 环境、采集和批次
 
@@ -56,9 +62,9 @@ y, next_state = net(obs, state=None)
 | 采集预算与统计 | 每次以正整数指定步数或回合数中的一项，按实际完成量计数。批量接收可超过请求下限。未结束回合的长度、回报和记忆跨采集调用延续 | 同一事件序列一次消费或分多次消费，累计步数、回合长度和玩家回报一致。混入重置和多玩家事件，验证环境步没有漏计、重复计或提前计 |
 | Batch | 规整的嵌套字典、元组和数组按行对齐。同一来源各字段结构、类型和非批次维稳定。保留 `info` 里的字符串、结构化记录和可复制对象 | 用 `[2, 0, 2]` 重排，逐字段与逐行读取比较，含状态、掩码、权重和样本身份。对相异位置写后读回，未写行不变。复用环境数组或修改样本副本，已存历史不变 |
 
-**[用例 11](requirements.md#接入和采集环境)是可选的随机预采集。** 例如回放池只有两条经验，有放回地抽 128 条也最多只有两条不同的记录。可以先把随机策略传给同一个 Collector，收集更多经验，再交给 off-policy 算法继续训练。有现成数据或希望从第一步就用学习策略时可跳过。
+**[用例 11](requirements.md#接入和采集环境)是可选的随机预采集。** 例如回放池只有两条经验，有放回地抽 128 条也最多只有两条不同的记录。可以先在同一个 Collector 上用 `random=True` 收集更多经验，再交给 off-policy 算法继续训练。有现成数据或希望从第一步就用学习策略时可跳过。
 
-验证时让部分状态只有一个合法动作。预采集必须选中它，重置占位不计步。预采集本身不调用学习，也不追补这段的更新次数。切换策略后，已有经验仍可被抽到。
+验证时让部分状态只有一个合法动作。预采集必须选中它，重置占位不计步。返回前收齐所有在途动作的反馈。预采集本身不调用学习，也不追补这段的更新次数。下一次普通采集继续使用原策略，已有经验仍可被抽到。
 
 按数据用途决定最少信息。前馈 BC 在无掩码时只需观测和动作。在线经验需能还原动作前后的观测和相关信息、动作、奖励、真终止与截断。需要轨迹时才要求能识别来源、时间顺序与边界。需要旧策略量或历史初态时，必须能得到当时的值。上述信息可存储或无损重建。
 

@@ -72,16 +72,20 @@ class CollectStats:
 
 
 class Collector:
-    """Keep per-environment actions, recurrent state and episode totals across calls."""
+    """Run a policy across environments, optionally saving transitions to replay."""
 
-    def __init__(self, env):
-        self.env = env
+    def __init__(self, policy, env, buffer=None):
+        self.policy, self.env, self.buffer = policy, env, buffer
         n = len(env)
         space = getattr(env, "action_space", None)
         self.bounds = None
-        if hasattr(space, "low") and np.issubdtype(space.dtype, np.floating):
-            if np.isfinite(space.low).all() and np.isfinite(space.high).all():
-                self.bounds = (space.low, space.high)
+        if (
+            hasattr(space, "low")
+            and np.issubdtype(space.dtype, np.floating)
+            and np.isfinite(space.low).all()
+            and np.isfinite(space.high).all()
+        ):
+            self.bounds = (space.low, space.high)
         self.size = n * env.config["max_num_players"]
         self.ready = np.zeros(n, bool)
         self.layout = [None] * n if env.config["max_num_players"] > 1 else None
@@ -92,18 +96,18 @@ class Collector:
         self.lengths = np.zeros(n, np.int64)
         env.async_reset()
 
-    def _receive(self, store, stats):
+    def _receive(self, stats, overwrite):
         ids, frame, feedback = receive(self.env)
         slots = frame["stream"]
         owner = frame["info"]["env_id"]
         live = self.active[slots]
         done = feedback["terminated"] | feedback["truncated"]
         pending = slots[live]
-        if store is not None and pending.size:
+        if self.buffer is not None and pending.size:
             rows = take(self.frame | self.sent, pending)
             received = dict(feedback, obs_next=frame["obs"], info_next=frame["info"])
             rows.update(take(received, np.flatnonzero(live)))
-            store(rows)
+            self.buffer.add(rows, overwrite=overwrite)
         self.returns[pending] += feedback["rew"][live]
         stepped = np.unique(owner[live])
         stats.n_collected_steps += len(stepped)
@@ -123,6 +127,25 @@ class Collector:
             self.returns[group] = self.lengths[e] = 0
         put(self.frame, slots, frame, self.size)
         return ids
+
+    def _random_action(self, batch):
+        info = batch["info"]
+        valid = info["players"].get("action_mask", info.get("action_mask"))
+        n = len(batch["stream"])
+        if valid is not None:
+            if not valid.any(-1).all():
+                raise ValueError("no legal action at a decision")
+            scores = np.where(valid, np.random.random(valid.shape), -np.inf)
+            action = scores.argmax(-1).astype(np.int32)
+        elif self.bounds is not None:
+            shape = (n, *self.bounds[0].shape)
+            action = np.random.uniform(-1, 1, shape).astype(np.float32)
+        else:
+            space = self.env.action_space
+            action = np.stack([space.sample() for _ in range(n)])
+            if np.issubdtype(action.dtype, np.integer):
+                action = action.astype(np.int32, copy=False)
+        return {"act": action}
 
     def _send(self, ids, policy):
         slots = (
@@ -146,25 +169,32 @@ class Collector:
         self.ready[ids] = False
 
     @torch.no_grad()
-    def collect(self, policy, *, store=None, n_step=None, n_episode=None, drain=False):
-        """Collect at least the requested budget. Drain outstanding actions before an on-policy update."""
+    def collect(
+        self, n_step=None, n_episode=None, *, random=False, drain=False, overwrite=True
+    ):
+        """Collect at least the requested steps or episodes.
+
+        Random warm-up finishes all outstanding actions before returning.
+        Use drain=True and overwrite=False for an on-policy rollout.
+        """
         check_budget(n_step, n_episode)
+        policy = self._random_action if random else self.policy
         stats = CollectStats()
         if self.ready.any():
             self._send(np.flatnonzero(self.ready).astype(np.int32), policy)
         while True:
-            ids = self._receive(store, stats)
+            ids = self._receive(stats, overwrite)
             if stats.n_collected_steps >= (
                 n_step or np.inf
             ) or stats.n_collected_episodes >= (n_episode or np.inf):
                 break
             self._send(ids, policy)
-        if drain:
+        if drain or random:
             # recv returns a full batch. Top up the last partial batch with
             # actions from this policy version before waiting for every ID.
             extra = (-len(self.env)) % len(ids)
             if extra:
                 self._send(ids[:extra], policy)
             while not self.ready.all():
-                self._receive(store, stats)
+                self._receive(stats, overwrite)
         return stats

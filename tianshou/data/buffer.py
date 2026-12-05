@@ -107,14 +107,11 @@ class ReplayBuffer:
             p = self.priorities
             self.priorities = Priorities(self.maxsize, p.alpha, p.beta)
 
-    def add_without_overwrite(self, batch):
-        if len(self) + len(batch["act"]) > self.maxsize:
-            raise OverflowError("rollout would overwrite unlearned rows")
-        self.add(batch)
-
-    def add(self, batch):
+    def add(self, batch, *, overwrite=True):
         """Copy one batch. Rows from each stream must be in chronological order."""
         n = len(batch["act"])
+        if not overwrite and len(self) + n > self.maxsize:
+            raise OverflowError("rollout would overwrite unlearned rows")
         if n > self.maxsize:
             for start in range(0, n, self.maxsize):
                 self.add(take(batch, slice(start, start + self.maxsize)))

@@ -15,7 +15,7 @@ Support three trainers, a standalone collector, EnvPool and a Python `SubprocVec
 The tables define acceptance criteria. A default applies to the specified mode. Document how alternatives change the results. The following calls illustrate the intended usage. Names, argument order and example values can change.
 
 ```python
-from tianshou.data import ReplayBuffer
+from tianshou.data import Collector, ReplayBuffer
 from tianshou.policy import DQNPolicy
 
 buffer = ReplayBuffer(size=4096, alpha=0.6)
@@ -24,11 +24,13 @@ policy = DQNPolicy(model=q, estimation_step=3)
 # Act independently, supplying masks and memory as needed.
 decision = policy(decision_batch)
 
+collector = Collector(policy, env, buffer)
+
 # Optionally collect random legal actions before off-policy training.
-collector.collect(random_policy, store=buffer.add, n_step=512)
+collector.collect(n_step=512, random=True)
 
 # Keep these calls fixed when swapping networks. Set history_len at sampling time if needed.
-collector.collect(policy, store=buffer.add, n_step=256)
+collector.collect(n_step=256)
 batch = buffer.sample(128)
 metrics = policy.update(batch, buffer=buffer)
 
@@ -36,14 +38,18 @@ metrics = policy.update(batch, buffer=buffer)
 bc.update({"obs": observations, "act": actions})
 
 # Evaluate separately without writing to training replay.
+test_collector = Collector(policy, test_env)
 policy.eval()
-test_collector.collect(policy, n_episode=10)
+test_collector.collect(n_episode=10)
+policy.train()
 
 # Networks can run on their own. A feedforward model returns (y, None).
 y, next_state = net(obs, state=None)
 ```
 
-The examples pass the batch first to `update`. A TD policy can use the optional replay source to find successors and write back priorities. Demonstration-only learning needs neither an environment nor replay. A manual loop should give the same result as the corresponding trainer.
+Bind the policy, environment and optional replay buffer once per collector. Without a buffer, collection reports statistics and skips storage. Both online trainers use the policy and buffer of their training collector. A manual loop should give the same result as the corresponding trainer.
+
+The examples pass the batch first to `update`. A TD policy can use the optional replay source to find successors and write back priorities. Demonstration-only learning needs neither an environment nor replay.
 
 ## 2. Environments, collection and batches
 
@@ -56,9 +62,9 @@ The examples pass the batch first to `update`. A TD policy can use the optional 
 | Budgets and statistics | Request one positive integer budget in steps or episodes. Report actual completions, including batch overshoot. Carry unfinished lengths, returns and memory across calls. | Consume the same event sequence in one or many calls. Compare total steps, episode lengths and player returns. Include resets and multi-player events to catch early, missing or duplicate counts. |
 | Batch | Align nested dictionaries, tuples and arrays by row. Each source has stable field structure, types and trailing dimensions. Preserve strings, structured records and copyable objects in `info`. | Reorder with `[2, 0, 2]` and compare each field to individual reads, including state, masks, weights and identity. Check writes to distinct positions leave other rows alone. Reusing environment arrays or modifying a sampled copy must leave stored data intact. |
 
-[Case 11](requirements.md#connecting-and-collecting-environments) is optional random warm-up. Sampling 128 times with replacement from two transitions yields at most two distinct records. Use the same collector with a random policy to build a larger pool first. Existing data or a learned policy can also be used from the first step.
+[Case 11](requirements.md#connecting-and-collecting-environments) is optional random warm-up. Sampling 128 times with replacement from two transitions yields at most two distinct records. Use `random=True` on the same collector to build a larger pool first. Existing data or a learned policy can also be used from the first step.
 
-Make exactly one action valid in some states. Warm-up must choose it, ignore reset placeholders in step counts, perform no learning and incur no future updates for these steps. Its data remains available after switching policies.
+Make exactly one action valid in some states. Warm-up must choose it, ignore reset placeholders in step counts and finish all outstanding actions before returning. It performs no learning and incurs no future updates for these steps. The next call uses the original policy and keeps the collected data available.
 
 The minimum fields depend on the task. Unmasked feedforward BC needs only observations and actions. Online experience must recover the observations and relevant information on both sides of an action, the action, reward, termination and truncation. Trajectory use requires source, ordering and boundaries. Recover behavior-policy quantities and window initial states when needed. Lossless reconstruction is acceptable.
 

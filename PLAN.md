@@ -35,15 +35,13 @@ def train(q):
     try:
         policy = DQNPolicy(model=q, estimation_step=3)
         buffer = ReplayBuffer(size=4096, alpha=0.6)
-        collector = Collector(env)
-        collector.collect(policy, n_step=128, store=buffer.add)
+        collector = Collector(policy, env, buffer)
+        collector.collect(n_step=128)
         batch = buffer.sample(batch_size=32)
         print(policy.update(batch, buffer=buffer))
 
         trainer = OffpolicyTrainer(
-            policy=policy,
             train_collector=collector,
-            buffer=buffer,
             batch_size=32,
             step_per_collect=64,
             update_per_step=0.125,
@@ -57,7 +55,9 @@ if __name__ == "__main__":
     train(MLP(input_dim=4, output_dim=2))
 ```
 
-For partial batches, substitute `envpool.make("CartPole-v1", env_type="gym", num_envs=5, batch_size=2)` after installing and importing EnvPool. A separate collector can evaluate an `eval()` policy by episode without a storage callback.
+Both online trainers use the policy and buffer of their training collector. For random warm-up, start with `collector.collect(n_step=128, random=True)`. For evaluation, call `policy.eval()` and use `Collector(policy, test_env).collect(n_episode=10)` on a separate environment. Call `policy.train()` before resuming training.
+
+For partial batches, substitute `envpool.make("CartPole-v1", env_type="gym", num_envs=5, batch_size=2)` after installing and importing EnvPool.
 
 To check case 24, change only the network passed to `train`. The state has a leading batch dimension. The same convention works for a pair of LSTM tensors.
 
