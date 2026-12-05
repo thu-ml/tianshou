@@ -4,7 +4,7 @@
 
 The first milestone is a small training library that can be read from the manual loop down. The behavior specification defines the acceptance criteria. This branch starts a new source tree and API. Packaging, the previous test suite, CI and published documentation are outside this change.
 
-The API uses established Tianshou names for shared concepts. The package also exposes the same classes directly, so `ts.ReplayBuffer` and `ts.DQNPolicy` work with `import tianshou as ts`. The calling convention is new. Sampling belongs to the caller, and `policy.update(batch, buffer=buffer)` consumes the selected rows.
+Import classes from their Tianshou submodules, as in 0.4.x. With `import tianshou as ts`, use `ts.data.ReplayBuffer` and `ts.policy.DQNPolicy`. Sampling belongs to the caller, and `policy.update(batch, buffer=buffer)` consumes the selected rows.
 
 ## Run the core
 
@@ -94,11 +94,11 @@ if __name__ == "__main__":
 ## Decisions that affect results
 
 - **Time.** `ReplayBuffer(size=4096, stack_num=4)` stores four-frame observations incrementally. `buffer.sample(32, history_len=8)` requests up to eight observations ending at each anchor. The default window is four for ordered data. The policy may skip unused history. `DQNPolicy(q, estimation_step=3)` takes up to three rewards starting at the anchor. The collection budget `n_step` counts environment steps independently of this horizon.
-- **Ownership.** Pass the sampled batch and its source to `policy.update(batch, buffer=buffer)`. Complete the update before adding or clearing rows. Use `ts.take(batch, indices)` to reorder aligned fields together. Give disconnected trajectories distinct stream IDs or close the preceding segment. An `ImitationPolicy` can learn from unordered pairs via `bc.update({"obs": x, "act": a})`.
+- **Ownership.** Pass the sampled batch and its source to `policy.update(batch, buffer=buffer)`. Complete the update before adding or clearing rows. Use `take(batch, indices)` from `tianshou.data` to reorder aligned fields together. Give disconnected trajectories distinct stream IDs or close the preceding segment. An `ImitationPolicy` can learn from unordered pairs via `bc.update({"obs": x, "act": a})`.
 - **Updates.** A family can share a prepared learning step internally. Trainers invoke only `update`. For instance, overriding `DQNPolicy.td_loss` preserves sampling, return construction and priority feedback. On-policy data is cleared after a successful update. Size the rollout for actual completions, including overshoot while draining.
 - **Models.** Use `(prediction, None)` for feedforward models. Separate recurrent models keep separate states. Move the assembled policy with `policy.to(device)` so target networks and optimizer state move too. The built-in vector model concatenates observation and desired goal for goal tasks. Batched byte images are scaled to `[0, 1]`. Metadata stays in the batch.
 - **Continuous control.** Critics accept `action=` alongside the observation and optional state. The policy computes actions and log densities in normalized coordinates. The buffer retains these actions. The collector maps `[-1, 1]` to the environment's finite action bounds when sending a command.
-- **Composition.** Rainbow uses a categorical policy with Double selection, dueling noisy heads, multi-step targets and PER. In the script, use `ts.C51Policy(q, eps=0, is_double=True, estimation_step=3)` with `q = ts.MLP(4, 64, head=lambda: ts.Dueling(64, 2, 51, ts.NoisyLinear))`. For simultaneous players, pass the same policy object twice to share weights. A frozen opponent can use `requires_grad_(False).eval()`.
+- **Composition.** Rainbow uses a categorical policy with Double selection, dueling noisy heads, multi-step targets and PER. Import `C51Policy` from `tianshou.policy` and `Dueling` and `NoisyLinear` from `tianshou.utils.net`. Use `q = MLP(4, 64, head=lambda: Dueling(64, 2, 51, NoisyLinear))` with `C51Policy(q, eps=0, is_double=True, estimation_step=3)`. For simultaneous players, pass the same policy object twice to share weights. A frozen opponent can use `requires_grad_(False).eval()`.
 
 ## Validation and follow-up
 
