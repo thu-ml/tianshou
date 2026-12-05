@@ -18,6 +18,7 @@ Exercise the real policy. Fix initial parameters, data, samples, noise and optim
 | [IQN](https://arxiv.org/abs/1806.06923) | Fix the quantile fractions for training and evaluation separately. Keep each fraction paired with its prediction. | Permuting the fractions permutes predictions in the same way. Equally weighted action means and loss stay fixed. |
 | [FQF](https://arxiv.org/abs/1911.02140) | Two intervals of widths 0.25 and 0.75 have midpoint predictions 2 and 6. | Expect 5. Widths are nonnegative and sum to one. Check fraction and value loss gradients on their respective independent parameters. |
 
+- **Exploration.** With fixed Q values, call `policy.set_eps(0)` and then `policy.set_eps(1)` on the same DQN policy. In training mode the first setting selects the best legal action and the second samples uniformly among legal actions. In evaluation mode both settings select the best legal action.
 - **[Double](https://arxiv.org/abs/1509.06461).** With both actions legal, online next values `[8, 1]` and target values `[2, 7]`, Double bootstraps with 2. The ordinary maximum gives 7.
 - **[Dueling](https://arxiv.org/abs/1511.06581).** Under mean centering, a uniform shift of all advantages at a state leaves Q values unchanged. Their average equals the state value.
 

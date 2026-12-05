@@ -37,6 +37,10 @@ class DQNPolicy(NStepPolicy):
         )
         self.is_double, self.eps = is_double, eps
 
+    def set_eps(self, eps):
+        """Set the probability of choosing a random legal action during training."""
+        self.eps = eps
+
     def scores(self, net, obs, state=None, valid=None):
         q, state = _forward(net, obs, state)
         return masked(q, valid), state
