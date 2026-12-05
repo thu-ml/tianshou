@@ -77,6 +77,15 @@ class PrioritizedReplayBuffer(ReplayBuffer):
 
     def sample_indices(self, batch_size: int | None) -> np.ndarray:
         if batch_size is not None and batch_size > 0 and len(self) > 0:
+            if self.stack_num > 1 and self._sample_avail:
+                # Only indices with a full frame stack may be sampled, weighted by priority.
+                available = super().sample_indices(0)
+                if len(available) == 0:
+                    return super().sample_indices(batch_size)
+                cumulative = np.cumsum(self.weight[available])
+                scalar = np.random.rand(batch_size) * cumulative[-1]
+                position = np.searchsorted(cumulative, scalar, side="right")
+                return available[np.minimum(position, len(available) - 1)]
             scalar = np.random.rand(batch_size) * self.weight.reduce()
             return self.weight.get_prefix_sum_idx(scalar)  # type: ignore
         return super().sample_indices(batch_size)
