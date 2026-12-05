@@ -596,15 +596,14 @@ class BranchingNet(ActionReprNet):
         :param common_hidden_sizes: shape of the common MLP network passed in as a list.
         :param value_hidden_sizes: shape of the value MLP network passed in as a list.
         :param action_hidden_sizes: shape of the action MLP network passed in as a list.
-        :param norm_layer: use which normalization before activation, e.g.,
-            ``nn.LayerNorm`` and ``nn.BatchNorm1d``. Default to no normalization.
-            You can also pass a list of normalization modules with the same length
-            of hidden_sizes, to use different normalization module in different
-            layers. Default to no normalization.
-        :param activation: which activation to use after each layer, can be both
-            the same activation for all layers if passed in nn.Module, or different
-            activation for different Modules if passed in a list. Default to
+        :param norm_layer: normalization to use before activation, e.g.,
+            ``nn.LayerNorm`` and ``nn.BatchNorm1d``. Defaults to no normalization.
+        :param norm_args: optional positional arguments as a tuple or keyword
+            arguments as a dict passed to the normalization layer.
+        :param activation: activation to use after each layer. Defaults to
             nn.ReLU.
+        :param act_args: optional positional arguments as a tuple or keyword
+            arguments as a dict passed to the activation function.
         """
         super().__init__()
         common_hidden_sizes = common_hidden_sizes or []
