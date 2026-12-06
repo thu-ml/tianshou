@@ -21,7 +21,7 @@ from .base import (
     soft_update,
     weighted,
 )
-from .returns import NStepArgs, NStepFields, NStepPolicy, bootstrap
+from .returns import NStepArgs, NStepFields, NStepPolicy, NStepReturn, bootstrap
 
 
 class DQNPolicy(NStepPolicy):
@@ -67,17 +67,12 @@ class DQNPolicy(NStepPolicy):
         return q.argmax(-1)
 
     def objective(
-        self,
-        x: Input,
-        a: Tensor,
-        r: Tensor,
-        d: Tensor,
-        y: Input,
-        valid: Tensor | None,
-        current: Tensor | None = None,
+        self, x: Input, a: Tensor, returns: NStepReturn, current: Tensor | None = None
     ) -> tuple[Tensor, Tensor]:
+        y, valid = returns.obs_next, returns.mask_next
         with torch.no_grad():
-            target = bootstrap(r, d, index(_forward(self.model_old, y)[0], self.greedy(y, valid)))
+            v = index(_forward(self.model_old, y)[0], self.greedy(y, valid))
+            target = bootstrap(returns.reward, returns.discount, v)
         q = _forward(self.model, x)[0]
         chosen = index(q, a)
         error = chosen - target
@@ -87,11 +82,9 @@ class DQNPolicy(NStepPolicy):
         return error.square()
 
     def learn(
-        self, batch: Batch, x: Input, r: Tensor, d: Tensor, y: Input, valid: Tensor | None
+        self, batch: Batch, x: Input, returns: NStepReturn
     ) -> tuple[dict[str, float], Tensor]:
-        loss, error = self.objective(
-            x, batch["act"].long(), r, d, y, valid, mask(batch.get("info", {}))
-        )
+        loss, error = self.objective(x, batch["act"].long(), returns, mask(batch.get("info", {})))
         value = optimize(self.optim, weighted(loss, batch))
         soft_update(self.model_old, self.model, 0.05)
         return {"q": value}, error
@@ -121,19 +114,13 @@ class BranchingDQNPolicy(DQNPolicy):
         return masked(q, valid), state
 
     def objective(
-        self,
-        x: Input,
-        a: Tensor,
-        r: Tensor,
-        d: Tensor,
-        y: Input,
-        valid: Tensor | None,
-        current: Tensor | None = None,
+        self, x: Input, a: Tensor, returns: NStepReturn, current: Tensor | None = None
     ) -> tuple[Tensor, Tensor]:
+        y, valid = returns.obs_next, returns.mask_next
         with torch.no_grad():
             action = self.greedy(y, valid)
             v = self.scores(self.model_old, y)[0].gather(-1, action[..., None])
-            target = bootstrap(r, d, v.squeeze(-1).mean(-1))
+            target = bootstrap(returns.reward, returns.discount, v.squeeze(-1).mean(-1))
         error = self.scores(self.model, x)[0].gather(-1, a[..., None]).squeeze(-1) - target[:, None]
         return error.square().mean(-1), error.abs().mean(-1)
 
@@ -162,17 +149,12 @@ class C51Policy(DQNPolicy):
         return masked(logits.softmax(-1) @ self.support, valid), state
 
     def objective(
-        self,
-        x: Input,
-        a: Tensor,
-        r: Tensor,
-        d: Tensor,
-        y: Input,
-        valid: Tensor | None,
-        current: Tensor | None = None,
+        self, x: Input, a: Tensor, returns: NStepReturn, current: Tensor | None = None
     ) -> tuple[Tensor, Tensor]:
+        y, valid = returns.obs_next, returns.mask_next
         with torch.no_grad():
             prob = index(self.logits(self.model_old, y)[0], self.greedy(y, valid)).softmax(-1)
+            r, d = returns.reward, returns.discount
             z = self.support
             prob = torch.where(d[:, None] == 0, 1 / len(z), prob)
             ret = (r[:, None] + d[:, None] * z).clamp(z[0], z[-1])
@@ -213,18 +195,13 @@ class QRDQNPolicy(DQNPolicy):
         return masked((out["q"] * out["mass"]).sum(-1), valid), state
 
     def objective(
-        self,
-        x: Input,
-        a: Tensor,
-        r: Tensor,
-        d: Tensor,
-        y: Input,
-        valid: Tensor | None,
-        current: Tensor | None = None,
+        self, x: Input, a: Tensor, returns: NStepReturn, current: Tensor | None = None
     ) -> tuple[Tensor, Tensor]:
+        y, valid = returns.obs_next, returns.mask_next
         with torch.no_grad():
             old, _ = self.distribution(self.model_old, y)
-            target = bootstrap(r[:, None], d[:, None], index(old["q"], self.greedy(y, valid)))
+            v = index(old["q"], self.greedy(y, valid))
+            target = bootstrap(returns.reward[:, None], returns.discount[:, None], v)
         out, _ = self.distribution(self.model, x)
         pred = index(out["q"], a)
         diff = target[:, None, :] - pred[:, :, None]

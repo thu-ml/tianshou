@@ -1,6 +1,7 @@
 """Policy-side n-step targets, goal relabelling and intrinsic rewards."""
 
 from collections.abc import Callable
+from typing import NamedTuple
 
 import numpy as np
 import torch
@@ -15,6 +16,13 @@ from ..utils.net.common import features
 from .base import BasePolicy, mask
 
 type GoalReward = Callable[[Batch], tuple[Array, Array]]
+
+
+class NStepReturn(NamedTuple):
+    reward: Tensor
+    discount: Tensor
+    obs_next: Input
+    mask_next: Tensor | None
 
 
 def bootstrap(reward: Tensor, discount: Tensor, value: Tensor) -> Tensor:
@@ -76,7 +84,7 @@ class NStepPolicy(BasePolicy):
 
     def compute_nstep_return(
         self, buffer: ReplayBuffer, batch: Batch
-    ) -> tuple[tuple[Tensor, Tensor, Input, Tensor | None], dict[str, float]]:
+    ) -> tuple[NStepReturn, dict[str, float]]:
         buffer.check(batch)
         ids = batch["indices"]
         chain = [ids]
@@ -123,16 +131,16 @@ class NStepPolicy(BasePolicy):
         if "history_len" in batch and self.n_step > 1:
             extra = np.where(np.arange(1, self.n_step) < k[:, None], links[1:].T, -1)
         y, _ = self.inputs(buffer, batch, data, extra, goal=goal)
-        target = (
-            torch.as_tensor(reward, dtype=torch.float32, device=device),
-            torch.as_tensor(discount, dtype=torch.float32, device=device),
-            y,
-            valid_actions,
+        target = NStepReturn(
+            reward=torch.as_tensor(reward, dtype=torch.float32, device=device),
+            discount=torch.as_tensor(discount, dtype=torch.float32, device=device),
+            obs_next=y,
+            mask_next=valid_actions,
         )
         return target, aux
 
     def learn(
-        self, batch: Batch, x: Input, r: Tensor, d: Tensor, y: Input, valid: Tensor | None
+        self, batch: Batch, x: Input, returns: NStepReturn
     ) -> tuple[dict[str, float], Tensor]:
         raise NotImplementedError
 
@@ -140,10 +148,10 @@ class NStepPolicy(BasePolicy):
         if self.her:
             batch = dict(batch, obs=dict(batch["obs"]), obs_next=dict(batch["obs_next"]))
         target, aux = self.compute_nstep_return(buffer, batch)
-        device = target[0].device
+        device = target.reward.device
         goal = batch["obs"]["desired_goal"] if self.her else None
         x, _ = self.inputs(buffer, batch, goal=goal)
         batch = dict(batch, act=torch.as_tensor(batch["act"], device=device))
-        metrics, priority = self.learn(batch, x, *target)
+        metrics, priority = self.learn(batch, x, target)
         buffer.update_weight(batch, priority)
         return metrics | aux

@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 from copy import deepcopy
+from functools import cache
 from operator import attrgetter
 from typing import Any, Self, cast
 from weakref import WeakKeyDictionary
@@ -11,7 +12,7 @@ import torch
 from torch import Tensor, nn
 
 from .._tree import tree_leaves, tree_map
-from .._types import Array, Batch, Input, Metrics, Obs, State
+from .._types import Array, Batch, History, Input, Metrics, Obs, State
 from ..data import ReplayBuffer
 from ..utils.net import MLP, Atari
 from ..utils.net.common import features
@@ -75,8 +76,8 @@ def states(*items: State) -> State:
 
 
 def batch_size(x: Input) -> int:
-    if isinstance(x, list):
-        x = x[-1][1]
+    if isinstance(x, History):
+        x = x.obs
     return len(x) if isinstance(x, torch.Tensor) else len(tree_leaves(x)[0])
 
 
@@ -84,9 +85,7 @@ def select[T](tree: T, rows: Tensor) -> T:
     return cast(T, tree_map(lambda x: x.index_select(0, rows), tree))
 
 
-def split_history(
-    values: Obs, sizes: Array, tail: Obs | None = None
-) -> list[tuple[Tensor | None, Obs]]:
+def split_history(values: Obs, sizes: Array) -> list[tuple[Tensor, Obs]]:
     ends = sizes.cumsum()
     steps = []
     device = tree_leaves(values)[0].device
@@ -96,8 +95,6 @@ def split_history(
         rows = torch.as_tensor(rows, device=device)
         ids = torch.as_tensor(ids, device=device)
         steps.append((rows, select(values, ids)))
-    if tail is not None:
-        steps.append((None, tail))
     return steps
 
 
@@ -108,13 +105,13 @@ _stateful: WeakKeyDictionary[nn.Module, bool] = WeakKeyDictionary()
 def _forward(
     net: nn.Module, obs: Input, state: State = None, **kwargs: Tensor
 ) -> tuple[Any, State]:
-    if not isinstance(obs, list):
+    if not isinstance(obs, History):
         y, h = net(obs, state, **kwargs)
         if type(net) not in (MLP, Atari):
             _stateful[net] = h is not None
         return y, h
-    history, obs = obs[:-1], obs[-1][1]
-    if not history or type(net) in (MLP, Atari):
+    load, obs = obs.load, obs.obs
+    if type(net) in (MLP, Atari):
         return net(obs, state, **kwargs)
     if net not in _stateful:
         # An offline model may never have acted. Probe once without advancing
@@ -127,8 +124,7 @@ def _forward(
         _stateful[net] = h is not None
     if not _stateful[net]:
         return net(obs, state, **kwargs)
-    for rows, x in history:
-        assert rows is not None
+    for rows, x in load()[0]:
         _, h = net(x, select(state, rows), **select(kwargs, rows))
         if state is None:
             state = tree_map(lambda t: t.new_zeros(batch_size(obs), *t.shape[1:]), h)
@@ -172,33 +168,36 @@ class BasePolicy(nn.Module):
         if buffer is not None:
             buffer.check(batch)
 
-        def single_input(net: nn.Module) -> bool:
-            if type(net) is nn.ModuleList:
-                return all(map(single_input, net))
-            return type(net) in (MLP, Atari) or _stateful.get(net) is False
-
         device = self.device
-        raw = batch["obs"]
+        current = features(batch["obs"], device) if tail is None else tail
         state = batch.get("state")
-        if "history_len" not in batch or all(map(single_input, self.children())):
-            obs = features(raw, device) if tail is None else tail
-            return obs, as_state(state, device)
-        if buffer is None:
-            raise ValueError("a sampled history requires its replay buffer")
-        path = buffer.history(batch["indices"], batch["history_len"])
-        if extra is not None:
-            path = np.concatenate((path, extra), axis=1)
-        valid = path >= 0
-        ids = path[valid]
-        sizes = valid.sum(axis=1)
-        obs = buffer.read(ids, ("obs",))["obs"]
-        if goal is not None:
-            obs["desired_goal"] = np.repeat(goal, sizes, 0)
-        steps = split_history(features(obs, device), sizes, tail)
-        if state is not None:
-            starts = ids[sizes.cumsum() - sizes]
-            state = buffer.read(starts, ("state",))["state"]
-        return steps, as_state(state, device)
+        if "history_len" not in batch:
+            return current, as_state(state, device)
+
+        @cache
+        def load() -> tuple[list[tuple[Tensor, Obs]], State]:
+            if buffer is None:
+                raise ValueError("a sampled history requires its replay buffer")
+            path = buffer.history(batch["indices"], batch["history_len"])
+            before = None
+            if state is not None:
+                starts = path[np.arange(len(path)), (path >= 0).argmax(1)]
+                before = as_state(buffer.read(starts, ("state",))["state"], device)
+            if tail is None:
+                path = path[:, :-1]
+            if extra is not None:
+                path = np.concatenate((path, extra), axis=1)
+            valid = path >= 0
+            ids = path[valid]
+            if not len(ids):
+                return [], before
+            sizes = valid.sum(axis=1)
+            obs = buffer.read(ids, ("obs",))["obs"]
+            if goal is not None:
+                obs["desired_goal"] = np.repeat(goal, sizes, 0)
+            return split_history(features(obs, device), sizes), before
+
+        return History(current, load), load()[1] if state is not None else None
 
     @property
     def device(self) -> torch.device:

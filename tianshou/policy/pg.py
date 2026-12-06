@@ -22,10 +22,12 @@ from .base import BasePolicy, _forward, mask, masked, split_state, states
 def gae(batch: Batch, value: Tensor, tail: Tensor, gamma: float, gae_lambda: float) -> Tensor:
     tail = tail.masked_fill(torch.as_tensor(batch["terminated"], device=value.device), 0)
     td = torch.as_tensor(batch["rew"], device=value.device) + gamma * tail - value
+    out = td if td.requires_grad or td.dtype == torch.bfloat16 else td.cpu().numpy()
+    decay = gamma * gae_lambda
     for i in reversed(range(len(td) - 1)):
         if not batch["end"][i]:
-            td[i] += gamma * gae_lambda * td[i + 1]
-    return td
+            out[i] += decay * out[i + 1]
+    return torch.as_tensor(out, device=td.device)
 
 
 class PGPolicy(BasePolicy):

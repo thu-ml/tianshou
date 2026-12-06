@@ -12,7 +12,7 @@ from torch.optim import Adam
 from .._types import Batch, Input, OptimizerFactory, State
 from ..utils.net.common import optimize
 from .base import _forward, frozen, index, mask, masked, soft_update, weighted
-from .returns import NStepArgs, NStepPolicy, bootstrap
+from .returns import NStepArgs, NStepPolicy, NStepReturn, bootstrap
 
 
 class DDPGPolicy(NStepPolicy):
@@ -63,11 +63,12 @@ class DDPGPolicy(NStepPolicy):
         return 0
 
     def learn(
-        self, batch: Batch, x: Input, r: Tensor, d: Tensor, y: Input, valid: Tensor | None
+        self, batch: Batch, x: Input, returns: NStepReturn
     ) -> tuple[dict[str, float], Tensor]:
         a = batch["act"]
         with torch.no_grad():
-            target = bootstrap(r, d, self.target_q(y, valid))
+            v = self.target_q(returns.obs_next, returns.mask_next)
+            target = bootstrap(returns.reward, returns.discount, v)
         q = self.values(self.critics, x, a)
         td = q - target
         loss = weighted(td.square() + self.penalty(x, a, q), batch)

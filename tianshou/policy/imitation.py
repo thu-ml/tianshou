@@ -27,7 +27,7 @@ from .base import (
     weighted,
 )
 from .dqn import DQNPolicy, _QFields
-from .returns import NStepFields
+from .returns import NStepFields, NStepReturn
 
 
 class ImitationPolicy(BasePolicy):
@@ -161,7 +161,7 @@ class BCQPolicy(DDPGPolicy):
         return -self.values(self.critics, x, actions)[0].mean()
 
     def learn(
-        self, batch: Batch, x: Input, r: Tensor, d: Tensor, y: Input, valid: Tensor | None
+        self, batch: Batch, x: Input, returns: NStepReturn
     ) -> tuple[dict[str, float], Tensor]:
         a = batch["act"]
         mu, log_std = _forward(self.encoder, x, action=a)[0].chunk(2, -1)
@@ -170,7 +170,7 @@ class BCQPolicy(DDPGPolicy):
         kl = (mu.square() + (2 * log_std).exp() - 1 - 2 * log_std).mean(-1) / 2
         mse = (_forward(self.decoder, x, action=z)[0].tanh() - a).square().mean(-1)
         vae = optimize(self.vae_optim, weighted(mse + 0.5 * kl, batch))
-        metrics, error = super().learn(batch, x, r, d, y, valid)
+        metrics, error = super().learn(batch, x, returns)
         return dict(metrics, vae=vae), error
 
 
@@ -201,13 +201,13 @@ class DiscreteBCQPolicy(DQNPolicy):
         return masked(masked(value, valid), allowed), states(behavior, q)
 
     def learn(
-        self, batch: Batch, x: Input, r: Tensor, d: Tensor, y: Input, valid: Tensor | None
+        self, batch: Batch, x: Input, returns: NStepReturn
     ) -> tuple[dict[str, float], Tensor]:
         a = batch["act"].long()
         logits = masked(_forward(self.imitator, x)[0], mask(batch.get("info", {})))
         ce = F.cross_entropy(logits, a, reduction="none")
         bc = optimize(self.imitator_optim, weighted(ce, batch))
-        metrics, error = super().learn(batch, x, r, d, y, valid)
+        metrics, error = super().learn(batch, x, returns)
         return dict(metrics, bc=bc), error
 
 
