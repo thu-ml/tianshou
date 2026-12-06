@@ -11,8 +11,8 @@ from torch.distributions import Categorical
 from torch.nn import functional as F
 from torch.optim import Adam
 
-from .._types import Batch, Input, OptimizerFactory, State
-from ..data import ReplayBuffer
+from .._types import Columns, Input, OptimizerFactory, State
+from ..data import Batch, ReplayBuffer
 from ..utils.net import MLP
 from ..utils.net.common import optimize
 from .actor_critic import (
@@ -52,7 +52,9 @@ class ImitationPolicy(BasePolicy):
         action = out.tanh() if self.continuous else masked(out, valid).argmax(-1)
         return action, state
 
-    def update(self, batch: Batch, *, buffer: ReplayBuffer | None = None) -> dict[str, float]:
+    def learn(
+        self, batch: Batch | Columns, *, buffer: ReplayBuffer | None = None
+    ) -> dict[str, float]:
         device = self.device
         x, _ = self.inputs(buffer, batch)
         a = torch.as_tensor(batch["act"], device=device)
@@ -144,7 +146,7 @@ class CQLPolicy(SACPolicy):
         return self.cql_weight * (self.temperature * candidates.logsumexp(-1) - q)
 
     def update_critic(
-        self, batch: Batch, x: Input, y: Input, q: Tensor, td: Tensor
+        self, batch: Columns, x: Input, y: Input, q: Tensor, td: Tensor
     ) -> dict[str, float]:
         if self.cql_weight == 0:
             return super().update_critic(batch, x, y, q, td)
@@ -238,8 +240,8 @@ class BCQPolicy(_ActorCritic):
         actions, _, _ = self.perturb(self.actor, x)
         return -_forward(self.critics[0], x, action=actions)[0].mean()
 
-    def learn(
-        self, batch: Batch, x: Input, returns: NStepReturn
+    def optimize_batch(
+        self, batch: Columns, x: Input, returns: NStepReturn
     ) -> tuple[dict[str, float], Tensor]:
         a = batch["act"]
         mu, log_std = _forward(self.encoder, x, action=a)[0].chunk(2, -1)
@@ -248,7 +250,7 @@ class BCQPolicy(_ActorCritic):
         kl = (mu.square() + (2 * log_std).exp() - 1 - 2 * log_std).mean(-1) / 2
         mse = (_forward(self.decoder, x, action=z)[0].tanh() - a).square().mean(-1)
         vae = optimize(self.vae_optim, weighted(mse + self.kl_weight * kl, batch))
-        metrics, error = super().learn(batch, x, returns)
+        metrics, error = super().optimize_batch(batch, x, returns)
         return dict(metrics, vae=vae), error
 
 
@@ -272,7 +274,7 @@ class DiscreteBCQPolicy(DQNPolicy):
         self.imitation_logits_penalty = imitation_logits_penalty
         self.imitator, self.imitator_optim = imitator, optim(imitator.parameters())
 
-    def scores(
+    def _compute_q_value(
         self, net: nn.Module, obs: Input, state: State = None, valid: Tensor | None = None
     ) -> tuple[Tensor, State]:
         behavior, q = split_state(state)
@@ -282,8 +284,8 @@ class DiscreteBCQPolicy(DQNPolicy):
         allowed = p >= self.unlikely_action_threshold * p.amax(-1, keepdim=True)
         return masked(masked(value, valid), allowed), states(behavior, q)
 
-    def learn(
-        self, batch: Batch, x: Input, returns: NStepReturn
+    def optimize_batch(
+        self, batch: Columns, x: Input, returns: NStepReturn
     ) -> tuple[dict[str, float], Tensor]:
         a = batch["act"].long()
         logits = masked(_forward(self.imitator, x)[0], mask(batch.get("info", {})))
@@ -293,7 +295,7 @@ class DiscreteBCQPolicy(DQNPolicy):
             norm = logits.masked_fill(~legal, 0).square().sum(-1) / legal.sum(-1)
             ce = ce + self.imitation_logits_penalty * norm
         bc = optimize(self.imitator_optim, weighted(ce, batch))
-        metrics, error = super().learn(batch, x, returns)
+        metrics, error = super().optimize_batch(batch, x, returns)
         return dict(metrics, bc=bc), error
 
 

@@ -1,6 +1,7 @@
 """Collection and replay."""
 
-from .buffer import ReplayBuffer, take
+from .batch import Batch, take
+from .buffer import ReplayBuffer
 from .collector import Collector, CollectStats
 
-__all__ = ["CollectStats", "Collector", "ReplayBuffer", "take"]
+__all__ = ["Batch", "CollectStats", "Collector", "ReplayBuffer", "take"]

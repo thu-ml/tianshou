@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from ._types import Array, Batch
+from ._types import Array, Columns
 
 if TYPE_CHECKING:
     from gymnasium import Env
@@ -42,7 +42,7 @@ class SubprocVectorEnv:
         self.env.step_async(action)
         self.resetting = False
 
-    def recv(self) -> tuple[Any, Array, Array, Array, Batch]:
+    def recv(self) -> tuple[Any, Array, Array, Array, Columns]:
         if self.resetting:
             obs, info = self.env.reset_wait()
             rew = np.zeros(len(self), np.float32)

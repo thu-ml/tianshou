@@ -9,8 +9,8 @@ from torch import Tensor
 from typing_extensions import TypedDict
 
 from .._tree import tree_leaves
-from .._types import Array, Batch, Input
-from ..data import ReplayBuffer, take
+from .._types import Array, Columns, Input
+from ..data import Batch, ReplayBuffer, take
 from ..utils.net import IntrinsicCuriosityModule
 from ..utils.net.common import features
 from .base import BasePolicy, mask
@@ -34,7 +34,7 @@ def relabel(
     buffer: ReplayBuffer,
     ids: Array,
     positions: Array,
-    batch: Batch,
+    batch: Batch | Columns,
     path: Batch,
     evaluate: GoalReward,
     ratio: float,
@@ -92,7 +92,7 @@ class NStepPolicy(BasePolicy):
         self.her_ratio, self.icm = her_ratio, icm
 
     def compute_nstep_return(
-        self, buffer: ReplayBuffer, batch: Batch
+        self, buffer: ReplayBuffer, batch: Batch | Columns
     ) -> tuple[NStepReturn, dict[str, float]]:
         buffer.check(batch)
         ids = batch["indices"]
@@ -148,12 +148,12 @@ class NStepPolicy(BasePolicy):
         )
         return target, aux
 
-    def learn(
-        self, batch: Batch, x: Input, returns: NStepReturn
+    def optimize_batch(
+        self, batch: Columns, x: Input, returns: NStepReturn
     ) -> tuple[dict[str, float], Tensor]:
         raise NotImplementedError
 
-    def update(self, batch: Batch, *, buffer: ReplayBuffer) -> dict[str, float]:
+    def learn(self, batch: Batch | Columns, *, buffer: ReplayBuffer) -> dict[str, float]:
         if self.her:
             batch = dict(batch, obs=dict(batch["obs"]), obs_next=dict(batch["obs_next"]))
         target, aux = self.compute_nstep_return(buffer, batch)
@@ -161,6 +161,6 @@ class NStepPolicy(BasePolicy):
         goal = batch["obs"]["desired_goal"] if self.her else None
         x, _ = self.inputs(buffer, batch, goal=goal)
         batch = dict(batch, act=torch.as_tensor(batch["act"], device=device))
-        metrics, priority = self.learn(batch, x, target)
+        metrics, priority = self.optimize_batch(batch, x, target)
         buffer.update_weight(batch, priority)
         return metrics | aux

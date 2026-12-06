@@ -2,31 +2,31 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Protocol
 
 import numpy as np
 import torch
 
-from .._tree import tree_map_
-from .._types import Array, Batch
-from .buffer import ReplayBuffer, put, take
+from .._tree import tree_map, tree_map_
+from .._types import Array, Columns
+from .batch import Batch, put, take
+from .buffer import ReplayBuffer
 
 if TYPE_CHECKING:
     from ..policy import BasePolicy
 
     class _Env(Protocol):
-        config: Batch
+        config: Columns
         action_space: Any
 
         def __len__(self) -> int: ...
         def async_reset(self) -> None: ...
-        def recv(self) -> tuple[Any, Array, Array, Array, Batch]: ...
+        def recv(self) -> tuple[Any, Array, Array, Array, Columns]: ...
         def send(self, action: Any, env_id: Array, /) -> None: ...
 
 
-def receive(env: _Env) -> tuple[Array, Batch, Batch]:
+def receive(env: _Env) -> tuple[Array, Columns, Columns]:
     obs, rew, term, trunc, info = env.recv()
     ids = info["env_id"]
     if len(np.unique(ids)) != len(ids) or (ids < 0).any() or (ids >= len(env)).any():
@@ -103,14 +103,14 @@ class Collector:
         self.layout = [None] * n if env.config["max_num_players"] > 1 else None
         self.active = np.zeros(self.size, bool)
         self.done = np.zeros(self.size, bool)
-        self.frame: Batch = {}
-        self.sent: Batch = {}
-        self.state: Batch = {}
+        self.frame: Columns = {}
+        self.sent: Columns = {}
+        self.state: Columns = {}
         self.returns = np.zeros(self.size)
         self.lengths = np.zeros(n, np.int64)
         env.async_reset()
 
-    def _receive(self, stats: CollectStats, overwrite: bool) -> Array:
+    def _receive(self, stats: CollectStats, overwrite: bool, remaining: Array | None) -> Array:
         ids, frame, feedback = receive(self.env)
         slots = frame["stream"]
         owner = frame["info"]["env_id"]
@@ -136,13 +136,16 @@ class Collector:
                 self.layout[e] = slots[owner == e]
         for e in np.unique(owner[live & done]):
             group = [e] if self.layout is None else np.sort(self.layout[e])
-            stats.returns.append(self.returns[group])
-            stats.lens.append(self.lengths[e])
+            if remaining is None or remaining[e]:
+                stats.returns.append(self.returns[group])
+                stats.lens.append(self.lengths[e])
+                if remaining is not None:
+                    remaining[e] -= 1
             self.returns[group] = self.lengths[e] = 0
         put(self.frame, slots, frame, self.size)
         return ids
 
-    def _random_action(self, batch: Batch) -> Batch:
+    def _random_action(self, batch: Columns) -> Columns:
         info = batch["info"]
         valid = info["players"].get("action_mask", info.get("action_mask"))
         n = len(batch["stream"])
@@ -161,14 +164,25 @@ class Collector:
                 action = action.astype(np.int32, copy=False)
         return {"act": action}
 
-    def _send(self, ids: Array, policy: Callable[[Batch], Batch]) -> None:
+    def _policy_action(self, frame: Columns, live: Array) -> Columns:
+        state = take(self.state["state"], live) if self.state else None
+        batch = Batch(**frame)
+        result = dict(self.policy(batch) if state is None else self.policy(batch, state=state))
+        new = result.pop("state", None)
+        if new is not None:
+            if self.buffer is not None and self.policy.save_state:
+                result["state"] = state if state is not None else tree_map(np.zeros_like, new)
+            put(self.state, live, {"state": new}, self.size, np.zeros)
+        return result
+
+    def _send(self, ids: Array, random: bool) -> None:
         slots = ids if self.layout is None else np.concatenate([self.layout[e] for e in ids])
         live = slots[~self.done[slots]]
         if len(live):
-            result = dict(policy(take(self.frame | self.state, live)))
-            if "state_next" in result:
-                h = {"state": result.pop("state_next")}
-                put(self.state, live, h, self.size, np.zeros)
+            frame = take(self.frame, live)
+            result = self._random_action(frame) if random else self._policy_action(frame, live)
+            if self.buffer is None:
+                result = {"act": result["act"]}
             put(self.sent, live, result, self.size)
             self.active[live] = True
         action = take(self.sent["act"], slots)
@@ -188,29 +202,34 @@ class Collector:
         drain: bool = False,
         overwrite: bool = True,
     ) -> CollectStats:
-        """Collect at least the requested steps or episodes.
+        """Keep whole training batches. Without replay, score exactly n_episode episodes.
 
+        Evaluation assigns episodes to environments before any results arrive.
+        Step counts include all actual transitions, even for full-batch backends.
         Random warm-up finishes all outstanding actions before returning.
         Use drain=True and overwrite=False for an on-policy rollout.
         """
         check_budget(n_step, n_episode)
-        policy = self._random_action if random else self.policy
+        remaining = None
+        if self.buffer is None and n_episode is not None:
+            per_env, extra = divmod(n_episode, len(self.env))
+            remaining = per_env + (np.arange(len(self.env)) < extra)
         stats = CollectStats()
         if self.ready.any():
-            self._send(np.flatnonzero(self.ready).astype(np.int32), policy)
+            self._send(np.flatnonzero(self.ready).astype(np.int32), random)
         while True:
-            ids = self._receive(stats, overwrite)
+            ids = self._receive(stats, overwrite, remaining)
             if stats.n_collected_steps >= (n_step or np.inf) or stats.n_collected_episodes >= (
                 n_episode or np.inf
             ):
                 break
-            self._send(ids, policy)
+            self._send(ids, random)
         if drain or random:
             # recv returns a full batch. Top up the last partial batch with
             # actions from this policy version before waiting for every ID.
             extra = (-len(self.env)) % len(ids)
             if extra:
-                self._send(ids[:extra], policy)
+                self._send(ids[:extra], random)
             while not self.ready.all():
-                self._receive(stats, overwrite)
+                self._receive(stats, overwrite, remaining)
         return stats

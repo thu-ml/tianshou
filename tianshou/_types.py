@@ -7,9 +7,9 @@ from numpy.typing import NDArray
 from torch import Tensor, nn
 from torch.optim import Optimizer
 
-# Batches are open dictionaries. Environments and algorithms own their extra fields.
+# Environment and algorithm fields are open dictionaries.
 type Array = NDArray[Any]
-type Batch = dict[str, Any]
+type Columns = dict[str, Any]
 type Metrics = Mapping[str, float | Metrics]
 type Tree[T] = T | dict[str, Tree[T]] | tuple[Tree[T], ...]
 type Obs = Tree[Tensor]

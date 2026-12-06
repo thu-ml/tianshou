@@ -8,7 +8,7 @@ from torch.nn import functional as F
 from torch.optim import Adam
 from typing_extensions import TypedDict
 
-from .._types import Batch, Input, OptimizerFactory, State
+from .._types import Columns, Input, OptimizerFactory, State
 from ..utils.net import QuantileHead
 from ..utils.net.common import optimize
 from .base import (
@@ -60,14 +60,14 @@ class DQNPolicy(NStepPolicy):
             raise ValueError("eps must be in [0, 1]")
         self.eps = eps
 
-    def scores(
+    def _compute_q_value(
         self, net: nn.Module, obs: Input, state: State = None, valid: Tensor | None = None
     ) -> tuple[Tensor, State]:
         q, state = _forward(net, obs, state)
         return masked(q, valid), state
 
     def act(self, obs: Input, state: State, valid: Tensor | None) -> tuple[Tensor, State]:
-        q, state = self.scores(self.model, obs, state, valid)
+        q, state = self._compute_q_value(self.model, obs, state, valid)
         greedy = q.argmax(-1)
         if self.training and self.eps:
             random = masked(torch.rand_like(q), valid).argmax(-1)
@@ -76,7 +76,9 @@ class DQNPolicy(NStepPolicy):
         return greedy, state
 
     def greedy(self, y: Input, valid: Tensor | None) -> Tensor:
-        q, _ = self.scores(self.model if self.is_double else self.model_old, y, valid=valid)
+        q, _ = self._compute_q_value(
+            self.model if self.is_double else self.model_old, y, valid=valid
+        )
         return q.argmax(-1)
 
     def objective(
@@ -96,8 +98,8 @@ class DQNPolicy(NStepPolicy):
             return F.smooth_l1_loss(error, torch.zeros_like(error), reduction="none")
         return error.square()
 
-    def learn(
-        self, batch: Batch, x: Input, returns: NStepReturn
+    def optimize_batch(
+        self, batch: Columns, x: Input, returns: NStepReturn
     ) -> tuple[dict[str, float], Tensor]:
         loss, error = self.objective(x, batch["act"].long(), returns, mask(batch.get("info", {})))
         value = optimize(self.optim, weighted(loss, batch))
@@ -124,7 +126,7 @@ class BranchingDQNPolicy(DQNPolicy):
         super().__init__(model, **opts)
         self.num_branches = num_branches
 
-    def scores(
+    def _compute_q_value(
         self, net: nn.Module, obs: Input, state: State = None, valid: Tensor | None = None
     ) -> tuple[Tensor, State]:
         z, state = _forward(net, obs, state)
@@ -138,9 +140,12 @@ class BranchingDQNPolicy(DQNPolicy):
         y, valid = returns.obs_next, returns.mask_next
         with torch.no_grad():
             action = self.greedy(y, valid)
-            v = self.scores(self.model_old, y)[0].gather(-1, action[..., None])
+            v = self._compute_q_value(self.model_old, y)[0].gather(-1, action[..., None])
             target = bootstrap(returns.reward, returns.discount, v.squeeze(-1).mean(-1))
-        error = self.scores(self.model, x)[0].gather(-1, a[..., None]).squeeze(-1) - target[:, None]
+        error = (
+            self._compute_q_value(self.model, x)[0].gather(-1, a[..., None]).squeeze(-1)
+            - target[:, None]
+        )
         return error.square().mean(-1), error.abs().mean(-1)
 
 
@@ -161,7 +166,7 @@ class C51Policy(DQNPolicy):
         z, state = _forward(net, x, state)
         return z.view(len(z), -1, len(self.support)), state
 
-    def scores(
+    def _compute_q_value(
         self, net: nn.Module, obs: Input, state: State = None, valid: Tensor | None = None
     ) -> tuple[Tensor, State]:
         logits, state = self.logits(net, obs, state)
@@ -209,7 +214,7 @@ class QRDQNPolicy(DQNPolicy):
         q = raw.view(len(raw), -1, self.num_quantiles)
         return {"q": q, "tau": tau.expand(len(raw), -1), "mass": 1 / self.num_quantiles}, state
 
-    def scores(
+    def _compute_q_value(
         self, net: nn.Module, obs: Input, state: State = None, valid: Tensor | None = None
     ) -> tuple[Tensor, State]:
         out, state = self.distribution(net, obs, state)

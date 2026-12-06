@@ -12,13 +12,13 @@ import torch
 from torch import Tensor, nn
 
 from .._tree import tree_leaves, tree_map
-from .._types import Array, Batch, History, Input, Metrics, Obs, State
-from ..data import ReplayBuffer
+from .._types import Array, Columns, History, Input, Metrics, Obs, State, Tree
+from ..data import Batch, ReplayBuffer
 from ..utils.net import MLP, Atari
 from ..utils.net.common import features
 
 
-def mask(info: Batch, *, allow_empty: bool = False) -> Tensor | None:
+def mask(info: Columns, *, allow_empty: bool = False) -> Tensor | None:
     valid = info.get("players", {}).get("action_mask", info.get("action_mask"))
     if valid is None:
         return None
@@ -51,7 +51,7 @@ def soft_update(target: nn.Module, source: nn.Module, tau: float) -> None:
         t.copy_(p)
 
 
-def weighted(errors: Tensor, batch: Batch) -> Tensor:
+def weighted(errors: Tensor, batch: Batch | Columns) -> Tensor:
     if "weight" in batch:
         errors = errors * torch.as_tensor(batch["weight"], device=errors.device)
     return errors.mean()
@@ -137,10 +137,17 @@ class BasePolicy(nn.Module):
 
     def act(
         self, obs: Obs, state: State, valid: Tensor | None
-    ) -> tuple[Tensor, State] | tuple[Tensor, State, Batch]:
+    ) -> tuple[Tensor, State] | tuple[Tensor, State, Columns]:
         raise NotImplementedError
 
-    def update(self, batch: Batch, *, buffer: ReplayBuffer) -> Metrics:
+    def update(
+        self, sample_size: int | None, buffer: ReplayBuffer, *, history_len: int | None = None
+    ) -> Metrics:
+        """Sample once, then learn. None selects every row in stream order."""
+        batch = buffer.sample(sample_size, history_len=history_len)
+        return self.learn(batch, buffer=buffer)
+
+    def learn(self, batch: Batch | Columns, *, buffer: ReplayBuffer) -> Metrics:
         raise NotImplementedError
 
     def _apply(self, fn: Callable[[Tensor], Tensor], recurse: bool = True) -> Self:
@@ -160,7 +167,7 @@ class BasePolicy(nn.Module):
     def inputs(
         self,
         buffer: ReplayBuffer | None,
-        batch: Batch,
+        batch: Batch | Columns,
         tail: Obs | None = None,
         extra: Array | None = None,
         *,
@@ -172,8 +179,7 @@ class BasePolicy(nn.Module):
 
         device = self.device
         current = features(batch["obs"], device) if tail is None else tail
-        state_field = batch.get("state_field", "state")
-        state = batch.get(state_field)
+        state = batch.get("state")
         if "history_len" not in batch:
             return current, as_state(state, device)
 
@@ -185,7 +191,10 @@ class BasePolicy(nn.Module):
             before = None
             if state is not None:
                 starts = path[np.arange(len(path)), (path >= 0).argmax(1)]
-                before = as_state(buffer.read(starts, (state_field,))[state_field], device)
+                memory = buffer.read(starts, ("state",))["state"]
+                if "state_key" in batch:
+                    memory = memory[batch["state_key"]]
+                before = as_state(memory, device)
             if tail is None:
                 path = path[:, :-1]
             if extra is not None:
@@ -213,22 +222,14 @@ class BasePolicy(nn.Module):
             return param.device
 
     @torch.no_grad()
-    def forward(self, batch: Batch) -> Batch:
+    def forward(self, batch: Batch | Columns, state: Tree[Array | Tensor | None] = None) -> Batch:
+        """Choose actions using only the supplied live state. Return the next state."""
         device = self.device
         obs = features(batch["obs"], device)
-        state = as_state(batch.get("state"), device)
-        decision = self.act(obs, state, mask(batch.get("info", {})))
+        decision = self.act(obs, as_state(state, device), mask(batch.get("info", {})))
         action, new = decision[:2]
         if not action.is_floating_point():
             action = action.int()
-        result: Batch = {"act": action.cpu().numpy()}
-        if len(decision) == 3:
-            result.update(decision[2])
-        if new is not None:
-            result["state_next"] = tree_map(lambda h: h.detach().cpu().numpy(), new)
-            if self.save_state:
-                before = batch.get("state")
-                if before is None:
-                    before = tree_map(np.zeros_like, result["state_next"])
-                result["state"] = before
-        return result
+        memory = None if new is None else tree_map(lambda h: h.detach().cpu().numpy(), new)
+        extra = decision[2] if len(decision) == 3 else {}
+        return Batch(act=action.cpu().numpy(), state=memory, **extra)

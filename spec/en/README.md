@@ -22,25 +22,30 @@ buffer = ReplayBuffer(size=4096, alpha=0.6)
 policy = DQNPolicy(model=q, estimation_step=3)
 
 # Act independently, supplying masks and memory as needed.
-decision = policy(decision_batch)
+decision = policy(decision_batch, state=None)
+action, h = decision.act, decision.state
 
 collector = Collector(policy, env, buffer)
 
 # Optionally collect random legal actions before off-policy training.
 collector.collect(n_step=512, random=True)
 
-# Keep these calls fixed when swapping networks. Set history_len at sampling time if needed.
+# Keep these calls fixed when swapping networks.
 collector.collect(n_step=256)
-batch = buffer.sample(128)
-metrics = policy.update(batch, buffer=buffer)
+metrics = policy.update(128, buffer)
+
+# For a second update we select rows ourselves.
+batch = buffer.sample(256, history_len=8)
+metrics = policy.learn(batch[:128], buffer=buffer)
 
 # Discrete behavioral cloning can learn directly from pairs.
-bc.update({"obs": observations, "act": actions})
+bc.learn({"obs": observations, "act": actions})
 
 # Evaluate separately without writing to training replay.
 test_collector = Collector(policy, test_env)
 policy.eval()
-test_collector.collect(n_episode=10)
+stats = test_collector.collect(n_episode=10)
+assert len(stats.returns) == 10
 policy.train()
 
 # Networks can run on their own. A feedforward model returns (y, None).
@@ -49,7 +54,7 @@ y, next_state = net(obs, state=None)
 
 Bind the policy, environment and optional replay buffer once per collector. Without a buffer, collection reports statistics and skips storage. Both online trainers use the policy and buffer of their training collector. A manual loop should give the same result as the corresponding trainer.
 
-The examples pass the batch first to `update`. A TD policy can use the optional replay source to find successors and write back priorities. Demonstration-only learning needs neither an environment nor replay.
+`policy.update(size, buffer, history_len=L)` draws one batch and calls `policy.learn(batch, buffer=buffer)`. Passing `None` for the size selects every row in stream order. A caller supplying an existing batch gets the same learning step with no resampling. On-policy updates require a rollout from `buffer.sample()` or `policy.update(None, buffer)`. GAE stops at a gap in the selected rows. For rewards `[1, 2, 4, 8]`, zero values, γ = 0.5 and λ = 1, selecting `[0, 1, 3]` gives advantages `[2, 2, 8]`. The buffer supplies trajectory neighbors and receives priority feedback. Demonstration pairs can go straight to `bc.learn`.
 
 ## 2. Environments, collection and batches
 
@@ -59,8 +64,8 @@ The examples pass the batch first to `update`. A TD policy can use the optional 
 | --- | --- | --- |
 | Vector environment | Follow the [EnvPool](https://envpool.readthedocs.io/en/latest/content/python_interface.html) contract of `async_reset`, `recv`, `send(action, env_id)`, and `close`. At most one command is outstanding per environment. Report the real final observation first. The next reset returns an initial observation only. | For deterministic environments and identical per-environment actions, compare serial, full-batch and partial results per stream. Check subprocess startup, error propagation and shutdown. A failed call must never become a successful transition. |
 | Collector | Pair records by source, environment and player. Act on the observation and information available before the action. Preserve the true feedback. Reset placeholders bypass the policy. | Keep each stream's actions and feedback fixed, permute arrivals between streams, and compare each stream to a serial trace. Each action completes exactly once, even with zero rewards and nonzero timers around resets. |
-| Budgets and statistics | Request one positive integer budget in steps or episodes. Report actual completions, including batch overshoot. With four simultaneous one-step episodes per batch, a request for ten returns twelve. Carry unfinished lengths, returns and memory across calls. | Consume the same event sequence in one or many calls. Compare total steps, episode lengths and player returns. Include resets and multi-player events to catch early, missing or duplicate counts. |
-| Batch | Align nested dictionaries, tuples and arrays by row. Each source has stable field structure, types and trailing dimensions. Preserve strings, structured records and copyable objects in `info`. | Reorder with `[2, 0, 2]` and compare each field to individual reads, including state, masks, weights and identity. Check writes to distinct positions leave other rows alone. Reusing environment arrays or modifying a sampled copy must leave stored data intact. |
+| Budgets and statistics | Request one positive integer budget in steps or episodes. With replay, keep whole batches. Without replay, split the episode budget evenly in advance, giving one extra to each of the first remaining IDs. Score only each environment’s quota. Count all completed environment steps. Carry unfinished episodes across calls. | Four simultaneous one-step environments and a budget of ten yield twelve steps. With replay, keep twelve episodes. Without replay, score exactly ten from quotas [3, 3, 2, 2]. Repeat with slow environments, reordered arrivals, partial batches, resets and several players. |
+| Batch | Accept regular dictionaries. Sampling and inference return a `Batch` with top-level `b.obs` and `b["obs"]`, row selection `b[ids]` and row count `len(b)`. Use string keys for names that collide with methods. Nested dictionaries and tuples retain their structure. Preserve copyable metadata in `info`. | Test empty, single-row, boolean and repeated selections. A single integer retains the row axis. Reorder with `[2, 0, 2]` and check observations, memory, masks, weights and indices against individual reads. Keep version and history length unchanged. Check that reused arrays or edits to sampled objects leave storage intact. |
 
 [Case 11](requirements.md#connecting-and-collecting-environments) is optional random warm-up. Sampling 128 times with replacement from two transitions yields at most two distinct records. Use `random=True` on the same collector to build a larger pool first. Existing data or a learned policy can also be used from the first step.
 
@@ -88,10 +93,10 @@ The default is [proportional PER](https://arxiv.org/abs/1511.05952). For combine
 
 | Component | Observable behavior | Verification |
 | --- | --- | --- |
-| Network | Provide a three-layer MLP and an Atari CNN. Users can call their own feedforward or recurrent models independently. Respect the public model computation, including multiple output heads. | Give a model a forward pass that swaps two scores. Compare standalone, collection and training calls. Swap models in independent and shared actor/critic setups without changing the algorithm or trainer. A second prediction head is distinct from hidden state. |
+| Network | Provide a three-layer MLP, an Atari CNN and an optional `Recurrent(core, head, critic=None)` for GRU or LSTM. Users can call their own feedforward or recurrent models independently. Respect the public model computation, including multiple output heads. | Give a model a forward pass that swaps two scores. Compare standalone, collection and training calls. Swap models in independent and shared actor/critic setups without changing the algorithm or trainer. A second prediction head is distinct from hidden state. |
 | Inputs and devices | The model defines input semantics. Apply preprocessing once. Preserve ordinary nested observations. Metadata can stay off the device. | Mix images, integer categories and nested information and inspect network inputs. Preserve class IDs as such. After device migration or restoration, compare outputs and one update with an equivalent model on the destination. |
 | Action selection | A policy can act independently. Respect the applicable mask during random, exploratory, greedy and target selection. | Match direct decisions to a collector trace given the same choices. If only action 0 is legal, it must win even for scores `[−2×10⁹, 5]`. Changing an illegal score has no effect. An empty decision mask needs an explicit environment fallback or an error. Check continuous bounds and transformed log densities. |
-| Live state | Keep distinct before- and after-decision memory for each stream. Resets affect only the corresponding stream. Global environment state is separate from policy memory. | Interleave two histories with identical final observations and compare actions and memory to independent runs. Reset one and compare it to a fresh stream while the other continues. A training round boundary alone cannot end an episode. |
+| Live state | `policy(batch, state=h)` uses the explicit memory for this decision. Its result holds the next memory in `state`. Replay stores pre-action `state` when learning requires it. Resets affect only the corresponding stream. Global environment state is separate from policy memory. | Interleave two histories with identical final observations and compare actions and memory to independent runs. Reset one and compare it to a fresh stream while the other continues. A training round boundary alone cannot end an episode. |
 | Recurrent training | Unroll valid history from the chosen initial state. Truncate gradients outside the window and keep them connected inside it. The default loss and priority apply at the anchor. | Compare batched outputs, states and gradients with an independent step-by-step calculation. Vary padding and row order and undo the permutation. Use a model that genuinely depends on an earlier input. |
 | Multiple models | Each stateful model keeps its own temporal state. Trying several action candidates during a decision advances time only once. | Use different online and target parameters and compare each to its own serial unroll. Changing candidate order or count while choosing the same action must preserve next-step memory. |
 
@@ -107,7 +112,7 @@ By default, on-policy training starts from the behavior state immediately before
 
 ## 5. Policy updates
 
-`ReplayBuffer` determines temporal adjacency. Policies decide how to use it. TD methods share n-step returns. Policy gradients share return and advantage calculations. A new algorithm can specialize its action distribution, estimate, target or loss through shared functions or inheritance. A single public `update` is sufficient. A family may pass prepared targets to an internal `learn` when that step is useful across algorithms.
+`ReplayBuffer` determines temporal adjacency. Policies decide how to use it. TD methods share n-step returns. Policy gradients share return and advantage calculations. A new algorithm can specialize its action distribution, estimate, target or loss through shared functions or inheritance. `update` samples once and calls `learn`. The TD family computes returns before its loss and writes priorities once after a successful step. Policy gradients prepare a rollout before optimizing minibatches. Override a loss to reuse these steps.
 
 ### Returns and advantages
 

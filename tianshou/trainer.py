@@ -3,7 +3,7 @@
 from dataclasses import dataclass, field
 from fractions import Fraction
 
-from ._types import Batch, Metrics
+from ._types import Metrics
 from .data import Collector, CollectStats, ReplayBuffer
 from .data.collector import check_budget
 from .policy import BasePolicy
@@ -27,10 +27,10 @@ class TrainStats:
         self.steps += result.n_collected_steps
         self.episodes += result.n_collected_episodes
 
-    def updated(self, batch: Batch, metrics: Metrics) -> None:
+    def updated(self, size: int, metrics: Metrics) -> None:
         self.last = metrics
         self.updates += 1
-        self.samples += len(batch["act"])
+        self.samples += size
 
 
 @dataclass
@@ -60,8 +60,9 @@ class OnpolicyTrainer:
                 overwrite=False,
             )
             stats.collected(result)
-            batch = buffer.sample(history_len=self.history_len)
-            stats.updated(batch, collector.policy.update(batch, buffer=buffer))
+            stats.updated(
+                len(buffer), collector.policy.update(None, buffer, history_len=self.history_len)
+            )
             buffer.reset()
         return stats
 
@@ -82,8 +83,10 @@ class OfflineTrainer:
     def run(self, rounds: int = 1) -> TrainStats:
         stats = TrainStats()
         for _ in range(rounds):
-            batch = self.buffer.sample(self.batch_size, history_len=self.history_len)
-            stats.updated(batch, self.policy.update(batch, buffer=self.buffer))
+            stats.updated(
+                self.batch_size,
+                self.policy.update(self.batch_size, self.buffer, history_len=self.history_len),
+            )
         return stats
 
 
@@ -121,6 +124,8 @@ class OffpolicyTrainer:
                 self._rate.denominator,
             )
             for _ in range(due):
-                batch = buffer.sample(self.batch_size, history_len=self.history_len)
-                stats.updated(batch, collector.policy.update(batch, buffer=buffer))
+                stats.updated(
+                    self.batch_size,
+                    collector.policy.update(self.batch_size, buffer, history_len=self.history_len),
+                )
         return stats

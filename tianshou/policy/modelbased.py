@@ -6,8 +6,8 @@ from torch.nn import functional as F
 from torch.optim import Adam
 
 from .._tree import tree_map
-from .._types import Batch, Metrics, Obs, OptimizerFactory, State
-from ..data import ReplayBuffer
+from .._types import Columns, Metrics, Obs, OptimizerFactory, State
+from ..data import Batch, ReplayBuffer
 from ..utils.net.common import _mlp, features, optimize
 from .base import BasePolicy, masked
 
@@ -24,7 +24,7 @@ class Dynamics(nn.Module):
         raw = self.net(torch.cat([x, F.one_hot(a.long(), self.actions).float()], -1))
         return x + raw[:, :-2], raw[:, -2], raw[:, -1]
 
-    def fit(self, batch: Batch) -> dict[str, float]:
+    def fit(self, batch: Batch | Columns) -> dict[str, float]:
         device = next(self.parameters()).device
         y, r, logit = self(
             features(batch["obs"], device), torch.as_tensor(batch["act"], device=device)
@@ -57,7 +57,9 @@ class Planner(BasePolicy):
         score = reward + self.gamma * (1 - logit.sigmoid()) * r2.view(-1, n).amax(-1)
         return masked(score.view(-1, n), valid).argmax(-1), None
 
-    def update(self, batch: Batch, *, buffer: ReplayBuffer | None = None) -> dict[str, float]:
+    def learn(
+        self, batch: Batch | Columns, *, buffer: ReplayBuffer | None = None
+    ) -> dict[str, float]:
         if buffer is not None:
             buffer.check(batch)
         return self.model.fit(batch)
@@ -102,14 +104,15 @@ class ShortRollout(BasePolicy):
             if not len(x):
                 break
 
-    def update(self, batch: Batch, *, buffer: ReplayBuffer) -> Metrics:
+    def learn(self, batch: Batch | Columns, *, buffer: ReplayBuffer) -> Metrics:
         buffer.check(batch)
         fit = self.model.fit(batch)
         self.imagine(features(batch["obs"], self.device))
-        real = self.policy.update(batch, buffer=buffer)
-        imagined = self.model_buffer.sample(len(batch["act"]), history_len=batch.get("history_len"))
+        real = self.policy.learn(batch, buffer=buffer)
         return {
             "fit": fit,
             "real": real,
-            "simulated": self.policy.update(imagined, buffer=self.model_buffer),
+            "simulated": self.policy.update(
+                len(batch["act"]), self.model_buffer, history_len=batch.get("history_len")
+            ),
         }

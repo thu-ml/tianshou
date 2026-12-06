@@ -10,7 +10,7 @@ from torch import Tensor, nn
 from torch.distributions import Categorical, Normal
 from torch.optim import Adam
 
-from .._types import Batch, Input, OptimizerFactory, State
+from .._types import Columns, Input, OptimizerFactory, State
 from ..utils.net.common import optimize
 from .base import _forward, frozen, index, mask, masked, soft_update, weighted
 from .returns import NStepArgs, NStepFields, NStepPolicy, NStepReturn, bootstrap
@@ -71,12 +71,12 @@ class _ActorCritic(NStepPolicy):
         return {"actor": optimize(self.actor_optim, self.actor_loss(x, a, valid))}
 
     def update_critic(
-        self, batch: Batch, x: Input, y: Input, q: Tensor, td: Tensor
+        self, batch: Columns, x: Input, y: Input, q: Tensor, td: Tensor
     ) -> dict[str, float]:
         return {"critic": optimize(self.critic_optim, weighted(td.square(), batch))}
 
-    def learn(
-        self, batch: Batch, x: Input, returns: NStepReturn
+    def optimize_batch(
+        self, batch: Columns, x: Input, returns: NStepReturn
     ) -> tuple[dict[str, float], Tensor]:
         a = batch["act"]
         with torch.no_grad():

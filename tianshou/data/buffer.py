@@ -1,36 +1,14 @@
 """Columnar batches and a shared FIFO replay with per-stream links."""
 
 from collections import deque
-from collections.abc import Callable, Collection, Hashable, Sequence
-from copy import deepcopy
-from typing import cast
+from collections.abc import Collection, Hashable
 
 import numpy as np
 from numpy.typing import ArrayLike
 from torch import Tensor
 
-from .._tree import tree_map, tree_map_
-from .._types import Array, Batch
-
-
-def own[T](x: T) -> T:
-    if not hasattr(x, "dtype"):
-        return deepcopy(x)
-    return deepcopy(x) if getattr(x.dtype, "hasobject", False) else x
-
-
-def take[T](batch: T, ids: Array | slice | Sequence[int] | int) -> T:
-    """Index every column, preserving batch-wide metadata such as history length."""
-    return cast(T, tree_map(lambda x: own(x[ids]) if hasattr(x, "shape") else x, batch))
-
-
-def put(
-    dst: Batch, ids: Array, rows: Batch, size: int, allocate: Callable[..., Array] = np.empty
-) -> None:
-    if not dst:
-        columns = tree_map(lambda x: allocate((size, *x.shape[1:]), x.dtype), rows)
-        dst.update(cast(Batch, columns))
-    tree_map_(lambda x, y: x.__setitem__(ids, own(y)), dst, rows)
+from .._types import Array, Columns
+from .batch import Batch, put, take
 
 
 class Priorities:
@@ -101,7 +79,7 @@ class ReplayBuffer:
         self.priorities = None if alpha is None else Priorities(size, alpha, beta)
         self.prev = np.full(size, -1, np.intp)
         self.succ = self.prev.copy()
-        self.data: Batch = {}
+        self.data: Columns = {}
         self.tail: dict[Hashable, int] = {}
         self.prefix: dict[int, deque[Array]] = {}
         self.count = 0
@@ -121,8 +99,10 @@ class ReplayBuffer:
             p = self.priorities
             self.priorities = Priorities(self.maxsize, p.alpha, p.beta)
 
-    def add(self, batch: Batch, *, overwrite: bool = True) -> None:
+    def add(self, batch: Batch | Columns, *, overwrite: bool = True) -> None:
         """Copy one batch. Rows from each stream must be in chronological order."""
+        if isinstance(batch, Batch):
+            batch = dict(batch)
         n = len(batch["act"])
         if not overwrite and len(self) + n > self.maxsize:
             raise OverflowError("rollout would overwrite unlearned rows")
@@ -151,7 +131,7 @@ class ReplayBuffer:
         if self.priorities is not None:
             self.priorities.set(ids)
 
-    def _link(self, rows: Batch, ids: Array) -> None:
+    def _link(self, rows: Columns, ids: Array) -> None:
         end = rows["terminated"] | rows["truncated"]
         for j, (i, key) in enumerate(zip(ids.tolist(), rows["stream"].tolist(), strict=True)):
             if self.count >= self.maxsize:
@@ -223,7 +203,7 @@ class ReplayBuffer:
                 if fields is None or key in fields:
                     batch[key] = self._stack(ids, key == "obs_next")
 
-        return batch
+        return Batch(**batch)
 
     def sample(self, batch_size: int | None = None, *, history_len: int | None = None) -> Batch:
         """Draw with replacement, or return all rows in stream order if batch_size is omitted."""
@@ -254,11 +234,11 @@ class ReplayBuffer:
         batch["version"] = self._version
         return batch
 
-    def check(self, batch: Batch) -> None:
+    def check(self, batch: Batch | Columns) -> None:
         if batch["version"] is not self._version:
             raise ValueError("the sample is stale or belongs to another buffer")
 
-    def update_weight(self, batch: Batch, new_weight: ArrayLike | Tensor | None) -> None:
+    def update_weight(self, batch: Batch | Columns, new_weight: ArrayLike | Tensor | None) -> None:
         """Write back only to the sampled anchors, even after reordering or grouping."""
         self.check(batch)
         if self.priorities is not None and new_weight is not None:

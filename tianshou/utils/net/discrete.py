@@ -8,7 +8,8 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 from torch.optim import Adam
 
-from ..._types import Batch, OptimizerFactory, State
+from ..._types import Columns, OptimizerFactory, State
+from ...data import Batch
 from .common import _mlp, features, optimize, vector
 
 
@@ -108,7 +109,7 @@ class IntrinsicCuriosityModule(nn.Module):
         self.action_dim = action_dim
         self.optim = optim(self.parameters())
 
-    def augment(self, batch: Batch) -> float:
+    def augment(self, batch: Batch | Columns) -> float:
         device = next(self.parameters()).device
         x = self.encoder(vector(features(batch["obs"], device)))
         y = self.encoder(vector(features(batch["obs_next"], device)))

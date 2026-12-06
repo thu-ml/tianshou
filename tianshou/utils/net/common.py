@@ -1,4 +1,4 @@
-"""Tensor conversion, optimization and feedforward networks."""
+"""Tensor conversion, optimization and vector networks."""
 
 from collections.abc import Callable, Sequence
 from typing import Any, overload
@@ -46,6 +46,14 @@ def vector(obs: Tensor | dict[str, Tensor]) -> Tensor:
     return obs.float()
 
 
+def _with_action(x: Tensor, action: Tensor | None) -> Tensor:
+    if action is None:
+        return x
+    if action.ndim == 3:
+        x = x[:, None].expand(-1, action.shape[1], -1)
+    return torch.cat((x, action), dim=-1)
+
+
 def _mlp(
     input_dim: int,
     output_dim: int,
@@ -81,9 +89,30 @@ class MLP(nn.Sequential):
         *,
         action: Tensor | None = None,
     ) -> tuple[Tensor, None]:
-        x = vector(input)
-        if action is not None:
-            if action.ndim == 3:
-                x = x[:, None].expand(-1, action.shape[1], -1)
-            x = torch.cat((x, action), dim=-1)
-        return super().forward(x), None
+        return super().forward(_with_action(vector(input), action)), None
+
+
+class Recurrent(nn.Module):
+    """Optional single-step GRU or LSTM with batch-first memory and one or two heads."""
+
+    def __init__(
+        self, core: nn.GRU | nn.LSTM, head: nn.Module, critic: nn.Module | None = None
+    ) -> None:
+        super().__init__()
+        if core.bidirectional:
+            raise ValueError("online decisions require a unidirectional network")
+        self.core, self.head, self.critic = core, head, critic
+        self.time_dim = 1 if core.batch_first else 0
+
+    def forward(
+        self,
+        obs: Tensor | dict[str, Tensor],
+        state: State = None,
+        *,
+        action: Tensor | None = None,
+    ) -> tuple[Tensor | tuple[Tensor, Tensor], State]:
+        h = tree_map(lambda x: x.transpose(0, 1).contiguous(), state)
+        y, h = self.core(vector(obs).unsqueeze(self.time_dim), h)
+        x = _with_action(y.squeeze(self.time_dim), action)
+        output = self.head(x) if self.critic is None else (self.head(x), self.critic(x))
+        return output, tree_map(lambda x: x.transpose(0, 1), h)
