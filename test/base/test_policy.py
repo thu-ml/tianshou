@@ -30,7 +30,8 @@ def test_calculate_discounted_returns() -> None:
     assert np.all(
         episode_mc_return_to_go([1, 1, 1], 0.9) == np.array([0.9**2 + 0.9 + 1, 0.9 + 1, 1]),
     )
-    assert episode_mc_return_to_go([1, 2, 3], 0.5)[0] == 1 + 0.5 * (2 + 0.5 * 3)
+    rewards = np.array([1, 2, 3], dtype=np.float16)
+    np.testing.assert_array_equal(episode_mc_return_to_go(rewards, 0.5), [2.75, 3.5, 3])
 
 
 @pytest.fixture(params=["continuous", "discrete"])

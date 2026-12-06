@@ -3,6 +3,8 @@ from typing import Any
 import numpy as np
 from numba import njit
 
+from tianshou.data.utils.converter import _to_numba_array, _to_numba_scalar
+
 
 class SegmentTree:
     """Implementation of Segment Tree.
@@ -65,7 +67,10 @@ class SegmentTree:
             index, value = np.array([index]), np.array([value])
         assert np.all(index >= 0)
         assert np.all(index < self._size)
-        _setitem(self._value, self._min, index + self._bound, value)
+        values = (
+            _to_numba_array(value) if isinstance(value, np.ndarray) else _to_numba_scalar(value)
+        )
+        _setitem(self._value, self._min, index + self._bound, values)
 
     def min_positive(self) -> float:
         """Return the smallest positive leaf, or infinity if there is none."""
@@ -93,13 +98,13 @@ class SegmentTree:
             Please make sure all of the values inside the segment tree are
             non-negative when using this function.
         """
-        assert np.all(value >= 0.0)
-        assert np.all(value < self._value[1])
-        single = False
-        if not isinstance(value, np.ndarray):
-            value = np.array([value])
-            single = True
-        index = _get_prefix_sum_idx(value, self._bound, self._value)
+        values = _to_numba_array(value)
+        single = values.ndim == 0
+        if single:
+            values = values[None]
+        assert np.all(values >= 0.0)
+        assert np.all(values < self._value[1])
+        index = _get_prefix_sum_idx(values, self._bound, self._value)
         return index.item() if single else index
 
     def _compile(self) -> None:
@@ -149,7 +154,7 @@ def _get_prefix_sum_idx(value: np.ndarray, bound: int, sums: np.ndarray) -> np.n
     for-loop: 0.2914 -> 0.019 (but not so stable)
     """
     index = np.ones(value.shape, dtype=np.int64)
-    while index[0] < bound:
+    while index.size and index[0] < bound:
         index *= 2
         lsons = sums[index]
         direct = lsons < value

@@ -31,6 +31,7 @@ from tianshou.data.types import (
     ObsBatchProtocol,
     RolloutBatchProtocol,
 )
+from tianshou.data.utils.converter import _to_numba_array, _to_numba_scalar
 from tianshou.utils.determinism import TraceLogger
 from tianshou.utils.lagged_network import (
     EvalModeModuleWrapper,
@@ -344,10 +345,9 @@ class Policy(nn.Module, ABC):
         f64 = np.array([0, 1], dtype=np.float64)
         f32 = np.array([0, 1], dtype=np.float32)
         b = np.array([False, True], dtype=np.bool_)
-        i64 = np.array([[0, 1]], dtype=np.int64)
         _gae(f64, f64, f64, b, 0.1, 0.1)
         _gae(f32, f32, f64, b, 0.1, 0.1)
-        _nstep_return(f64, b, f32.reshape(-1, 1), i64, 0.1, 1)
+        _nstep_return(f64[None, :], b[None, :], f32.reshape(-1, 1), 0.1)
 
     _TArrOrActBatch = TypeVar("_TArrOrActBatch", bound="np.ndarray | ActBatchProtocol")
 
@@ -706,18 +706,21 @@ class Algorithm(torch.nn.Module, Generic[TPolicy, TTrainerParams], ABC):
 
         :return: two numpy arrays (returns, advantage) with each shape (bsz, ).
         """
-        rew = batch.rew
+        rew = _to_numba_array(batch.rew)
         if v_s_ is None:
             assert np.isclose(gae_lambda, 1.0)
             v_s_ = np.zeros_like(rew)
         else:
-            v_s_ = to_numpy(v_s_.flatten())
-            v_s_ = v_s_ * Algorithm.value_mask(buffer, indices)
-        v_s = np.roll(v_s_, 1) if v_s is None else to_numpy(v_s.flatten())
+            v_s_ = np.where(
+                Algorithm.value_mask(buffer, indices), _to_numba_array(v_s_.flatten()), 0
+            )
+        v_s = np.roll(v_s_, 1) if v_s is None else _to_numba_array(v_s.flatten())
 
         end_flag = np.logical_or(batch.terminated, batch.truncated)
         end_flag[np.isin(indices, buffer.unfinished_index())] = True
-        advantage = _gae(v_s, v_s_, rew, end_flag, gamma, gae_lambda)
+        advantage = _gae(
+            v_s, v_s_, rew, end_flag, _to_numba_scalar(gamma), _to_numba_scalar(gae_lambda)
+        )
         returns = advantage + v_s
         # normalization varies from each policy, so we don't do it here
         return returns, advantage
@@ -732,14 +735,17 @@ class Algorithm(torch.nn.Module, Generic[TPolicy, TTrainerParams], ABC):
         n_step: int = 1,
     ) -> BatchWithReturnsProtocol:
         r"""
-        Computes the n-step return for Q-learning targets, adds it to the batch and returns the resulting batch.
+        Compute n-step Q-learning targets and store them in the batch.
+
+        Let :math:`k` be the number of available rewards up to the requested
+        horizon, the episode boundary or the last recorded transition.
 
         .. math::
-            G_t = \sum_{i = t}^{t + n - 1} \gamma^{i - t}(1 - d_i)r_i +
-            \gamma^n (1 - d_{t + n}) Q_{\mathrm{target}}(s_{t + n})
+            G_t = \sum_{j=0}^{k-1} \gamma^j r_{t+j}
+                + \gamma^k (1-d_{t+k-1}) Q_{\mathrm{target}}(s_{t+k})
 
-        where :math:`\gamma` is the discount factor, :math:`\gamma \in [0, 1]`,
-        :math:`d_t` is the done flag of step :math:`t`.
+        Here :math:`d_t` indicates termination. A time limit still permits
+        bootstrapping from the final observation.
 
         :param batch: a data batch, which is equal to buffer[indices].
         :param buffer: the data buffer.
@@ -755,68 +761,36 @@ class Algorithm(torch.nn.Module, Generic[TPolicy, TTrainerParams], ABC):
             Typically set between 0.9 and 0.99 for most reinforcement learning tasks
         :param n_step: the number of estimation step, should be an int greater
             than 0.
-        :return: a Batch. The result will be stored in `batch.returns` as a
-            torch.Tensor with the same shape as target_q_fn's return tensor.
+        :return: the batch with ``returns`` shaped as (batch size, target components).
+            Half-precision inputs are promoted for Numba. The returned tensor
+            uses the target Q tensor's dtype and device.
         """
         if len(indices) != len(batch):
             raise ValueError(f"Batch size {len(batch)} and indices size {len(indices)} mismatch.")
 
-        # naming convention
-        #  I = number of indices
-        #  B = size of the replay buffer
-        #  N = n_step
-        #  A = the output dimension of target_q_fn for a single index. Presumably
-        #      this is the number of actions in the discrete case, or something like that.
-        #  1 = 1 extra dimension
-        #  TODO: it's very weird that this is not always one!
-        #   We set the n-step-return for a single index to be the same shape as the target_q_fn.
-        #   I don't understand how a non-scalar value would make sense there, but such cases are covered by tests
-
-        # support in following naming convention
-        I = len(indices)
-        N = n_step
-
-        _indices_to_stack = [indices]
-        for _ in range(N - 1):
-            next_indices = buffer.next(_indices_to_stack[-1])
-            _indices_to_stack.append(next_indices)
-        stacked_indices_NI = np.stack(_indices_to_stack)
-        """The stacked indices represent a 2d array of shape `IxN` of the type
-        [
-         [i_1, i_2,...],
-         [i_(next(1)), i_(next(2)), ...],
-         [i_(next(next(1)), ...
-         ...
-        ]
-        where `next` is the subsequent transition in the buffer.
-        """
-        indices_after_n_steps_I = stacked_indices_NI[-1]
-        """Indicates indexes of transitions in buffer that occur N steps after the user provided 'indices';
-        they are truncated at the end of each episode"""
+        # Stack N steps for each of the I samples. An endpoint may have multiple target values.
+        indices_by_step = [indices]
+        for _ in range(1, n_step):
+            indices_by_step.append(buffer.next(indices_by_step[-1]))
+        stacked_indices_NI = np.stack(indices_by_step)
+        last_indices = stacked_indices_NI[-1]
 
         with torch.no_grad():
-            target_q_torch_IA = target_q_fn(buffer, indices_after_n_steps_I)
-        target_q_IA = to_numpy(target_q_torch_IA.reshape(I, -1))
-        """Represents the Q-values (one for each action) of the transition after N steps."""
-
-        target_q_IA *= Algorithm.value_mask(buffer, indices_after_n_steps_I).reshape(-1, 1)
+            target_q = target_q_fn(buffer, last_indices)
+        target_q_IA = _to_numba_array(target_q.reshape(len(indices), -1))
+        bootstrap = Algorithm.value_mask(buffer, last_indices).reshape(-1, 1)
         end_flag_B = buffer.done.copy()
         end_flag_B[buffer.unfinished_index()] = True
+        # Gather first so only the sampled rewards need to be promoted from float16.
         n_step_return_IA = _nstep_return(
-            buffer.rew,
-            end_flag_B,
-            target_q_IA,
-            stacked_indices_NI,
-            gamma,
-            n_step,
+            _to_numba_array(buffer.rew[stacked_indices_NI]),
+            end_flag_B[stacked_indices_NI] > 0,
+            np.where(bootstrap, target_q_IA, 0),
+            _to_numba_scalar(gamma),
         )
-        """The n-step return plus the last Q-values, see method's docstring"""
-
-        batch.returns = to_torch_as(n_step_return_IA, target_q_torch_IA)
-
-        # TODO: this is simply converting to a certain type. Why is this necessary, and why is it happening here?
+        batch.returns = to_torch_as(n_step_return_IA, target_q)
         if hasattr(batch, "weight"):
-            batch.weight = to_torch_as(batch.weight, target_q_torch_IA)
+            batch.weight = to_torch_as(batch.weight, target_q)
 
         return cast(BatchWithReturnsProtocol, batch)
 
@@ -1152,83 +1126,50 @@ def _gae(
     return returns
 
 
-@njit
-def episode_mc_return_to_go(rewards: np.ndarray, gamma: float = 0.99) -> np.ndarray:
+def episode_mc_return_to_go(rewards: ArrayLike, gamma: float = 0.99) -> np.ndarray:
     """Calculates discounted monte-carlo returns to go from rewards of a single episode.
 
     :param rewards: rewards of a single episode. Assumed to be a 1-dim array from reset till the end of the episode.
     :param gamma: discount factor
     :return: a numpy array of shape (len(rewards), ).
     """
-    len_episode = len(rewards)
-    ret2go = np.zeros(len_episode)
-    ret2go[-1] = rewards[-1]
+    return _episode_mc_return_to_go(_to_numba_array(rewards), _to_numba_scalar(gamma))
 
-    for j in range(len_episode - 2, -1, -1):
-        ret2go[j] = rewards[j] + gamma * ret2go[j + 1]
+
+@njit
+def _episode_mc_return_to_go(rewards: np.ndarray, gamma: float) -> np.ndarray:
+    ret2go = np.empty(len(rewards))
+    remaining = 0.0
+    for j in range(len(rewards) - 1, -1, -1):
+        remaining = rewards[j] + gamma * remaining
+        ret2go[j] = remaining
     return ret2go
 
 
 @njit
 def _nstep_return(
-    rew_B: np.ndarray,
-    end_flag_B: np.ndarray,
+    rew_NI: np.ndarray,
+    end_flag_NI: np.ndarray,
     target_q_IA: np.ndarray,
-    stacked_indices_NI: np.ndarray,
     gamma: float,
-    n_step: int,
 ) -> np.ndarray:
-    """Computes n-step returns starting at the transitions at the selected indices in the buffer.
-    Importantly, this is not a pure MC n-step return but it also uses the Q-values of the
-    obs-action pair after the n-step transition to compute the return.
+    """Combine the sampled rewards with the discounted bootstrap values.
 
-    Thus, it computes `n_step_return + gamma^(n) * Q(s_{t+n}, a_{t+n})` where
-    `n_step_return = r_t + gamma * r_{t+1} + ... + gamma^(n-1) * r_{t+n-1}`.
-    See the docstring of `compute_nstep_return` for more details.
-
-    The target_q_B should be the array of `Q(s_{t+n}, a_{t+n})` corresponding to
-    the batch of rewards that started at t=0.
-
-    Notation:
-    I = number of indices
-    B = size of the replay buffer
-    N = n_step
-    A = the output dimension of target_q_fn for a single index. Presumably,
-        this is the number of actions in the discrete case, or something like that.
-        See comments in the method `compute_nstep_return` for more details.
-    1 = 1 extra dimension
-
-    :param rew_B: rewards of the entire replay buffer
-    :param end_flag_B: end flags (where done=True) of the entire replay buffer
-    :param target_q_IA: Q-values of the transitions after n steps. Passed as a 2d array of shape (I, A)
-    :param stacked_indices_NI: indices of the transitions in the buffer of the structure
-        [
-         [i_1, i_2,...],
-         [i_(next(1)), i_(next(2)), ...],
-         [i_(next(next(1)), ...
-         ...
-        ]
-        where `next` is the subsequent transition in the buffer.
+    Rewards and episode boundaries are indexed by step and sample. Each sample
+    can have multiple target values, all sharing the same rewards and horizon.
     """
-    N = n_step
-    I, A = target_q_IA.shape
+    N = len(rew_NI)
+    I = len(target_q_IA)
     gamma_buffer_N = np.ones(N + 1)
     for i in range(1, N + 1):
         gamma_buffer_N[i] = gamma_buffer_N[i - 1] * gamma
-    target_q_IA = target_q_IA.reshape(I, -1)
-    """Make sure tarqet_q_I has an empty extra dimension, usually already passed with the
-    right shape, hence the input param name"""
-    n_step_mc_returns_IA = np.zeros(target_q_IA.shape)
-    """Will hold the n_step MC return part of the final n_step + Q-value return.
-    """
-    gammas_IN = np.full(I, N)
-    for n in range(N - 1, -1, -1):
-        now = stacked_indices_NI[n]
-        gammas_IN[end_flag_B[now] > 0] = n + 1
-        n_step_mc_returns_IA[end_flag_B[now] > 0] = 0.0
-        n_step_mc_returns_IA = rew_B[now].reshape(I, 1) + gamma * n_step_mc_returns_IA
 
-    n_step_return_with_Q_IA = (
-        target_q_IA * gamma_buffer_N[gammas_IN].reshape(I, 1) + n_step_mc_returns_IA
-    )
-    return n_step_return_with_Q_IA.reshape((I, A))
+    returns_IA = np.zeros(target_q_IA.shape)
+    horizon_I = np.full(I, N)
+    for n in range(N - 1, -1, -1):
+        ended = end_flag_NI[n]
+        horizon_I[ended] = n + 1
+        returns_IA[ended] = 0.0
+        returns_IA = rew_NI[n].reshape(I, 1) + gamma * returns_IA
+
+    return target_q_IA * gamma_buffer_N[horizon_I].reshape(I, 1) + returns_IA
