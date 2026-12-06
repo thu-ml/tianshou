@@ -623,6 +623,10 @@ def test_segtree() -> None:
     )
     with pytest.raises(AssertionError):
         tree.get_prefix_sum_idx(0.2)
+    tree[np.arange(3)] = np.array([1, 0, 2], dtype=np.float16)
+    queries = np.array([1, 1.5], dtype=np.float16)
+    np.testing.assert_array_equal(tree.get_prefix_sum_idx(queries), [0, 2])
+    np.testing.assert_array_equal(tree.get_prefix_sum_idx(queries[:0]), [])
     # test large prefix-sum-idx
     actual_len = 16384
     tree = SegmentTree(actual_len)

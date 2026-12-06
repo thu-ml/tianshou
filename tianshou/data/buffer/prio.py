@@ -4,9 +4,10 @@ from typing import Any, cast
 import numpy as np
 import torch
 
-from tianshou.data import ReplayBuffer, SegmentTree, to_numpy
+from tianshou.data import ReplayBuffer, SegmentTree
 from tianshou.data.batch import IndexType
 from tianshou.data.types import PrioBatchProtocol, RolloutBatchProtocol
+from tianshou.data.utils.converter import _to_numba_array
 
 
 class PrioritizedReplayBuffer(ReplayBuffer):
@@ -134,10 +135,8 @@ class PrioritizedReplayBuffer(ReplayBuffer):
         :param new_weight: TD errors as a NumPy array or PyTorch tensor. ``float16``
             inputs are promoted to ``float32`` before computing priorities.
         """
-        td_error = to_numpy(new_weight)
-        # Casting only at the Numba boundary would let the power overflow in float16.
-        dtype = np.float32 if td_error.dtype.type is np.float16 else None
-        weight = np.abs(td_error, dtype=dtype) + self.__eps
+        # Promoting only at the tree write would let the power overflow in float16.
+        weight = np.abs(_to_numba_array(new_weight)) + self.__eps
         self.weight[index] = weight**self._alpha
         self._max_prio = max(self._max_prio, weight.max())
 
