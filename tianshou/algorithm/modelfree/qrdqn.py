@@ -1,5 +1,5 @@
 import warnings
-from typing import Any, Generic, TypeVar
+from typing import Generic, TypeVar
 
 import numpy as np
 import torch
@@ -12,7 +12,7 @@ from tianshou.algorithm.modelfree.dqn import (
 from tianshou.algorithm.modelfree.reinforce import SimpleLossTrainingStats
 from tianshou.algorithm.optim import OptimizerFactory
 from tianshou.data import Batch, ReplayBuffer
-from tianshou.data.types import RolloutBatchProtocol
+from tianshou.data.types import RolloutBatchProtocol, TObs
 
 
 class QRDQNPolicy(DiscreteQLearningPolicy):
@@ -84,14 +84,14 @@ class QRDQN(
 
     @staticmethod
     def _select_target_quantiles(
-        next_dist: torch.Tensor, act: np.ndarray, obs_next: Any
+        next_dist: torch.Tensor, act: np.ndarray, obs_next: TObs
     ) -> torch.Tensor:
         next_q = next_dist[np.arange(len(act)), act, :]
         mask = getattr(obs_next, "mask", None)
         if mask is not None:
             # An empty action set contributes zero, even if all raw quantiles are -inf.
             has_action = torch.as_tensor(mask.any(-1), dtype=torch.bool, device=next_q.device)
-            next_q = next_q.masked_fill(~has_action.unsqueeze(-1), 0.0)
+            next_q.masked_fill_(~has_action.unsqueeze(-1), 0.0)
         return next_q
 
     def _target_q(self, buffer: ReplayBuffer, indices: np.ndarray) -> torch.Tensor:
@@ -99,14 +99,11 @@ class QRDQN(
             obs=buffer[indices].obs_next,
             info=[None] * len(indices),
         )  # obs_next: s_{t+n}
+        result = self.policy(obs_next_batch)
+        next_dist = result.logits
         if self.use_target_network:
-            act = self.policy(obs_next_batch).act
             next_dist = self.policy(obs_next_batch, model=self.model_old).logits
-        else:
-            next_batch = self.policy(obs_next_batch)
-            act = next_batch.act
-            next_dist = next_batch.logits
-        return self._select_target_quantiles(next_dist, act, obs_next_batch.obs)
+        return self._select_target_quantiles(next_dist, result.act, obs_next_batch.obs)
 
     def _update_with_batch(
         self,
