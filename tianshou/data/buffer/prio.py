@@ -128,12 +128,16 @@ class PrioritizedReplayBuffer(ReplayBuffer):
         return (self.weight[index] / minimum) ** (-self._beta)
 
     def update_weight(self, index: np.ndarray, new_weight: np.ndarray | torch.Tensor) -> None:
-        """Update priority weight by index in this buffer.
+        """Update sampling priorities from TD errors.
 
-        :param np.ndarray index: index you want to update weight.
-        :param np.ndarray new_weight: new priority weight you want to update.
+        :param index: indices of the transitions to update.
+        :param new_weight: TD errors as a NumPy array or PyTorch tensor. ``float16``
+            inputs are promoted to ``float32`` before computing priorities.
         """
-        weight = np.abs(to_numpy(new_weight)) + self.__eps
+        td_error = to_numpy(new_weight)
+        # Casting only at the Numba boundary would let the power overflow in float16.
+        dtype = np.float32 if td_error.dtype.type is np.float16 else None
+        weight = np.abs(td_error, dtype=dtype) + self.__eps
         self.weight[index] = weight**self._alpha
         self._max_prio = max(self._max_prio, weight.max())
 
@@ -148,10 +152,17 @@ class PrioritizedReplayBuffer(ReplayBuffer):
             )
         else:
             indices = cast(np.ndarray, index)
-        return self._weighted_batch(indices, self.get_weight(indices))
+        return self._weighted_batch(indices)
 
-    def _weighted_batch(self, indices: np.ndarray, weight: float | np.ndarray) -> PrioBatchProtocol:
+    def _weighted_batch(
+        self, indices: np.ndarray, minimum: float | None = None
+    ) -> PrioBatchProtocol:
         batch = super().__getitem__(indices)
+        weight = (
+            self.get_weight(indices)
+            if minimum is None
+            else self._importance_weight(indices, minimum)
+        )
         # ref: https://github.com/Kaixhin/Rainbow/blob/master/memory.py L154
         batch.weight = weight / np.max(weight) if self._weight_norm and np.size(weight) else weight
         return cast(PrioBatchProtocol, batch)
@@ -159,8 +170,7 @@ class PrioritizedReplayBuffer(ReplayBuffer):
     def sample(self, batch_size: int | None) -> tuple[PrioBatchProtocol, np.ndarray]:
         if self.stack_num > 1 and self._sample_avail and batch_size is not None and batch_size > 0:
             indices, minimum = self._sample_available(batch_size)
-            weight = self._importance_weight(indices, minimum)
-            return self._weighted_batch(indices, weight), indices
+            return self._weighted_batch(indices, minimum), indices
         return cast(tuple[PrioBatchProtocol, np.ndarray], super().sample(batch_size=batch_size))
 
     def set_beta(self, beta: float) -> None:

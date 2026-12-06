@@ -1644,6 +1644,7 @@ def test_prioritized_reset_removes_old_samples(
 
 @pytest.mark.parametrize("buffer_num", [1, 2])
 @pytest.mark.parametrize(("weight_norm", "expected"), [(False, 0.5), (True, 1.0)])
+@pytest.mark.filterwarnings("error::RuntimeWarning")
 def test_prioritized_weights(
     buffer_num: int,
     weight_norm: bool,
@@ -1711,3 +1712,18 @@ def test_prioritized_sample_avail(
     assert buffer.get_weight(high) == pytest.approx(1.0)
     sampled, _ = buffer.sample(1)
     assert sampled.weight.item() == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize(
+    "td_error",
+    [np.array([128, -256], dtype=np.float16), torch.tensor([128, -256], dtype=torch.float16)],
+    ids=["numpy", "torch"],
+)
+def test_prioritized_float16_weights(
+    td_error: np.ndarray | torch.Tensor, dummy_rollout_batch: RolloutBatchProtocol
+) -> None:
+    buffer = PrioritizedVectorReplayBuffer(2, 2, alpha=2.0, beta=0.5)
+    indices, *_ = buffer.add(Batch.stack([dummy_rollout_batch] * 2))
+    # Squaring 256 in float16 would overflow and give the second transition zero weight.
+    buffer.update_weight(indices, td_error)
+    assert buffer.get_weight(1) == pytest.approx(0.5)

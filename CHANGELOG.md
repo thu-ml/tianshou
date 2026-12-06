@@ -6,6 +6,8 @@
   when stacking frames. Only transitions with a complete stack determine sampling
   probabilities and importance weights, even after circular overwrites. Requesting a
   positive batch size raises `ValueError` if no such transition is available.
+* Prioritized replay now promotes `float16` TD errors from NumPy and PyTorch to `float32`
+  before computing priorities, avoiding half-precision overflow and Numba errors.
 * `BranchingNet` passes flattened observations to its heads when `common_hidden_sizes`
   is omitted or empty. It defaults to one branch and rejects nonpositive values of
   `num_branches` and `action_per_branch` at construction.
