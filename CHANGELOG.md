@@ -16,6 +16,8 @@
 * `QRDQN`, `IQN`, `FQF` and `DiscreteCQL` skip bootstrapping when no next action is legal.
   This also prevents NaN returns when all terminal quantiles are `-inf`.
   `IQN` and `FQF` now prefer legal actions even when their scores tie the mask's fill value.
+* `Trainer.execute_epoch()` now returns the statistics of the epoch's last training
+  collection in `EpochStats.train_collect_stat`. It used to be `None` for online trainers.
 
 ## Documentation
 

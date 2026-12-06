@@ -599,6 +599,7 @@ class Trainer(Generic[TAlgorithm, TTrainerParams], ABC):
 
                 collect_stats = training_step_result.get_collect_stats()
                 if collect_stats is not None:
+                    train_collect_stats = collect_stats
                     self._logger.log_training_data(asdict(collect_stats), self._env_step)
 
                 pbar_data_dict = self._create_epoch_pbar_data_dict(training_step_result)
