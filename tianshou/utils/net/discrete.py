@@ -31,7 +31,7 @@ class DiscreteActor(AbstractDiscreteActor):
     Generic discrete actor which uses a preprocessing network to generate a latent representation
     which is subsequently passed to an MLP to compute the output.
 
-    For common output semantics, see :class:`DiscreteActorInterface`.
+    For common output semantics, see :class:`~tianshou.utils.net.common.AbstractDiscreteActor`.
     """
 
     def __init__(
@@ -45,7 +45,7 @@ class DiscreteActor(AbstractDiscreteActor):
         """
         :param preprocess_net: the preprocessing network, which outputs a vector of a known dimension;
             typically an instance of :class:`~tianshou.utils.net.common.Net`.
-        :param action_shape: a sequence of int for the shape of action.
+        :param action_shape: action shape that determines the number of outputs.
         :param hidden_sizes: a sequence of int for constructing the MLP after
             preprocess_net. Default to empty sequence (where the MLP now contains
             only a single linear layer).
@@ -92,15 +92,7 @@ class DiscreteActor(AbstractDiscreteActor):
 
 
 class DiscreteCritic(ModuleWithVectorOutput):
-    """Simple critic network for discrete action spaces.
-
-    :param preprocess_net: the preprocessing network, which outputs a vector of a known dimension;
-        typically an instance of :class:`~tianshou.utils.net.common.Net`.
-    :param hidden_sizes: a sequence of int for constructing the MLP after
-        preprocess_net. Default to empty sequence (where the MLP now contains
-        only a single linear layer).
-    :param last_size: the output dimension of Critic network.
-    """
+    """A critic for discrete action spaces."""
 
     def __init__(
         self,
@@ -109,6 +101,11 @@ class DiscreteCritic(ModuleWithVectorOutput):
         hidden_sizes: Sequence[int] = (),
         last_size: int = 1,
     ) -> None:
+        """
+        :param preprocess_net: feature extractor, typically a :class:`~tianshou.utils.net.common.Net`.
+        :param hidden_sizes: widths of the hidden layers in the value head.
+        :param last_size: number of values to predict per observation.
+        """
         super().__init__(output_dim=last_size)
         self.preprocess = preprocess_net
         input_dim = preprocess_net.get_output_dim()
@@ -161,23 +158,12 @@ class CosineEmbeddingNetwork(nn.Module):
 
 
 class ImplicitQuantileNetwork(DiscreteCritic):
-    """Implicit Quantile Network.
-
-    :param preprocess_net: a self-defined preprocess_net which output a
-        flattened hidden state.
-    :param action_shape: a sequence of int for the shape of action.
-    :param hidden_sizes: a sequence of int for constructing the MLP after
-        preprocess_net. Default to empty sequence (where the MLP now contains
-        only a single linear layer).
-    :param num_cosines: the number of cosines to use for cosine embedding.
-        Default to 64.
+    """An implicit quantile network based on :class:`DiscreteCritic`.
 
     .. note::
 
-        Although this class inherits Critic, it is actually a quantile Q-Network
-        with output shape (batch_size, action_dim, sample_size).
-
-        The second item of the first return value is tau vector.
+        The first return value is a pair of quantile values and sampled fractions.
+        The quantile values have shape ``(batch_size, action_dim, sample_size)``.
     """
 
     def __init__(
@@ -188,6 +174,12 @@ class ImplicitQuantileNetwork(DiscreteCritic):
         hidden_sizes: Sequence[int] = (),
         num_cosines: int = 64,
     ) -> None:
+        """
+        :param preprocess_net: network that maps each observation to a feature vector.
+        :param action_shape: action shape that determines the number of outputs per quantile.
+        :param hidden_sizes: widths of the hidden layers in the quantile head.
+        :param num_cosines: number of cosines used to embed each quantile fraction.
+        """
         last_size = int(np.prod(action_shape))
         super().__init__(
             preprocess_net=preprocess_net,
@@ -219,7 +211,7 @@ class ImplicitQuantileNetwork(DiscreteCritic):
 class FractionProposalNetwork(nn.Module):
     """Fraction proposal network for FQF.
 
-    :param num_fractions: the number of factions to propose.
+    :param num_fractions: the number of quantile intervals to propose.
     :param embedding_dim: the dimension of the embedding/input.
 
     .. note::
@@ -253,21 +245,12 @@ class FractionProposalNetwork(nn.Module):
 
 
 class FullQuantileFunction(ImplicitQuantileNetwork):
-    """Full(y parameterized) Quantile Function.
-
-    :param preprocess_net: a self-defined preprocess_net which output a
-        flattened hidden state.
-    :param action_shape: a sequence of int for the shape of action.
-    :param hidden_sizes: a sequence of int for constructing the MLP after
-        preprocess_net. Default to empty sequence (where the MLP now contains
-        only a single linear layer).
-    :param num_cosines: the number of cosines to use for cosine embedding.
-        Default to 64.
+    """Fully parameterized quantile function with the same constructor as :class:`ImplicitQuantileNetwork`.
 
     .. note::
 
-        The first return value is a tuple of (quantiles, fractions, quantiles_tau),
-        where fractions is a Batch(taus, tau_hats, entropies).
+        The first return value is ``(quantiles, fractions, quantiles_tau)``, where
+        ``fractions`` is a batch containing ``taus``, ``tau_hats`` and ``entropies``.
     """
 
     def __init__(
@@ -377,9 +360,8 @@ class NoisyLinear(nn.Module):
 class IntrinsicCuriosityModule(nn.Module):
     """Implementation of Intrinsic Curiosity Module. arXiv:1705.05363.
 
-    :param feature_net: a self-defined feature_net which output a
-        flattened hidden state.
-    :param feature_dim: input dimension of the feature net.
+    :param feature_net: network that maps each observation to a feature vector.
+    :param feature_dim: output dimension of ``feature_net``.
     :param action_dim: dimension of the action space.
     :param hidden_sizes: hidden layer sizes for forward and inverse models.
     """

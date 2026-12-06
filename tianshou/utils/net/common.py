@@ -88,7 +88,16 @@ class ModuleWithVectorOutputAdapter(ModuleWithVectorOutput):
 
 
 class MLP(ModuleWithVectorOutput):
-    """Simple MLP backbone."""
+    """A multilayer perceptron with optional normalization and activation on hidden layers.
+
+    Each hidden layer applies a linear transformation, then normalization, then activation.
+    The optional output projection is linear.
+
+    For ``norm_layer`` and ``activation``, pass one module class for all hidden layers or
+    a list of classes matching ``hidden_sizes``. Only the list form accepts a matching
+    list of constructor arguments, one tuple or dict per layer. A single tuple or
+    dict applies to all hidden layers.
+    """
 
     def __init__(
         self,
@@ -104,22 +113,18 @@ class MLP(ModuleWithVectorOutput):
         flatten_input: bool = True,
     ) -> None:
         """
-        :param input_dim: dimension of the input vector.
-        :param output_dim: dimension of the output vector. If set to 0, there
-            is no explicit final linear layer and the output dimension is the last hidden layer's dimension.
-        :param hidden_sizes: shape of MLP passed in as a list, not including
-            input_dim and output_dim.
-        :param norm_layer: use which normalization before activation, e.g.,
-            ``nn.LayerNorm`` and ``nn.BatchNorm1d``. Default to no normalization.
-            You can also pass a list of normalization modules with the same length
-            of hidden_sizes, to use different normalization module in different
-            layers. Default to no normalization.
-        :param activation: which activation to use after each layer, can be both
-            the same activation for all layers if passed in nn.Module, or different
-            activation for different Modules if passed in a list. Default to
-            nn.ReLU.
-        :param linear_layer: use this module as linear layer. Default to nn.Linear.
-        :param flatten_input: whether to flatten input data. Default to True.
+        :param input_dim: number of input features.
+        :param output_dim: width of the final linear projection. Set to zero to return
+            the last hidden layer's output, or the input if there are no hidden layers.
+        :param hidden_sizes: widths of the hidden layers, in order.
+        :param norm_layer: normalization class, such as ``nn.LayerNorm``, or ``None`` to skip it.
+        :param norm_args: extra positional arguments (tuple) or keyword arguments (dict)
+            for ``norm_layer``. The hidden layer's width is always the first argument.
+        :param activation: activation class (default ``nn.ReLU``), or ``None`` to skip it.
+        :param act_args: positional arguments (tuple) or keyword arguments (dict)
+            for the activation constructor.
+        :param linear_layer: callable that builds a linear layer from its input and output widths.
+        :param flatten_input: whether to flatten all dimensions after the batch dimension.
         """
         if norm_layer:
             if isinstance(norm_layer, list):
@@ -220,6 +225,8 @@ class ActionReprNet(Generic[TRecurrentState], nn.Module, ABC):
 class ActionReprNetWithVectorOutput(Generic[T], ActionReprNet[T], ModuleWithVectorOutput):
     """A neural network for the computation of action-related representations which outputs
     a vector of a known size.
+
+    :param output_dim: size of the action representation vector.
     """
 
     def __init__(self, output_dim: int) -> None:
@@ -244,43 +251,32 @@ class Actor(Generic[T], ActionReprNetWithVectorOutput[T], ABC):
 
 
 class Net(ActionReprNetWithVectorOutput[Any]):
-    """A multi-layer perceptron which outputs an action-related representation.
+    """A network that maps observations to action representations.
 
-    :param state_shape: int or a sequence of int of the shape of state.
-    :param action_shape: int or a sequence of int of the shape of action.
-    :param hidden_sizes: shape of MLP passed in as a list.
-    :param norm_layer: use which normalization before activation, e.g.,
-        ``nn.LayerNorm`` and ``nn.BatchNorm1d``. Default to no normalization.
-        You can also pass a list of normalization modules with the same length
-        of hidden_sizes, to use different normalization module in different
-        layers. Default to no normalization.
-    :param activation: which activation to use after each layer, can be both
-        the same activation for all layers if passed in nn.Module, or different
-        activation for different Modules if passed in a list. Default to
-        nn.ReLU.
-    :param softmax: whether to apply a softmax layer over the last layer's
-        output.
-    :param concat: whether the input shape is concatenated by state_shape
-        and action_shape. If it is True, ``action_shape`` is not the output
-        shape, but affects the input shape only.
-    :param num_atoms: in order to expand to the net of distributional RL.
-        Default to 1 (not use).
-    :param dueling_param: whether to use dueling network to calculate Q
-        values (for Dueling DQN). If you want to use dueling option, you should
-        pass a tuple of two dict (first for Q and second for V) stating
-        self-defined arguments as stated in
-        class:`~tianshou.utils.net.common.MLP`. Default to None.
-    :param linear_layer: use this module constructor, which takes the input
-        and output dimension as input, as linear layer. Default to nn.Linear.
+    See :class:`MLP` for the backbone's normalization and activation options,
+    including how to configure individual hidden layers.
+
+    :param state_shape: shape of one observation.
+    :param action_shape: action shape used to determine the output width.
+        Set to zero to use the backbone as a feature extractor.
+    :param hidden_sizes: widths of the backbone's hidden layers.
+    :param norm_layer: normalization before each hidden activation.
+    :param norm_args: constructor arguments for ``norm_layer``.
+    :param activation: activation for the hidden layers.
+    :param act_args: constructor arguments for ``activation``.
+    :param softmax: whether to apply softmax along the last output dimension.
+    :param concat: whether to expect actions concatenated with observations.
+        In this case ``action_shape`` contributes to the input width only.
+    :param num_atoms: number of atoms per action for distributional Q-learning.
+    :param dueling_param: pair of :class:`MLP` keyword argument dictionaries for the
+        advantage and value heads, respectively. Leave unset to disable dueling.
+    :param linear_layer: constructor for the backbone's linear layers.
 
     .. seealso::
 
-        Please refer to :class:`~tianshou.utils.net.common.MLP` for more
-        detailed explanation on the usage of activation, norm_layer, etc.
-
-        You can also refer to :class:`~tianshou.utils.net.continuous.Actor`,
-        :class:`~tianshou.utils.net.continuous.Critic`, etc, to see how it's
-        suggested be used.
+        :class:`~tianshou.utils.net.continuous.ContinuousActorDeterministic` and
+        :class:`~tianshou.utils.net.continuous.ContinuousCritic` can use this network
+        for preprocessing.
     """
 
     def __init__(
@@ -370,7 +366,7 @@ class Net(ActionReprNetWithVectorOutput[Any]):
 
 
 class Recurrent(ActionReprNetWithVectorOutput[RecurrentStateBatch]):
-    """Simple Recurrent network based on LSTM."""
+    """An LSTM that maps an observation sequence to action logits."""
 
     def __init__(
         self,
@@ -380,6 +376,12 @@ class Recurrent(ActionReprNetWithVectorOutput[RecurrentStateBatch]):
         action_shape: TActionShape,
         hidden_layer_size: int = 128,
     ) -> None:
+        """
+        :param layer_num: number of stacked LSTM layers.
+        :param state_shape: shape of one observation.
+        :param action_shape: action shape that determines the number of output logits.
+        :param hidden_layer_size: width of the input projection and LSTM hidden state.
+        """
         output_dim = int(np.prod(action_shape))
         super().__init__(output_dim)
         self.nn = nn.LSTM(
@@ -500,6 +502,7 @@ class DataParallelNet(nn.Module):
 # The duplication is worth it because the ActionReprNet abstraction is so important
 class ActionReprNetDataParallelWrapper(ActionReprNet):
     def __init__(self, net: ActionReprNet) -> None:
+        """:param net: action representation network to distribute across GPUs."""
         super().__init__()
         self.net = nn.DataParallel(net)
 
@@ -551,24 +554,19 @@ class EnsembleLinear(nn.Module):
 
 
 class BranchingNet(ActionReprNet):
-    """Branching dual Q network.
+    r"""Branching dueling Q-network for :class:`~tianshou.algorithm.modelfree.bdqn.BDQNPolicy`.
 
-    Network for the BranchingDQNPolicy, it uses a common network module, a value module
-    and action "branches" one for each dimension. It allows for a linear scaling
-    of Q-value the output w.r.t. the number of dimensions in the action space.
+    A shared network feeds a state-value head and one advantage head per action
+    dimension. The Q-values have shape ``(batch_size, num_branches, action_per_branch)``.
+    For example, a robot with three joints and four positions per joint has
+    :math:`4^3 = 64` joint actions. The network outputs :math:`3 \times 4 = 12`
+    Q-values per observation.
 
-    This network architecture efficiently handles environments with multiple independent
-    action dimensions by using a branching structure. Instead of representing all action
-    combinations (which grows exponentially), it represents each action dimension separately
-    (linear scaling).
-    For example, if there are 3 actions with 3 possible values each, then we would normally
-    need to consider 3^4 = 81 unique actions, whereas with this architecture, we can instead
-    use 3 branches with 4 actions per dimension, resulting in 3 * 4 = 12 values to be considered.
+    The shared network and all heads use the same normalization and activation
+    classes. See :class:`MLP` for how to pass arguments to their constructors.
 
-    Common use cases include multi-joint robotic control tasks, where each joint can be controlled
-    independently.
-
-    For more information, please refer to: arXiv:1711.08946.
+    See `Action Branching Architectures for Deep Reinforcement Learning
+    <https://arxiv.org/abs/1711.08946>`_.
     """
 
     def __init__(
@@ -588,22 +586,14 @@ class BranchingNet(ActionReprNet):
         """
         :param state_shape: int or a sequence of int of the shape of state.
         :param num_branches: number of action dimensions in the environment.
-            Each branch represents one independent action dimension.
-            For example, in a robot with 7 joints, you would set this to 7.
-        :param action_per_branch: Number of possible discrete values for each action dimension.
-             For example, if each joint can have 3 positions (left, center, right),
-             you would set this to 3.
-        :param common_hidden_sizes: shape of the common MLP network passed in as a list.
-        :param value_hidden_sizes: shape of the value MLP network passed in as a list.
-        :param action_hidden_sizes: shape of the action MLP network passed in as a list.
-        :param norm_layer: normalization to use before activation, e.g.,
-            ``nn.LayerNorm`` and ``nn.BatchNorm1d``. Defaults to no normalization.
-        :param norm_args: optional positional arguments as a tuple or keyword
-            arguments as a dict passed to the normalization layer.
-        :param activation: activation to use after each layer. Defaults to
-            nn.ReLU.
-        :param act_args: optional positional arguments as a tuple or keyword
-            arguments as a dict passed to the activation function.
+        :param action_per_branch: number of discrete choices per dimension.
+        :param common_hidden_sizes: widths of the shared hidden layers.
+        :param value_hidden_sizes: widths of the hidden layers in the state-value head.
+        :param action_hidden_sizes: widths of the hidden layers in each advantage head.
+        :param norm_layer: normalization class to apply before each hidden activation.
+        :param norm_args: extra constructor arguments for ``norm_layer`` (tuple or dict).
+        :param activation: activation class for the hidden layers.
+        :param act_args: constructor arguments for ``activation`` (tuple or dict).
         """
         super().__init__()
         common_hidden_sizes = common_hidden_sizes or []
@@ -745,12 +735,13 @@ class AbstractDiscreteActor(Actor, ABC):
 class RandomActor(AbstractContinuousActorProbabilistic, AbstractDiscreteActor):
     """An actor that returns random actions.
 
-    For continuous action spaces, forward returns a batch of random actions sampled from the action space.
-    For discrete action spaces, forward returns a batch of n-dimensional arrays corresponding to the
-    uniform distribution over the n possible actions (same interface as in :class:`~.net.discrete.Actor`).
+    For continuous spaces, ``forward`` samples actions from the action space.
+    For discrete spaces, it returns uniform action probabilities in the same format
+    as :class:`~tianshou.utils.net.discrete.DiscreteActor` with ``softmax_output=True``.
     """
 
     def __init__(self, action_space: spaces.Box | spaces.Discrete) -> None:
+        """:param action_space: continuous or discrete action space to sample from."""
         if isinstance(action_space, spaces.Discrete):
             output_dim = action_space.n
         else:
