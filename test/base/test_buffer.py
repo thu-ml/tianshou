@@ -1,7 +1,7 @@
 import os
 import pickle
 import tempfile
-from typing import cast
+from typing import Any, cast
 
 import h5py
 import numpy as np
@@ -1594,14 +1594,10 @@ def test_get_vector_replay_buffer_indices(
         buffer.get_buffer_indices(6, 3)
 
 
-def _prioritized_buffer(
-    total_size: int, buffer_num: int, *, weight_norm: bool = True
-) -> PrioritizedReplayBuffer:
+def _prioritized_buffer(total_size: int, buffer_num: int, **kwargs: Any) -> PrioritizedReplayBuffer:
     if buffer_num == 1:
-        return PrioritizedReplayBuffer(total_size, alpha=0.5, beta=0.5, weight_norm=weight_norm)
-    return PrioritizedVectorReplayBuffer(
-        total_size, buffer_num, alpha=0.5, beta=0.5, weight_norm=weight_norm
-    )
+        return PrioritizedReplayBuffer(total_size, alpha=0.5, beta=0.5, **kwargs)
+    return PrioritizedVectorReplayBuffer(total_size, buffer_num, alpha=0.5, beta=0.5, **kwargs)
 
 
 @pytest.mark.parametrize("buffer_num", [1, 3])
@@ -1682,32 +1678,36 @@ def test_prioritized_weights(
     assert buffer.get_weight(1) == pytest.approx(1.0)
 
 
-@pytest.mark.parametrize("buffer_num", [1, 3])
-def test_prioritized_sample_avail(buffer_num: int) -> None:
-    buffer: PrioritizedReplayBuffer
-    if buffer_num == 1:
-        buffer = PrioritizedReplayBuffer(8, alpha=0.5, beta=0.5, stack_num=3, sample_avail=True)
-    else:
-        buffer = PrioritizedVectorReplayBuffer(
-            8 * buffer_num, buffer_num, alpha=0.5, beta=0.5, stack_num=3, sample_avail=True
-        )
-    # Each child holds one episode of 6 steps, so only the last 4 have 2 predecessors.
-    for step in range(6):
-        batch = Batch(
-            obs=step,
-            act=0,
-            rew=0.0,
-            terminated=step == 5,
-            truncated=False,
-            obs_next=step + 1,
-        )
-        buffer.add(Batch.stack([batch] * buffer_num), buffer_ids=np.arange(buffer_num))
-    available = buffer.sample_indices(0)
-    assert len(available) == 4 * buffer_num
-    # Give the transitions without a full frame stack the largest priority.
-    unavailable = np.setdiff1d(np.arange(buffer.maxsize), available)
-    buffer.update_weight(unavailable, np.full(len(unavailable), 100.0))
+@pytest.mark.parametrize(("buffer_num", "size"), [(1, 4), (2, 6)])
+def test_prioritized_sample_avail(
+    buffer_num: int,
+    size: int,
+    dummy_rollout_batch: RolloutBatchProtocol,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    buffer = _prioritized_buffer(
+        size, buffer_num, stack_num=3, sample_avail=True, weight_norm=False
+    )
+    rows = Batch.stack([dummy_rollout_batch] * buffer_num)
+    ids = np.arange(buffer_num)
+    buffer.add(rows, buffer_ids=ids)
+    assert buffer.sample_indices(0).size == 0
+    with pytest.raises(ValueError):
+        buffer.sample_indices(1)
+    for _ in range(size // buffer_num - 1):
+        buffer.add(rows, buffer_ids=ids)
 
-    sampled = buffer.sample_indices(256)
-    assert len(sampled) == 256
-    assert set(sampled.tolist()) <= set(available.tolist())
+    # Only these two rows have a full stack. Their sampling probabilities are 0.2 and 0.8.
+    high = size - 1
+    buffer.update_weight(np.array([2, high]), np.array([0.25, 4.0]))
+    monkeypatch.setattr(np.random, "rand", lambda size: np.array([0.3, 0.1])[:size])
+    np.testing.assert_array_equal(buffer.sample_indices(2), [high, 2])
+    sampled, indices = buffer.sample(1)
+    assert indices.item() == high
+    assert sampled.weight.item() == pytest.approx(0.5)
+
+    # Overwriting row 0 leaves row 2 in storage but removes its oldest frame.
+    buffer.add(rows[:1], buffer_ids=[0])
+    assert buffer.get_weight(high) == pytest.approx(1.0)
+    sampled, _ = buffer.sample(1)
+    assert sampled.weight.item() == pytest.approx(1.0)

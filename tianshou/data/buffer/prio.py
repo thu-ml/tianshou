@@ -12,6 +12,10 @@ from tianshou.data.types import PrioBatchProtocol, RolloutBatchProtocol
 class PrioritizedReplayBuffer(ReplayBuffer):
     """Implementation of Prioritized Experience Replay. arXiv:1511.05952.
 
+    With ``sample_avail=True`` and ``stack_num > 1``, only transitions with a complete
+    frame stack contribute to the sampling distribution and its minimum priority.
+    Requesting a positive batch size raises ``ValueError`` if none are available.
+
     :param alpha: the prioritization exponent.
     :param beta: the importance sample soft coefficient.
     :param weight_norm: whether to normalize returned weights with the maximum
@@ -75,20 +79,33 @@ class PrioritizedReplayBuffer(ReplayBuffer):
         self.init_weight(ptr)
         return ptr, ep_rew, ep_len, ep_idx
 
+    def _available_priorities(self) -> tuple[np.ndarray, np.ndarray]:
+        indices = self.sample_indices(0)
+        priorities = np.asarray(self.weight[indices])
+        positive = priorities > 0
+        if not positive.all():
+            return indices[positive], priorities[positive]
+        return indices, priorities
+
+    def _sample_available(self, batch_size: int) -> tuple[np.ndarray, float]:
+        """Draw indices and find the population minimum in the same frame-stack scan."""
+        available, priorities = self._available_priorities()
+        if not available.size:
+            raise ValueError("No transition with a complete frame stack has positive priority.")
+        cumulative = np.cumsum(priorities)
+        scalar = np.random.rand(batch_size) * cumulative[-1]
+        position = np.searchsorted(cumulative, scalar, side="right")
+        return available.take(position, mode="clip"), priorities.min()
+
     def sample_indices(self, batch_size: int | None) -> np.ndarray:
-        if batch_size is not None and batch_size > 0 and len(self) > 0:
-            if self.stack_num > 1 and self._sample_avail:
-                # Only indices with a full frame stack may be sampled, weighted by priority.
-                available = super().sample_indices(0)
-                if len(available) == 0:
-                    return super().sample_indices(batch_size)
-                cumulative = np.cumsum(self.weight[available])
-                scalar = np.random.rand(batch_size) * cumulative[-1]
-                position = np.searchsorted(cumulative, scalar, side="right")
-                return available[np.minimum(position, len(available) - 1)]
-            scalar = np.random.rand(batch_size) * self.weight.reduce()
-            return self.weight.get_prefix_sum_idx(scalar)  # type: ignore
-        return super().sample_indices(batch_size)
+        if batch_size is None or batch_size <= 0:
+            return super().sample_indices(batch_size) if len(self) else self._indices[:0]
+        if self.stack_num > 1 and self._sample_avail:
+            return self._sample_available(batch_size)[0]
+        if not len(self):
+            raise ValueError("Cannot sample from an empty replay buffer.")
+        scalar = np.random.rand(batch_size) * self.weight.reduce()
+        return cast(np.ndarray, self.weight.get_prefix_sum_idx(scalar))
 
     def get_weight(self, index: int | np.ndarray) -> float | np.ndarray:
         """Get the importance sampling weight.
@@ -97,8 +114,18 @@ class PrioritizedReplayBuffer(ReplayBuffer):
         the sampling process (some transition tuples are sampled more often so their
         losses are weighted less).
         """
-        # Both values are sampling priorities (p ** alpha). Empty leaves have zero mass.
-        return (self.weight[index] / self.weight.min_positive()) ** (-self._beta)
+        if self.stack_num > 1 and self._sample_avail:
+            _, priorities = self._available_priorities()
+            if not priorities.size:
+                # The collector can read a short episode before any stack is complete.
+                return np.ones_like(self.weight[index])
+            minimum = priorities.min()
+        else:
+            minimum = self.weight.min_positive()
+        return self._importance_weight(index, minimum)
+
+    def _importance_weight(self, index: int | np.ndarray, minimum: float) -> float | np.ndarray:
+        return (self.weight[index] / minimum) ** (-self._beta)
 
     def update_weight(self, index: np.ndarray, new_weight: np.ndarray | torch.Tensor) -> None:
         """Update priority weight by index in this buffer.
@@ -121,13 +148,19 @@ class PrioritizedReplayBuffer(ReplayBuffer):
             )
         else:
             indices = cast(np.ndarray, index)
+        return self._weighted_batch(indices, self.get_weight(indices))
+
+    def _weighted_batch(self, indices: np.ndarray, weight: float | np.ndarray) -> PrioBatchProtocol:
         batch = super().__getitem__(indices)
-        weight = self.get_weight(indices)
         # ref: https://github.com/Kaixhin/Rainbow/blob/master/memory.py L154
-        batch.weight = weight / np.max(weight) if self._weight_norm else weight
+        batch.weight = weight / np.max(weight) if self._weight_norm and np.size(weight) else weight
         return cast(PrioBatchProtocol, batch)
 
     def sample(self, batch_size: int | None) -> tuple[PrioBatchProtocol, np.ndarray]:
+        if self.stack_num > 1 and self._sample_avail and batch_size is not None and batch_size > 0:
+            indices, minimum = self._sample_available(batch_size)
+            weight = self._importance_weight(indices, minimum)
+            return self._weighted_batch(indices, weight), indices
         return cast(tuple[PrioBatchProtocol, np.ndarray], super().sample(batch_size=batch_size))
 
     def set_beta(self, beta: float) -> None:
