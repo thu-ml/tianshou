@@ -72,7 +72,7 @@ class MoveToRightEnv(gym.Env):
                 },
             )
         elif array_state:
-            self.observation_space = Box(shape=(4, 84, 84), low=0, high=255)
+            self.observation_space = Box(shape=(4, 84, 84), low=0, high=255, dtype=np.uint8)
         else:
             self.observation_space = Box(shape=(1,), low=0, high=size - 1)
         if multidiscrete_action:
@@ -123,7 +123,7 @@ class MoveToRightEnv(gym.Env):
                 },
             }
         if self.array_state:
-            img = np.zeros([4, 84, 84], int)
+            img = np.zeros((4, 84, 84), dtype=np.uint8)
             img[3, np.arange(84), np.arange(84)] = self.index
             img[2, np.arange(84)] = self.index
             img[1, :, np.arange(84)] = self.index

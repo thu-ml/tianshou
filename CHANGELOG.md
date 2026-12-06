@@ -6,6 +6,11 @@
   This also prevents NaN returns when all terminal quantiles are `-inf`.
   `IQN` and `FQF` now prefer legal actions even when their scores tie the mask's fill value.
 
+## Documentation
+
+* The network API reference now matches the constructor signatures and explains how
+  `MLP`, `Net` and `BranchingNet` apply normalization and activation to hidden layers.
+
 # Release 2.1.0 (2026-12-03)
 
 ## Upgrading from 2.0.x
