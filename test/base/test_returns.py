@@ -1,6 +1,7 @@
 from typing import cast
 
 import numpy as np
+import pytest
 import torch
 
 from tianshou.algorithm import Algorithm
@@ -166,6 +167,34 @@ def target_q_fn(buffer: ReplayBuffer, indices: np.ndarray) -> torch.Tensor:
 
 def target_q_fn_multidim(buffer: ReplayBuffer, indices: np.ndarray) -> torch.Tensor:
     return target_q_fn(buffer, indices).unsqueeze(1).repeat(1, 51)
+
+
+@pytest.mark.parametrize("gamma", [0.5, np.float16(0.5)])
+def test_float16_returns(gamma: float) -> None:
+    # One terminal step followed by two steps ending in a time limit.
+    terminated = np.array([True, False, False])
+    truncated = np.array([False, False, True])
+    buf = ReplayBuffer.from_data(
+        obs=np.arange(3),
+        act=np.zeros(3, dtype=int),
+        rew=np.array([1, 2, 4], dtype=np.float16),
+        terminated=terminated,
+        truncated=truncated,
+        done=terminated | truncated,
+        obs_next=np.arange(1, 4),
+    )
+    batch, indices = buf.sample(0)
+    next_values = torch.tensor([[torch.inf], [4], [8]], dtype=torch.float16)
+    result = Algorithm.compute_nstep_return(
+        batch, buf, indices, lambda _, i: next_values[torch.from_numpy(i)], gamma=gamma, n_step=2
+    )
+    torch.testing.assert_close(result.returns, torch.tensor([[1], [6], [8]], dtype=torch.float16))
+
+    returns, advantages = Algorithm.compute_episodic_return(
+        batch, buf, indices, v_s_=next_values, v_s=batch.rew, gamma=gamma, gae_lambda=0.5
+    )
+    np.testing.assert_array_equal(returns, [1, 5, 8])
+    np.testing.assert_array_equal(advantages, [0, 3, 4])
 
 
 def compute_nstep_return_base(

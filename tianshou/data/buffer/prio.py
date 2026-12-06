@@ -4,13 +4,18 @@ from typing import Any, cast
 import numpy as np
 import torch
 
-from tianshou.data import ReplayBuffer, SegmentTree, to_numpy
+from tianshou.data import ReplayBuffer, SegmentTree
 from tianshou.data.batch import IndexType
 from tianshou.data.types import PrioBatchProtocol, RolloutBatchProtocol
+from tianshou.data.utils.converter import _to_numba_array
 
 
 class PrioritizedReplayBuffer(ReplayBuffer):
     """Implementation of Prioritized Experience Replay. arXiv:1511.05952.
+
+    With ``sample_avail=True`` and ``stack_num > 1``, only transitions with a complete
+    frame stack contribute to the sampling distribution and its minimum priority.
+    Requesting a positive batch size raises ``ValueError`` if none are available.
 
     :param alpha: the prioritization exponent.
     :param beta: the importance sample soft coefficient.
@@ -75,11 +80,33 @@ class PrioritizedReplayBuffer(ReplayBuffer):
         self.init_weight(ptr)
         return ptr, ep_rew, ep_len, ep_idx
 
+    def _available_priorities(self) -> tuple[np.ndarray, np.ndarray]:
+        indices = self.sample_indices(0)
+        priorities = np.asarray(self.weight[indices])
+        positive = priorities > 0
+        if not positive.all():
+            return indices[positive], priorities[positive]
+        return indices, priorities
+
+    def _sample_available(self, batch_size: int) -> tuple[np.ndarray, float]:
+        """Draw indices and find the population minimum in the same frame-stack scan."""
+        available, priorities = self._available_priorities()
+        if not available.size:
+            raise ValueError("No transition with a complete frame stack has positive priority.")
+        cumulative = np.cumsum(priorities)
+        scalar = np.random.rand(batch_size) * cumulative[-1]
+        position = np.searchsorted(cumulative, scalar, side="right")
+        return available.take(position, mode="clip"), priorities.min()
+
     def sample_indices(self, batch_size: int | None) -> np.ndarray:
-        if batch_size is not None and batch_size > 0 and len(self) > 0:
-            scalar = np.random.rand(batch_size) * self.weight.reduce()
-            return self.weight.get_prefix_sum_idx(scalar)  # type: ignore
-        return super().sample_indices(batch_size)
+        if batch_size is None or batch_size <= 0:
+            return super().sample_indices(batch_size) if len(self) else self._indices[:0]
+        if self.stack_num > 1 and self._sample_avail:
+            return self._sample_available(batch_size)[0]
+        if not len(self):
+            raise ValueError("Cannot sample from an empty replay buffer.")
+        scalar = np.random.rand(batch_size) * self.weight.reduce()
+        return cast(np.ndarray, self.weight.get_prefix_sum_idx(scalar))
 
     def get_weight(self, index: int | np.ndarray) -> float | np.ndarray:
         """Get the importance sampling weight.
@@ -88,16 +115,28 @@ class PrioritizedReplayBuffer(ReplayBuffer):
         the sampling process (some transition tuples are sampled more often so their
         losses are weighted less).
         """
-        # Both values are sampling priorities (p ** alpha). Empty leaves have zero mass.
-        return (self.weight[index] / self.weight.min_positive()) ** (-self._beta)
+        if self.stack_num > 1 and self._sample_avail:
+            _, priorities = self._available_priorities()
+            if not priorities.size:
+                # The collector can read a short episode before any stack is complete.
+                return np.ones_like(self.weight[index])
+            minimum = priorities.min()
+        else:
+            minimum = self.weight.min_positive()
+        return self._importance_weight(index, minimum)
+
+    def _importance_weight(self, index: int | np.ndarray, minimum: float) -> float | np.ndarray:
+        return (self.weight[index] / minimum) ** (-self._beta)
 
     def update_weight(self, index: np.ndarray, new_weight: np.ndarray | torch.Tensor) -> None:
-        """Update priority weight by index in this buffer.
+        """Update sampling priorities from TD errors.
 
-        :param np.ndarray index: index you want to update weight.
-        :param np.ndarray new_weight: new priority weight you want to update.
+        :param index: indices of the transitions to update.
+        :param new_weight: TD errors as a NumPy array or PyTorch tensor. ``float16``
+            inputs are promoted to ``float32`` before computing priorities.
         """
-        weight = np.abs(to_numpy(new_weight)) + self.__eps
+        # Promoting only at the tree write would let the power overflow in float16.
+        weight = np.abs(_to_numba_array(new_weight)) + self.__eps
         self.weight[index] = weight**self._alpha
         self._max_prio = max(self._max_prio, weight.max())
 
@@ -112,13 +151,25 @@ class PrioritizedReplayBuffer(ReplayBuffer):
             )
         else:
             indices = cast(np.ndarray, index)
+        return self._weighted_batch(indices)
+
+    def _weighted_batch(
+        self, indices: np.ndarray, minimum: float | None = None
+    ) -> PrioBatchProtocol:
         batch = super().__getitem__(indices)
-        weight = self.get_weight(indices)
+        weight = (
+            self.get_weight(indices)
+            if minimum is None
+            else self._importance_weight(indices, minimum)
+        )
         # ref: https://github.com/Kaixhin/Rainbow/blob/master/memory.py L154
-        batch.weight = weight / np.max(weight) if self._weight_norm else weight
+        batch.weight = weight / np.max(weight) if self._weight_norm and np.size(weight) else weight
         return cast(PrioBatchProtocol, batch)
 
     def sample(self, batch_size: int | None) -> tuple[PrioBatchProtocol, np.ndarray]:
+        if self.stack_num > 1 and self._sample_avail and batch_size is not None and batch_size > 0:
+            indices, minimum = self._sample_available(batch_size)
+            return self._weighted_batch(indices, minimum), indices
         return cast(tuple[PrioBatchProtocol, np.ndarray], super().sample(batch_size=batch_size))
 
     def set_beta(self, beta: float) -> None:
