@@ -7,7 +7,7 @@ import torch
 from torch.utils.tensorboard import SummaryWriter
 
 from tianshou.algorithm import PSRL
-from tianshou.algorithm.modelbased.psrl import PSRLPolicy
+from tianshou.algorithm.modelbased.psrl import PSRLModel, PSRLPolicy
 from tianshou.data import Collector, CollectStats, VectorReplayBuffer
 from tianshou.trainer import OnPolicyTrainerParams
 from tianshou.utils import LazyLogger, TensorboardLogger, WandbLogger
@@ -131,3 +131,30 @@ def test_psrl(args: argparse.Namespace = get_args()) -> None:
         )
     )
     assert result.best_reward >= args.reward_threshold
+
+
+@pytest.mark.parametrize("rew_mean_prior", [0.0, 1.0])
+def test_psrl_reward_posterior(rew_mean_prior: float) -> None:
+    """Untried state-action pairs keep the reward prior; observed ones get a finite std."""
+    n_state, n_action = 2, 2
+    model = PSRLModel(
+        trans_count_prior=np.ones((n_state, n_action, n_state)),
+        rew_mean_prior=np.full((n_state, n_action), rew_mean_prior),
+        rew_std_prior=np.ones((n_state, n_action)),
+        gamma=0.9,
+        epsilon=0.01,
+    )
+    # A single transition from state 0 with action 0 and reward 0.
+    trans_count = np.zeros((n_state, n_action, n_state))
+    trans_count[0, 0, 1] = 1
+    rew_count = np.zeros((n_state, n_action))
+    rew_count[0, 0] = 1
+    model.observe(trans_count, np.zeros_like(rew_count), np.zeros_like(rew_count), rew_count)
+
+    assert np.isfinite(model.rew_std).all()
+    assert 0.0 < model.rew_std[0, 0] < 1.0
+    untried = rew_count == 0
+    np.testing.assert_array_equal(model.rew_std[untried], 1.0)
+    np.testing.assert_allclose(model.rew_mean[untried], rew_mean_prior)
+    # A NaN reward made value iteration loop forever.
+    model.solve_policy()

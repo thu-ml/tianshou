@@ -52,7 +52,9 @@ class PSRLModel:
         self.n_state, self.n_action = rew_mean_prior.shape
         self.rew_mean = rew_mean_prior
         self.rew_std = rew_std_prior
-        self.rew_square_sum = np.zeros_like(rew_mean_prior)
+        # The prior enters the mean as `epsilon` observations of `rew_mean_prior`,
+        # so it enters the sum of squares the same way.
+        self.rew_square_sum = epsilon * rew_mean_prior**2
         self.rew_std_prior = rew_std_prior
         self.gamma = gamma
         self.rew_count = np.full(rew_mean_prior.shape, epsilon)  # no weight
@@ -75,7 +77,8 @@ class PSRLModel:
         reward for a given state-action pair, we use the mean value of our
         observations instead of the prior mean as the posterior mean. The
         standard deviations are in inverse proportion to the number of the
-        corresponding observations.
+        corresponding observations. Pairs without observed rewards keep
+        the prior.
 
         :param trans_count: the number of observations, with shape
             (n_state, n_action, n_state).
@@ -91,10 +94,13 @@ class PSRLModel:
         sum_count = self.rew_count + rew_count
         self.rew_mean = (self.rew_mean * self.rew_count + rew_sum) / sum_count
         self.rew_square_sum += rew_square_sum
-        raw_std2 = self.rew_square_sum / sum_count - self.rew_mean**2
-        self.rew_std = np.sqrt(
+        # Clip rounding errors, which can make the variance slightly negative.
+        raw_std2 = np.maximum(self.rew_square_sum / sum_count - self.rew_mean**2, 0.0)
+        posterior_std = np.sqrt(
             1 / (sum_count / (raw_std2 + self.__eps) + 1 / self.rew_std_prior**2),
         )
+        # Pairs without observed rewards keep the prior.
+        self.rew_std = np.where(sum_count > self.eps, posterior_std, self.rew_std_prior)
         self.rew_count = sum_count
 
     def sample_trans_prob(self) -> np.ndarray:

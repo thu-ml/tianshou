@@ -16,6 +16,10 @@
 * `QRDQN`, `IQN`, `FQF` and `DiscreteCQL` skip bootstrapping when no next action is legal.
   This also prevents NaN returns when all terminal quantiles are `-inf`.
   `IQN` and `FQF` now prefer legal actions even when their scores tie the mask's fill value.
+* `PSRL` keeps the reward prior for state-action pairs without observed rewards. With
+  `rew_mean_prior=0`, their reward standard deviation used to drop from a prior of 1 to
+  0.0035 after the first update (with the default `epsilon`). A nonzero `rew_mean_prior`
+  no longer makes the standard deviation NaN, which made value iteration loop forever.
 
 ## Documentation
 
