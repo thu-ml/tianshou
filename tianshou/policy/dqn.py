@@ -32,19 +32,32 @@ class DQNPolicy(NStepPolicy):
         discount_factor: float = 0.99,
         is_double: bool = True,
         eps: float = 0.1,
+        tau: float | None = None,
+        target_update_freq: int | None = None,
+        clip_loss_grad: bool = False,
         optim: OptimizerFactory = Adam,
         **opts: Unpack[NStepArgs],
     ) -> None:
         super().__init__(gamma=discount_factor, **opts)
-        self.model, self.model_old, self.optim = (
-            model,
-            frozen(model),
-            optim(model.parameters()),
-        )
-        self.is_double, self.eps = is_double, eps
+        if target_update_freq is not None:
+            if type(target_update_freq) is not int or target_update_freq < 0 or tau is not None:
+                raise ValueError("use either tau or a nonnegative target_update_freq")
+            tau = 1.0
+        self.tau = 0.05 if tau is None else tau
+        if not 0 <= self.tau <= 1:
+            raise ValueError("tau must be in [0, 1]")
+        self.target_update_freq = 1 if target_update_freq is None else target_update_freq
+        self.updates = 0
+        self.model = model
+        self.model_old = frozen(model) if self.target_update_freq else model
+        self.optim = optim(model.parameters())
+        self.is_double, self.clip_loss_grad = is_double, clip_loss_grad
+        self.set_eps(eps)
 
     def set_eps(self, eps: float) -> None:
         """Set the probability of choosing a random legal action during training."""
+        if not 0 <= eps <= 1:
+            raise ValueError("eps must be in [0, 1]")
         self.eps = eps
 
     def scores(
@@ -79,6 +92,8 @@ class DQNPolicy(NStepPolicy):
         return self.td_loss(masked(q, current), chosen, error), error
 
     def td_loss(self, q: Tensor, chosen: Tensor, error: Tensor) -> Tensor:
+        if self.clip_loss_grad:
+            return F.smooth_l1_loss(error, torch.zeros_like(error), reduction="none")
         return error.square()
 
     def learn(
@@ -86,13 +101,17 @@ class DQNPolicy(NStepPolicy):
     ) -> tuple[dict[str, float], Tensor]:
         loss, error = self.objective(x, batch["act"].long(), returns, mask(batch.get("info", {})))
         value = optimize(self.optim, weighted(loss, batch))
-        soft_update(self.model_old, self.model, 0.05)
+        self.updates += 1
+        if self.target_update_freq and self.updates % self.target_update_freq == 0:
+            soft_update(self.model_old, self.model, self.tau)
         return {"q": value}, error
 
 
 class _QFields(NStepFields, total=False):
     discount_factor: float
     is_double: bool
+    tau: float | None
+    target_update_freq: int | None
 
 
 class _DQNArgs(_QFields, total=False, closed=True):
@@ -178,6 +197,8 @@ class Quantiles(TypedDict):
 class QRDQNPolicy(DQNPolicy):
     def __init__(self, model: nn.Module, num_quantiles: int = 16, **opts: Unpack[_DQNArgs]) -> None:
         super().__init__(model, **opts)
+        if type(num_quantiles) is not int or num_quantiles < 1:
+            raise ValueError("num_quantiles must be a positive integer")
         self.num_quantiles = num_quantiles
 
     def distribution(
@@ -203,6 +224,11 @@ class QRDQNPolicy(DQNPolicy):
             v = index(old["q"], self.greedy(y, valid))
             target = bootstrap(returns.reward[:, None], returns.discount[:, None], v)
         out, _ = self.distribution(self.model, x)
+        return self.quantile_loss(out, a, target, current)
+
+    def quantile_loss(
+        self, out: Quantiles, a: Tensor, target: Tensor, current: Tensor | None
+    ) -> tuple[Tensor, Tensor]:
         pred = index(out["q"], a)
         diff = target[:, None, :] - pred[:, :, None]
         huber = F.smooth_l1_loss(diff, torch.zeros_like(diff), reduction="none")

@@ -37,6 +37,7 @@ def relabel(
     batch: Batch,
     path: Batch,
     evaluate: GoalReward,
+    ratio: float,
 ) -> None:
     # Reservoir sampling gives one future per origin without padding episodes.
     future = ids.copy()
@@ -49,18 +50,22 @@ def relabel(
         n += 1
     achieved = buffer.read(future, ("obs_next",))["obs_next"]["achieved_goal"]
     goal = batch["obs"]["desired_goal"].copy()
-    replace = np.random.rand(len(ids)) < 0.8
+    replace = np.random.rand(len(ids)) < ratio
     goal[replace] = achieved[replace]
     for key in ("obs", "obs_next"):
         batch[key]["desired_goal"] = goal
         path[key]["desired_goal"] = goal[positions]
-    path["rew"], path["terminated"] = evaluate(path)
+    changed = replace[positions]
+    reward, terminated = evaluate(path)
+    path["rew"] = np.where(changed, reward, path["rew"])
+    path["terminated"] = np.where(changed, terminated, path["terminated"])
 
 
 # Subclasses forward these keywords. Only the constructor below supplies defaults.
 class NStepFields(TypedDict, total=False):
     estimation_step: int
     her: GoalReward | None
+    her_ratio: float
     icm: IntrinsicCuriosityModule | None
 
 
@@ -74,13 +79,17 @@ class NStepPolicy(BasePolicy):
         gamma: float = 0.99,
         estimation_step: int = 3,
         her: GoalReward | None = None,
+        her_ratio: float = 0.8,
         icm: IntrinsicCuriosityModule | None = None,
     ) -> None:
         super().__init__()
         if type(estimation_step) is not int or estimation_step < 1 or not 0 <= gamma <= 1:
             raise ValueError("invalid return settings")
+        if not 0 <= her_ratio <= 1:
+            raise ValueError("her_ratio must be in [0, 1]")
         self.gamma, self.n_step = gamma, estimation_step
-        self.her, self.icm = her, icm
+        self.her = her if her_ratio else None
+        self.her_ratio, self.icm = her_ratio, icm
 
     def compute_nstep_return(
         self, buffer: ReplayBuffer, batch: Batch
@@ -97,7 +106,7 @@ class NStepPolicy(BasePolicy):
         fields = None if self.her or self.icm else ("rew", "terminated")
         path = buffer.read(links[t, col], fields)
         if self.her:
-            relabel(buffer, ids, col, batch, path, self.her)
+            relabel(buffer, ids, col, batch, path, self.her, self.her_ratio)
         stop = np.full(len(ids), self.n_step, np.intp)
         done = path["terminated"]
         np.minimum.at(stop, col[done], t[done])

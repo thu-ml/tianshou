@@ -1,5 +1,6 @@
 """Segmented advantages, policy gradients and adversarial imitation."""
 
+import math
 from collections.abc import Callable
 from typing import Unpack
 
@@ -21,7 +22,8 @@ from .base import BasePolicy, _forward, mask, masked, split_state, states
 
 def gae(batch: Batch, value: Tensor, tail: Tensor, gamma: float, gae_lambda: float) -> Tensor:
     tail = tail.masked_fill(torch.as_tensor(batch["terminated"], device=value.device), 0)
-    td = torch.as_tensor(batch["rew"], device=value.device) + gamma * tail - value
+    reward = torch.as_tensor(batch["rew"], device=value.device, dtype=value.dtype)
+    td = reward + gamma * tail - value
     out = td if td.requires_grad or td.dtype == torch.bfloat16 else td.cpu().numpy()
     decay = gamma * gae_lambda
     for i in reversed(range(len(td) - 1)):
@@ -32,6 +34,10 @@ def gae(batch: Batch, value: Tensor, tail: Tensor, gamma: float, gae_lambda: flo
 
 class PGPolicy(BasePolicy):
     save_state = True
+    save_behavior = False
+    return_mean: Tensor
+    return_var: Tensor
+    return_count: Tensor
 
     def __init__(
         self,
@@ -41,15 +47,31 @@ class PGPolicy(BasePolicy):
         continuous: bool = False,
         discount_factor: float = 0.99,
         gae_lambda: float = 0.95,
+        vf_coef: float = 0.5,
+        ent_coef: float = 0.01,
+        max_grad_norm: float | None = None,
+        reward_normalization: bool = False,
         icm: IntrinsicCuriosityModule | None = None,
         optim: OptimizerFactory = Adam,
     ) -> None:
         super().__init__()
         if not 0 <= discount_factor <= 1 or not 0 <= gae_lambda <= 1:
             raise ValueError("invalid discount or GAE parameter")
+        if not (0 <= vf_coef < math.inf and 0 <= ent_coef < math.inf):
+            raise ValueError("invalid value or entropy coefficient")
+        if max_grad_norm is not None and not 0 < max_grad_norm < math.inf:
+            raise ValueError("expected a positive max_grad_norm")
         self.actor, self.critic = actor, critic
         self.continuous, self.gamma = continuous, discount_factor
         self.gae_lambda = gae_lambda
+        self.vf_coef, self.ent_coef, self.max_grad_norm = vf_coef, ent_coef, max_grad_norm
+        self.reward_normalization = reward_normalization
+        if reward_normalization:
+            self.register_buffer("return_mean", torch.zeros((), device=self.device))
+            self.register_buffer("return_var", torch.ones((), device=self.device))
+            self.register_buffer(
+                "return_count", torch.zeros((), device=self.device, dtype=torch.float64)
+            )
         self.optim = optim(self.parameters())
         self.icm = icm
 
@@ -77,10 +99,22 @@ class PGPolicy(BasePolicy):
             return Independent(Normal(mu, log_std.clamp(-5, 2).exp()), 1)
         return Categorical(logits=masked(params, valid))
 
-    def act(self, obs: Input, state: State, valid: Tensor | None) -> tuple[Tensor, State]:
-        dist, _, state = self.evaluate(obs, state, valid)
+    def act(
+        self, obs: Input, state: State, valid: Tensor | None
+    ) -> tuple[Tensor, State] | tuple[Tensor, State, Batch]:
+        dist, value, state = self.evaluate(obs, state, valid)
         a = dist.sample() if self.training else dist.mode
-        return (a.tanh() if self.continuous else a), state
+        if self.continuous:
+            a = a.tanh()
+        if self.save_behavior:
+            assert value is not None
+            logp = self.likelihood(dist, {"act": a})
+            return (
+                a,
+                state,
+                {"logp": logp.detach().cpu().numpy(), "value_old": value.detach().cpu().numpy()},
+            )
+        return a, state
 
     def likelihood(self, dist: Distribution, batch: Batch) -> Tensor:
         a = torch.as_tensor(batch["act"])
@@ -92,6 +126,36 @@ class PGPolicy(BasePolicy):
     def prepare(self, batch: Batch, x: tuple[Input, State]) -> dict[str, float]:
         return {} if self.icm is None else {"icm": self.icm.augment(batch)}
 
+    @torch.no_grad()
+    def compute_returns(self, batch: Batch, value: Tensor | None, state: State) -> Tensor:
+        device = self.device
+        has_value = value is not None
+        if value is None:
+            value = tail = torch.zeros(len(batch["act"]), device=device)
+            gae_lambda = 1.0
+        else:
+            tail = self.value(features(batch["obs_next"], device), state)
+            gae_lambda = self.gae_lambda
+        if self.reward_normalization:
+            scale = self.return_var.clamp_min(1e-8).sqrt()
+            value, tail = value * scale, tail * scale
+        adv = gae(batch, value, tail, self.gamma, gae_lambda)
+        raw = adv + value
+        if self.reward_normalization and not has_value:
+            adv = (raw - self.return_mean) / scale
+        batch["adv"] = adv
+        batch["returns"] = raw / scale if self.reward_normalization else raw
+        return raw
+
+    @torch.no_grad()
+    def update_return_stats(self, returns: Tensor) -> None:
+        var, mean = torch.var_mean(returns, correction=0)
+        self.return_count.add_(len(returns))
+        fraction = (len(returns) / self.return_count).to(self.return_mean)
+        delta = mean - self.return_mean
+        self.return_var.lerp_(var, fraction).add_(delta.square() * fraction * (1 - fraction))
+        self.return_mean.add_(delta * fraction)
+
     def update(self, batch: Batch, *, buffer: ReplayBuffer) -> dict[str, float]:
         device = self.device
         x = self.inputs(buffer, batch)
@@ -99,23 +163,32 @@ class PGPolicy(BasePolicy):
         extra = self.prepare(batch, x)
         batch["act"] = torch.as_tensor(batch["act"], device=device)
         with torch.no_grad():
-            old, v, state = self.evaluate(*x, mask(batch["info"]))
-            batch["logp"] = self.likelihood(old, batch)
-            if v is None:
-                v = tail = torch.zeros(len(batch["act"]), device=device)
-                gae_lambda = 1.0
+            old = v = state = None
+            saved = self.save_behavior and "logp" in batch and "value_old" in batch
+            if not saved or x[1] is not None:
+                old, v, state = self.evaluate(*x, mask(batch["info"]))
+            if self.save_behavior and "logp" in batch:
+                batch["logp"] = torch.as_tensor(batch["logp"], device=device)
             else:
-                tail = self.value(features(batch["obs_next"], device), state)
-                gae_lambda = self.gae_lambda
-            adv = gae(batch, v, tail, self.gamma, gae_lambda)
-            batch["adv"], batch["returns"] = adv, adv + v
-        return self.learn(buffer, batch, old, x) | extra
+                assert old is not None
+                batch["logp"] = self.likelihood(old, batch)
+            if self.save_behavior:
+                v = torch.as_tensor(batch.get("value_old", v), device=device)
+                batch["value_old"] = v
+            raw = self.compute_returns(batch, v, state)
+        metrics = self.learn(buffer, batch, old, x)
+        if self.reward_normalization:
+            self.update_return_stats(raw)
+        return metrics | extra
 
     def loss(self, batch: Batch, logp: Tensor) -> Tensor:
         return -(batch["adv"] * logp).mean()
 
+    def value_loss(self, batch: Batch, value: Tensor) -> Tensor:
+        return F.mse_loss(value, batch["returns"])
+
     def learn(
-        self, buffer: ReplayBuffer, batch: Batch, old: Distribution, x: tuple[Input, State]
+        self, buffer: ReplayBuffer, batch: Batch, old: Distribution | None, x: tuple[Input, State]
     ) -> dict[str, float]:
         return {"policy": self.update_minibatch(batch, x)}
 
@@ -123,9 +196,10 @@ class PGPolicy(BasePolicy):
         dist, value, _ = self.evaluate(*x, mask(batch["info"]))
         loss = self.loss(batch, self.likelihood(dist, batch))
         if value is not None:
-            mse = F.mse_loss(value, batch["returns"])
-            loss += 0.5 * mse - 0.01 * dist.entropy().mean()
-        return optimize(self.optim, loss)
+            loss += (
+                self.vf_coef * self.value_loss(batch, value) - self.ent_coef * dist.entropy().mean()
+            )
+        return optimize(self.optim, loss, self.max_grad_norm)
 
 
 class A2CPolicy(PGPolicy):
@@ -142,19 +216,33 @@ class _PGFields(TypedDict, total=False):
     continuous: bool
     discount_factor: float
     gae_lambda: float
+    reward_normalization: bool
     icm: IntrinsicCuriosityModule | None
 
 
-class _PGArgs(_PGFields, total=False, closed=True):
+class _A2CFields(_PGFields, total=False):
+    vf_coef: float
+    ent_coef: float
+    max_grad_norm: float | None
+
+
+class _A2CArgs(_A2CFields, total=False, closed=True):
     optim: OptimizerFactory
 
 
-class _GAILArgs(_PGFields, total=False, closed=True):
+class _GAILArgs(_A2CFields, total=False, closed=True):
     repeat: int
     batch_size: int
+    eps_clip: float
+    dual_clip: float | None
+    value_clip: bool
+    advantage_normalization: bool
+    recompute_advantage: bool
 
 
 class PPOPolicy(A2CPolicy):
+    save_behavior = True
+
     def __init__(
         self,
         actor: nn.Module,
@@ -162,26 +250,54 @@ class PPOPolicy(A2CPolicy):
         *,
         repeat: int = 2,
         batch_size: int = 32,
-        **opts: Unpack[_PGArgs],
+        eps_clip: float = 0.2,
+        dual_clip: float | None = None,
+        value_clip: bool = False,
+        advantage_normalization: bool = False,
+        recompute_advantage: bool = False,
+        **opts: Unpack[_A2CArgs],
     ) -> None:
         super().__init__(actor, critic, **opts)
         if any(type(k) is not int or k < 1 for k in (repeat, batch_size)):
             raise ValueError("repeat and batch_size must be positive integers")
+        if not 0 <= eps_clip < math.inf or (dual_clip is not None and not 1 < dual_clip < math.inf):
+            raise ValueError("expected nonnegative eps_clip and dual_clip greater than one")
         self.repeat, self.batch_size = repeat, batch_size
+        self.eps_clip, self.dual_clip, self.value_clip = eps_clip, dual_clip, value_clip
+        self.advantage_normalization = advantage_normalization
+        self.recompute_advantage = recompute_advantage
 
     def loss(self, batch: Batch, logp: Tensor) -> Tensor:
         adv = batch["adv"]
+        if self.advantage_normalization and len(adv) > 1:
+            adv = (adv - adv.mean()) / adv.std(correction=0).clamp_min(1e-8)
         ratio = (logp - batch["logp"]).exp()
-        return -torch.minimum(adv * ratio, adv * ratio.clamp(0.8, 1.2)).mean()
+        clipped = ratio.clamp(1 - self.eps_clip, 1 + self.eps_clip)
+        gain = torch.minimum(adv * ratio, adv * clipped)
+        if self.dual_clip is not None:
+            gain = torch.where(adv < 0, torch.maximum(gain, self.dual_clip * adv), gain)
+        return -gain.mean()
+
+    def value_loss(self, batch: Batch, value: Tensor) -> Tensor:
+        if not self.value_clip:
+            return super().value_loss(batch, value)
+        old, target = batch["value_old"], batch["returns"]
+        clipped = old + (value - old).clamp(-self.eps_clip, self.eps_clip)
+        return torch.maximum((value - target).square(), (clipped - target).square()).mean()
 
     def learn(
-        self, buffer: ReplayBuffer, batch: Batch, old: Distribution, x: tuple[Input, State]
+        self, buffer: ReplayBuffer, batch: Batch, old: Distribution | None, x: tuple[Input, State]
     ) -> dict[str, float]:
         values = []
         device = batch["act"].device
         tensors = {k: v for k, v in batch.items() if isinstance(v, torch.Tensor)}
         arrays = {k: v for k, v in batch.items() if k not in tensors}
-        for _ in range(self.repeat):
+        for epoch in range(self.repeat):
+            if epoch and self.recompute_advantage:
+                with torch.no_grad():
+                    _, value, state = self.evaluate(*x, mask(batch["info"]))
+                    self.compute_returns(batch, value, state)
+                    tensors.update(adv=batch["adv"], returns=batch["returns"])
             order = np.random.permutation(len(batch["act"]))
             index = torch.as_tensor(order, device=device)
             shuffled = {k: v.index_select(0, index) for k, v in tensors.items()}
@@ -198,10 +314,10 @@ def flatgrad(y: Tensor, params: list[nn.Parameter], graph: bool = False) -> Tens
     return parameters_to_vector(grads)
 
 
-def conjugate_gradient(product: Callable[[Tensor], Tensor], g: Tensor) -> Tensor:
+def conjugate_gradient(product: Callable[[Tensor], Tensor], g: Tensor, iterations: int) -> Tensor:
     x = torch.zeros_like(g)
     residual = direction = g
-    for _ in range(10):
+    for _ in range(iterations):
         mag = residual.dot(residual)
         if mag < 1e-12:
             break
@@ -213,23 +329,59 @@ def conjugate_gradient(product: Callable[[Tensor], Tensor], g: Tensor) -> Tensor
     return x
 
 
+class _PGArgs(_PGFields, total=False, closed=True):
+    optim: OptimizerFactory
+
+
+class _TRPOArgs(_PGFields, total=False, closed=True):
+    optim: OptimizerFactory
+    damping: float
+    cg_iters: int
+    optim_critic_iters: int
+    advantage_normalization: bool
+
+
 class NPGPolicy(A2CPolicy):
     backtracks = 0
+    backtrack_coeff = 1.0
+    max_kl: float | None = None
 
-    def __init__(self, actor: nn.Module, critic: nn.Module, **opts: Unpack[_PGArgs]) -> None:
+    def __init__(
+        self,
+        actor: nn.Module,
+        critic: nn.Module,
+        *,
+        actor_step_size: float = 0.01,
+        damping: float = 0.1,
+        cg_iters: int = 10,
+        optim_critic_iters: int = 1,
+        advantage_normalization: bool = False,
+        **opts: Unpack[_PGArgs],
+    ) -> None:
         super().__init__(actor, critic, **opts)
+        if not (0 < actor_step_size < math.inf and 0 <= damping < math.inf):
+            raise ValueError("invalid natural gradient step or damping")
+        if any(type(n) is not int or n < 1 for n in (cg_iters, optim_critic_iters)):
+            raise ValueError("expected positive iteration counts")
+        self.actor_step_size, self.damping = actor_step_size, damping
+        self.cg_iters, self.optim_critic_iters = cg_iters, optim_critic_iters
+        self.advantage_normalization = advantage_normalization
 
     def learn(
-        self, buffer: ReplayBuffer, batch: Batch, old: Distribution, x: tuple[Input, State]
+        self, buffer: ReplayBuffer, batch: Batch, old: Distribution | None, x: tuple[Input, State]
     ) -> dict[str, float]:
+        assert old is not None
         obs, state = x
         h = split_state(state)[0]
         params = list(self.actor.parameters())
+        adv = batch["adv"]
+        if self.advantage_normalization and len(adv) > 1:
+            adv = (adv - adv.mean()) / adv.std(correction=0).clamp_min(1e-8)
 
         def objective() -> tuple[Tensor, Tensor]:
             dist = self.distribution(_forward(self.actor, obs, h)[0], mask(batch["info"]))
             ratio = (self.likelihood(dist, batch) - batch["logp"]).exp()
-            gain = (ratio * batch["adv"]).mean()
+            gain = (ratio * adv).mean()
             return gain, kl_divergence(old, dist).mean()
 
         gain, _ = objective()
@@ -237,33 +389,50 @@ class NPGPolicy(A2CPolicy):
 
         def fisher(v: Tensor) -> Tensor:
             slope = flatgrad(objective()[1], params, True)
-            return flatgrad(slope.dot(v), params) + 0.1 * v
+            return flatgrad(slope.dot(v), params) + self.damping * v
 
-        step = conjugate_gradient(fisher, gradient)
+        step = conjugate_gradient(fisher, gradient, self.cg_iters)
         start = parameters_to_vector(params).detach()
-        if self.backtracks:
-            step *= torch.sqrt(0.02 / step.dot(fisher(step)).clamp_min(1e-12))
+        if self.max_kl is not None:
+            step *= torch.sqrt(2 * self.max_kl / step.dot(fisher(step)).clamp_min(1e-12))
         else:
-            step *= 0.01
+            step *= self.actor_step_size
         with torch.no_grad():
             for j in range(self.backtracks + 1):
-                vector_to_parameters(start + step * 0.5**j, params)
+                vector_to_parameters(start + step * self.backtrack_coeff**j, params)
                 better, kl = objective()
-                if not self.backtracks or (better > gain and kl <= 0.01):
+                if self.max_kl is None or (better > gain and kl <= self.max_kl):
                     break
             else:
                 vector_to_parameters(start, params)
             new, kl = objective()
-        loss = F.mse_loss(self.value(*x), batch["returns"])
+        value_loss = 0.0
+        for _ in range(self.optim_critic_iters):
+            value_loss += optimize(self.optim, self.value_loss(batch, self.value(*x)))
         return {
-            "value": optimize(self.optim, loss),
+            "value": value_loss / self.optim_critic_iters,
             "gain": new.item(),
             "kl": kl.item(),
         }
 
 
 class TRPOPolicy(NPGPolicy):
-    backtracks = 10
+    def __init__(
+        self,
+        actor: nn.Module,
+        critic: nn.Module,
+        *,
+        max_kl: float = 0.01,
+        backtrack_coeff: float = 0.5,
+        max_backtracks: int = 10,
+        **opts: Unpack[_TRPOArgs],
+    ) -> None:
+        super().__init__(actor, critic, **opts)
+        if not (0 < max_kl < math.inf and 0 < backtrack_coeff < 1):
+            raise ValueError("invalid KL bound or backtracking coefficient")
+        if type(max_backtracks) is not int or max_backtracks < 0:
+            raise ValueError("expected a nonnegative number of backtracks")
+        self.max_kl, self.backtrack_coeff, self.backtracks = max_kl, backtrack_coeff, max_backtracks
 
 
 class GAILPolicy(PPOPolicy):

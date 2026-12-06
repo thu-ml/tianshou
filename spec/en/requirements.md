@@ -48,13 +48,13 @@ The [use cases](#use-cases) give each user goal a stable number. The [requiremen
 - [ ] **26** Try Double targets and a Dueling network independently or together with DQN.
 - [ ] **27** Use Branching DQN for multiple discrete branches, each with its own legal actions.
 - [ ] **28** Compare C51, QR-DQN, IQN, FQF and Rainbow on a discrete task with the same collection and replay workflow.
-- [ ] **29** Compare PG, A2C, PPO, NPG and TRPO on the same collection task.
-- [ ] **30** Compare DDPG, TD3, SAC and REDQ for continuous control. Use Discrete SAC for discrete actions.
+- [ ] **29** Compare PG, A2C, PPO, NPG and TRPO on the same collection task. Tune the PPO clip, loss weights, gradient norm and advantage handling without editing a loss.
+- [ ] **30** Compare DDPG, TD3, SAC and REDQ for continuous control. Use Discrete SAC for discrete actions. Choose fixed or learned entropy temperature. Control REDQ ensemble sampling and the critic-to-actor update ratio.
 - [ ] **31** Train unmasked feedforward BC directly on observation/action pairs. Omit rewards, next observations, empty `info` and weights.
 - [ ] **32** Draw demonstrations from online replay and use the same BC learning logic.
 - [ ] **33** Train GAIL on fixed expert demonstrations and current policy trajectories. Evaluate with actual environment returns.
-- [ ] **34** Compare BCQ, CQL and TD3+BC on offline continuous-action data.
-- [ ] **35** Compare Discrete BCQ, Discrete CQL and Discrete CRR on offline discrete-action data.
+- [ ] **34** Compare BCQ, CQL and TD3+BC on offline continuous-action data. Vary candidate counts, perturbation, conservative penalty and imitation trade-off.
+- [ ] **35** Compare Discrete BCQ, Discrete CQL and Discrete CRR on offline discrete-action data. Use quantile regression for Discrete CQL and control its conservative weight.
 - [ ] **36** Use HER to learn from achieved goals in unsuccessful episodes. Preserve the original trajectory.
 - [ ] **37** Add an ICM exploration bonus alone or with HER. Reusing a batch must never accumulate bonuses on top of earlier bonuses.
 - [ ] **38** Add a TD loss or policy-gradient objective while reusing n-step, GAE or priority updates in the same family. Keep collection and scheduling unchanged.
@@ -106,7 +106,7 @@ The [use cases](#use-cases) give each user goal a stable number. The [requiremen
 | Cases | Requirement | Minimum check | Specification |
 | --- | --- | --- | --- |
 | 31, 32 | Train BC from direct pairs or online replay. | Unmasked, equally weighted feedforward BC requires only `obs` and `act`. Identical examples give matching losses and gradients through both paths. | [Inputs](README.md#2-environments-collection-and-batches) · [BC](algorithms.md#imitation-and-offline-learning) |
-| 06, 34, 35 | Share `OfflineTrainer` and data handling across action spaces. | All six offline methods train on a fixed dataset without environment calls or changes to source records. Share sampling, boundary, return and PER rules. Verify each objective for its own action space. | [Scheduling](README.md#6-three-training-loops) · [Offline methods](algorithms.md#imitation-and-offline-learning) |
+| 06, 34, 35 | Share `OfflineTrainer` and data handling across action spaces. | All six offline methods train on a fixed dataset without environment calls or changes to source records. Share sampling, boundary, return and PER rules. Verify each objective for its own action space. Setting the conservative weight to zero recovers the chosen SAC or QR-DQN loss and gradient. | [Scheduling](README.md#6-three-training-loops) · [Offline methods](algorithms.md#imitation-and-offline-learning) |
 | 33 | Keep GAIL expert data and current trajectories distinct. | Separate sources with identical local row numbers. Apply discriminator rewards only to the relevant learning samples. | [GAIL](algorithms.md#imitation-and-offline-learning) |
 
 ### Networks and actions
@@ -125,8 +125,8 @@ The [use cases](#use-cases) give each user goal a stable number. The [requiremen
 | Cases | Requirement | Minimum check | Specification |
 | --- | --- | --- | --- |
 | 26, 27, 28 | Compare DQN variants and handle branching actions. | Vary action selection, target evaluation, architecture or distribution representation independently. Check predictions and targets on a small fixed batch. | [Discrete Q-learning](algorithms.md#discrete-q-learning) |
-| 29 | Compare policy gradients under a common collection loop. | Use episodic returns, advantages with a baseline, clipping or trust regions, preserving the required behavior data. | [Policy gradients](algorithms.md#policy-gradients) |
-| 30 | Compare deterministic and stochastic policies and vary the number of critics. | Check policy gradients, targets, entropy terms and critic aggregation separately in the applicable action space. | [Actor-critic](algorithms.md#off-policy-actor-critic) |
+| 29 | Compare policy gradients under a common collection loop. | Use episodic returns, advantages with a baseline, clipping or trust regions, preserving the required behavior data. Change the PPO clip and recompute advantages between epochs. Keep the original action log probabilities and value clipping reference fixed. | [Policy gradients](algorithms.md#policy-gradients) |
+| 30 | Compare deterministic and stochastic policies and vary the number of critics. | Check policy gradients, targets, entropy terms and critic aggregation separately in the applicable action space. Check both directions of temperature adaptation. Count target, critic, actor and temperature updates separately. | [Actor-critic](algorithms.md#off-policy-actor-critic) |
 | 38 | Add a loss or value estimate. | Reuse family-specific n-step, GAE and priority handling. Changing a target formula with the same inputs requires no recollection or replay format change. | [Updates](README.md#5-policy-updates) |
 | 36, 37 | Use HER, ICM or both on a trajectory. | Relabel goals, rewards and terminations together. Add bonuses on surviving steps only, once per use of the original data. | [Returns](README.md#returns-and-advantages) |
 
@@ -134,7 +134,7 @@ The [use cases](#use-cases) give each user goal a stable number. The [requiremen
 
 | Cases | Requirement | Minimum check | Specification |
 | --- | --- | --- | --- |
-| 39 | Select shared, independent or frozen policies per player. | Group stable simultaneous players and restore action order. Three players take one environment step. Compare a shared policy to a manual combined update. Preserve frozen parameters and separate global state from player memory. | [Multi-agent](README.md#7-extensions-and-composition) |
+| 39 | Select shared, independent or frozen policies per player. | Group stable simultaneous players and restore action order. Three players take one environment step. Compare a shared policy to a manual combined update. Preserve frozen parameters and separate global state from player memory. Mix a feedforward policy with a GRU and a GRU with an LSTM. | [Multi-agent](README.md#7-extensions-and-composition) |
 | 40 | Compare candidate actions with an external model. | Only the chosen action reaches the environment. More candidate evaluations cannot advance the environment or live memory. | [Planning](README.md#7-extensions-and-composition) |
 | 41 | Learn from real observations and short simulated continuations. | Trace temporal relationships, weights and priority writes separately for each source. Distinguish model-predicted termination from an exhausted simulation budget. | [Rollouts](README.md#7-extensions-and-composition) |
 

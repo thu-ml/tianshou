@@ -109,6 +109,64 @@ if __name__ == "__main__":
 - **Continuous control.** Critics accept `action=` alongside the observation and optional state. The policy computes actions and log densities in normalized coordinates. The buffer retains these actions. The collector maps `[-1, 1]` to the environment's finite action bounds when sending a command.
 - **Composition.** Rainbow uses a categorical policy with Double selection, dueling noisy heads, multi-step targets and PER. Import `C51Policy` from `tianshou.policy` and `Dueling` and `NoisyLinear` from `tianshou.utils.net`. Use `q = MLP(4, 64, head=lambda: Dueling(64, 2, 51, NoisyLinear))` with `C51Policy(q, eps=0, is_double=True, estimation_step=3)`. For simultaneous players, pass the same policy object twice to share weights. A frozen opponent can use `requires_grad_(False).eval()`.
 
+## Choosing algorithm settings
+
+A fixed value in a numerical check is one test input. Set coefficients on the policy or network that uses them. Change the update-to-data ratio on the trainer. Keep the same collector and replay calls.
+
+```python
+from tianshou.data import Collector, ReplayBuffer
+from tianshou.policy import DiscreteCQLPolicy, PPOPolicy, REDQPolicy
+from tianshou.trainer import OffpolicyTrainer
+from tianshou.utils.net import MLP
+
+ppo = PPOPolicy(
+    MLP(4, 2),
+    MLP(4, 1),
+    eps_clip=0.1,
+    dual_clip=3.0,
+    value_clip=True,
+    vf_coef=0.5,
+    ent_coef=0.01,
+    max_grad_norm=0.5,
+    advantage_normalization=True,
+    recompute_advantage=True,
+    repeat=4,
+    batch_size=64,
+)
+# Two actions, 32 quantiles per action. The output width is actions * num_quantiles.
+offline = DiscreteCQLPolicy(MLP(4, 2 * 32), num_quantiles=32, min_q_weight=1.0)
+
+
+def redq_trainer(env):
+    # Three observation coordinates and one normalized continuous action.
+    policy = REDQPolicy(
+        MLP(3, 2),
+        [MLP(3, 1, cond=1) for _ in range(10)],
+        subset_size=2,
+        actor_delay=20,
+        estimation_step=1,
+        alpha=0.2,
+        target_entropy=-1.0,
+        alpha_lr=3e-4,
+    )
+    collector = Collector(policy, env, ReplayBuffer(100_000))
+    collector.collect(n_step=256, random=True)
+    return OffpolicyTrainer(collector, 256, step_per_collect=1, update_per_step=20)
+```
+
+Use a single environment to reproduce the paper's order of one transition followed by 20 updates. A vector batch of four steps schedules 80 updates after that batch. Each update samples again. Use `alpha` alone for a fixed SAC temperature. With `target_entropy`, it sets the positive starting value. A common continuous target is minus the action dimension. Use entropy in nats for discrete actions, taking legal actions into account.
+
+| Family | Settings to vary independently |
+| --- | --- |
+| DQN | Choose `tau` for soft targets or `target_update_freq` for periodic copies. Frequency zero uses the online network. The default is a soft update of 0.05. Use `clip_loss_grad` for scalar Huber loss. |
+| HER and ICM | `her` evaluates rewards and terminations for substituted goals. `her_ratio` controls their probability. Set `reward_scale` and `forward_loss_weight` on the curiosity module. |
+| PPO | The default clip is 0.2. Dual and value clipping, advantage normalization, advantage recomputation and running return normalization are opt-in. Keep the behavior statistics with the actions. For manually supplied rollouts without them, use an unchanged, reproducible behavior policy. |
+| DDPG, TD3 and TD3+BC | Supply one critic for DDPG and two for TD3. Choose the exploration noise standard deviation or disable it with `None`. TD3 adds `policy_noise`, `noise_clip` and `update_actor_freq`. TD3+BC uses `alpha` for the normalized Q term. Use `actor_optim` and `critic_optim` to override the common optimizer factory separately. |
+| BCQ | Set `forward_sampled_times`, `num_sampled_action`, `phi`, `lmbda`, `kl_weight`, `latent_dim` and `latent_clip`. Discrete BCQ has a relative action threshold and an imitation logit penalty. |
+| CQL | Continuous CQL adds `temperature`, `num_repeat_actions` and `cql_weight`. A `lagrange_threshold` enables a separate multiplier with `cql_alpha_lr`, `alpha_min` and `alpha_max`. Discrete CQL defaults to 200 quantiles and `min_q_weight=10`. Zero conservative weight recovers the matching base objective. |
+
+See the paired [English](spec/en/algorithms.md#changing-algorithm-settings) and [Chinese](spec/zh/algorithms.md#调整算法参数) checks for the expected effects.
+
 ## Validation and follow-up
 
 The initial checks exercised 25 algorithms with MLP, GRU and LSTM networks at the default window and explicit lengths 1, 4 and 8. Separate checks compared replay, returns, advantages, PER and recurrent gradients to direct calculations. Short environment runs included Python CartPole, asynchronous EnvPool CartPole, Pendulum and GPU Pong with frame stacking, recurrent history, n-step and PER.

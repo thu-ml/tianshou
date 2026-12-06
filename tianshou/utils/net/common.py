@@ -30,9 +30,12 @@ def features(x: Any, device: torch.device | str | None = None) -> Obs:
     return x.float() if x.is_floating_point() else x
 
 
-def optimize(optimizer: Optimizer, loss: Tensor) -> float:
+def optimize(optimizer: Optimizer, loss: Tensor, max_grad_norm: float | None = None) -> float:
     optimizer.zero_grad()
     loss.backward()
+    if max_grad_norm is not None:
+        params = (p for group in optimizer.param_groups for p in group["params"])
+        nn.utils.clip_grad_norm_(params, max_grad_norm)
     optimizer.step()
     return loss.detach().item()
 

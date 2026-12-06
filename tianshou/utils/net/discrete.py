@@ -1,5 +1,6 @@
 """Networks and heads for discrete actions."""
 
+import math
 from collections.abc import Callable
 
 import torch
@@ -34,10 +35,12 @@ class Atari(nn.Sequential):
 
 
 class NoisyLinear(nn.Linear):
-    def __init__(self, in_features: int, out_features: int) -> None:
+    def __init__(self, in_features: int, out_features: int, *, std_init: float = 0.5) -> None:
         super().__init__(in_features, out_features)
-        self.ws = nn.Parameter(torch.full_like(self.weight, 0.5 / in_features**0.5))
-        self.bs = nn.Parameter(torch.full_like(self.bias, 0.5 / out_features**0.5))
+        if not 0 <= std_init < math.inf:
+            raise ValueError("invalid noise scale")
+        self.ws = nn.Parameter(torch.full_like(self.weight, std_init / in_features**0.5))
+        self.bs = nn.Parameter(torch.full_like(self.bias, std_init / out_features**0.5))
 
     def noise(self, n: int) -> Tensor:
         x = self.weight.new_empty(n).normal_()
@@ -91,9 +94,14 @@ class IntrinsicCuriosityModule(nn.Module):
         action_dim: int,
         feature_dim: int = 16,
         *,
+        reward_scale: float = 0.1,
+        forward_loss_weight: float = 0.2,
         optim: OptimizerFactory = Adam,
     ) -> None:
         super().__init__()
+        if not (0 <= reward_scale < math.inf and 0 <= forward_loss_weight <= 1):
+            raise ValueError("invalid intrinsic reward or loss weight")
+        self.reward_scale, self.forward_loss_weight = reward_scale, forward_loss_weight
         self.encoder = _mlp(obs_dim, feature_dim)
         self.inverse = _mlp(feature_dim * 2, action_dim)
         self.predictor = _mlp(feature_dim + action_dim, feature_dim)
@@ -108,5 +116,6 @@ class IntrinsicCuriosityModule(nn.Module):
         logits = self.inverse(torch.cat([x, y], -1))
         pred = self.predictor(torch.cat([x, F.one_hot(a, self.action_dim).float()], -1))
         intrinsic = (pred - y.detach()).square().mean(-1)
-        batch["rew"] = batch["rew"] + 0.1 * intrinsic.detach().cpu().numpy()
-        return optimize(self.optim, 0.8 * F.cross_entropy(logits, a) + 0.2 * intrinsic.mean())
+        batch["rew"] = batch["rew"] + self.reward_scale * intrinsic.detach().cpu().numpy()
+        w = self.forward_loss_weight
+        return optimize(self.optim, (1 - w) * F.cross_entropy(logits, a) + w * intrinsic.mean())

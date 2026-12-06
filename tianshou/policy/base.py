@@ -135,7 +135,9 @@ def _forward(
 class BasePolicy(nn.Module):
     save_state = False
 
-    def act(self, obs: Obs, state: State, valid: Tensor | None) -> tuple[Tensor, State]:
+    def act(
+        self, obs: Obs, state: State, valid: Tensor | None
+    ) -> tuple[Tensor, State] | tuple[Tensor, State, Batch]:
         raise NotImplementedError
 
     def update(self, batch: Batch, *, buffer: ReplayBuffer) -> Metrics:
@@ -170,7 +172,8 @@ class BasePolicy(nn.Module):
 
         device = self.device
         current = features(batch["obs"], device) if tail is None else tail
-        state = batch.get("state")
+        state_field = batch.get("state_field", "state")
+        state = batch.get(state_field)
         if "history_len" not in batch:
             return current, as_state(state, device)
 
@@ -182,7 +185,7 @@ class BasePolicy(nn.Module):
             before = None
             if state is not None:
                 starts = path[np.arange(len(path)), (path >= 0).argmax(1)]
-                before = as_state(buffer.read(starts, ("state",))["state"], device)
+                before = as_state(buffer.read(starts, (state_field,))[state_field], device)
             if tail is None:
                 path = path[:, :-1]
             if extra is not None:
@@ -214,10 +217,13 @@ class BasePolicy(nn.Module):
         device = self.device
         obs = features(batch["obs"], device)
         state = as_state(batch.get("state"), device)
-        action, new = self.act(obs, state, mask(batch.get("info", {})))
+        decision = self.act(obs, state, mask(batch.get("info", {})))
+        action, new = decision[:2]
         if not action.is_floating_point():
             action = action.int()
         result: Batch = {"act": action.cpu().numpy()}
+        if len(decision) == 3:
+            result.update(decision[2])
         if new is not None:
             result["state_next"] = tree_map(lambda h: h.detach().cpu().numpy(), new)
             if self.save_state:

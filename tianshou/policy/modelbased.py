@@ -40,9 +40,11 @@ class Dynamics(nn.Module):
 
 
 class Planner(BasePolicy):
-    def __init__(self, model: Dynamics) -> None:
+    def __init__(self, model: Dynamics, *, gamma: float = 0.99) -> None:
         super().__init__()
-        self.model = model
+        if not 0 <= gamma <= 1:
+            raise ValueError("gamma must be in [0, 1]")
+        self.model, self.gamma = model, gamma
 
     def act(self, obs: Obs, state: State, valid: Tensor | None) -> tuple[Tensor, None]:
         # Two-step lookahead. Replan after the next real observation.
@@ -52,7 +54,7 @@ class Planner(BasePolicy):
         actions = torch.arange(n, device=obs.device).repeat(len(obs))
         y, reward, logit = self.model(obs.repeat_interleave(n, 0), actions)
         _, r2, _ = self.model(y.repeat_interleave(n, 0), actions.repeat(n))
-        score = reward + 0.99 * (1 - logit.sigmoid()) * r2.view(-1, n).amax(-1)
+        score = reward + self.gamma * (1 - logit.sigmoid()) * r2.view(-1, n).amax(-1)
         return masked(score.view(-1, n), valid).argmax(-1), None
 
     def update(self, batch: Batch, *, buffer: ReplayBuffer | None = None) -> dict[str, float]:
@@ -62,19 +64,24 @@ class Planner(BasePolicy):
 
 
 class ShortRollout(BasePolicy):
-    def __init__(self, policy: BasePolicy, model: Dynamics, model_buffer: ReplayBuffer) -> None:
+    def __init__(
+        self, policy: BasePolicy, model: Dynamics, model_buffer: ReplayBuffer, *, horizon: int = 2
+    ) -> None:
         super().__init__()
+        if type(horizon) is not int or horizon < 1:
+            raise ValueError("horizon must be a positive integer")
+        self.horizon = horizon
         self.policy, self.model, self.model_buffer = policy, model, model_buffer
 
     def act(self, obs: Obs, state: State, valid: Tensor | None) -> tuple[Tensor, State]:
-        return self.policy.act(obs, state, valid)
+        return self.policy.act(obs, state, valid)[:2]
 
     @torch.no_grad()
     def imagine(self, x: Tensor) -> None:
         stream = torch.arange(len(x), device=x.device)
         state = None
-        for t in range(2):
-            a, state = self.policy.act(x, state, None)
+        for t in range(self.horizon):
+            a, state = self.policy.act(x, state, None)[:2]
             y, r, logit = self.model(x, a)
             done = logit > 0
             self.model_buffer.add(
@@ -84,7 +91,7 @@ class ShortRollout(BasePolicy):
                     "rew": r.cpu().numpy(),
                     "obs_next": y.cpu().numpy(),
                     "terminated": done.cpu().numpy(),
-                    "truncated": ((t == 1) & ~done).cpu().numpy(),
+                    "truncated": ((t + 1 == self.horizon) & ~done).cpu().numpy(),
                     "stream": stream.cpu().numpy(),
                     "info": {},
                     "info_next": {},
