@@ -137,14 +137,18 @@ class DiscreteQLearningPolicy(Policy, Generic[TModel]):
         obs_arr = obs.obs if hasattr(obs, "obs") else obs
         logits, hidden = model(obs_arr, state=state, info=batch.info)
         scores = self.compute_q_value(logits, mask)
+        act = self._greedy_action(scores, mask)
+        result = Batch(logits=logits, act=act, state=hidden)
+        return cast(ModelOutputBatchProtocol, result)
+
+    @staticmethod
+    def _greedy_action(scores: torch.Tensor, mask: np.ndarray | None) -> np.ndarray:
+        """Select from masked scores, preferring legal actions on ties with the fill value."""
         if mask is not None:
-            # A legal Q-value can tie the mask's fill value. Prefer legal maximizers.
             legal = torch.as_tensor(mask != 0, device=scores.device)
             best = scores == scores.amax(dim=-1, keepdim=True)
             scores = torch.where(legal, best.int(), -1)
-        act = to_numpy(scores.argmax(dim=-1))
-        result = Batch(logits=logits, act=act, state=hidden)
-        return cast(ModelOutputBatchProtocol, result)
+        return to_numpy(scores.argmax(dim=-1))
 
     def compute_q_value(self, logits: torch.Tensor, mask: np.ndarray | None) -> torch.Tensor:
         """Compute the q value based on the network's raw output and action mask."""

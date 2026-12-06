@@ -9,7 +9,7 @@ from tianshou.algorithm import QRDQN
 from tianshou.algorithm.modelfree.qrdqn import QRDQNPolicy
 from tianshou.algorithm.modelfree.reinforce import SimpleLossTrainingStats
 from tianshou.algorithm.optim import OptimizerFactory
-from tianshou.data import Batch, to_numpy
+from tianshou.data import Batch
 from tianshou.data.batch import BatchProtocol
 from tianshou.data.types import (
     ObsBatchProtocol,
@@ -94,8 +94,9 @@ class IQNPolicy(QRDQNPolicy):
             state=state,
             info=batch.info,
         )
-        q = self.compute_q_value(logits, getattr(obs, "mask", None))
-        act = to_numpy(q.max(dim=1)[1])
+        mask = getattr(obs, "mask", None)
+        q = self.compute_q_value(logits, mask)
+        act = self._greedy_action(q, mask)
         result = Batch(logits=logits, act=act, state=hidden, taus=taus)
         return cast(QuantileRegressionBatchProtocol, result)
 

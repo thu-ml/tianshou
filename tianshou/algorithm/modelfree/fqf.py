@@ -12,7 +12,7 @@ from tianshou.algorithm.modelfree.dqn import DiscreteQLearningPolicy
 from tianshou.algorithm.modelfree.qrdqn import QRDQNPolicy
 from tianshou.algorithm.modelfree.reinforce import SimpleLossTrainingStats
 from tianshou.algorithm.optim import OptimizerFactory
-from tianshou.data import Batch, ReplayBuffer, to_numpy
+from tianshou.data import Batch, ReplayBuffer
 from tianshou.data.types import FQFBatchProtocol, ObsBatchProtocol, RolloutBatchProtocol
 from tianshou.utils.net.discrete import FractionProposalNetwork, FullQuantileFunction
 
@@ -92,10 +92,9 @@ class FQFPolicy(QRDQNPolicy):
                 info=batch.info,
             )
         weighted_logits = (fractions.taus[:, 1:] - fractions.taus[:, :-1]).unsqueeze(1) * logits
-        q = DiscreteQLearningPolicy.compute_q_value(
-            self, weighted_logits.sum(2), getattr(obs, "mask", None)
-        )
-        act = to_numpy(q.max(dim=1)[1])
+        mask = getattr(obs, "mask", None)
+        q = DiscreteQLearningPolicy.compute_q_value(self, weighted_logits.sum(2), mask)
+        act = self._greedy_action(q, mask)
         result = Batch(
             logits=logits,
             act=act,
@@ -167,17 +166,13 @@ class FQF(QRDQN[FQFPolicy]):
             obs=buffer[indices].obs_next,
             info=[None] * len(indices),
         )  # obs_next: s_{t+n}
+        result = self.policy(obs_next_batch)
+        next_dist = result.logits
         if self.use_target_network:
-            result = self.policy(obs_next_batch)
-            act, fractions = result.act, result.fractions
             next_dist = self.policy(
-                obs_next_batch, model=self.model_old, fractions=fractions
+                obs_next_batch, model=self.model_old, fractions=result.fractions
             ).logits
-        else:
-            next_batch = self.policy(obs_next_batch)
-            act = next_batch.act
-            next_dist = next_batch.logits
-        return next_dist[np.arange(len(act)), act, :]
+        return self._select_target_quantiles(next_dist, result.act, obs_next_batch.obs)
 
     def _update_with_batch(
         self,
