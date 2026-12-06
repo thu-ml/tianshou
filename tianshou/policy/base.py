@@ -1,19 +1,23 @@
 """Policy inference, device handling and finite-history evaluation."""
 
+from collections.abc import Callable
 from copy import deepcopy
 from operator import attrgetter
+from typing import Any, Self, cast
 from weakref import WeakKeyDictionary
 
 import numpy as np
 import torch
-from optree import tree_leaves, tree_map
-from torch import nn
+from torch import Tensor, nn
 
+from .._tree import tree_leaves, tree_map
+from .._types import Array, Batch, Input, Metrics, Obs, State
+from ..data import ReplayBuffer
 from ..utils.net import MLP, Atari
 from ..utils.net.common import features
 
 
-def mask(info, *, allow_empty=False):
+def mask(info: Batch, *, allow_empty: bool = False) -> Tensor | None:
     valid = info.get("players", {}).get("action_mask", info.get("action_mask"))
     if valid is None:
         return None
@@ -23,56 +27,66 @@ def mask(info, *, allow_empty=False):
     return valid
 
 
-def masked(q, valid):
+def masked(q: Tensor, valid: Tensor | None) -> Tensor:
     if valid is None:
         return q
     valid = valid.to(q.device)
     return q.masked_fill(~valid, -torch.inf)
 
 
-def index(x, a):
+def index(x: Tensor, a: Tensor) -> Tensor:
     return x[torch.arange(len(a), device=x.device), a.long()]
 
 
-def frozen(m):
+def frozen[M: nn.Module](m: M) -> M:
     return deepcopy(m).requires_grad_(False)
 
 
 @torch.no_grad()
-def soft_update(target, source, tau):
+def soft_update(target: nn.Module, source: nn.Module, tau: float) -> None:
     for t, p in zip(target.parameters(), source.parameters(), strict=True):
         t.lerp_(p, tau)
     for t, p in zip(target.buffers(), source.buffers(), strict=True):
         t.copy_(p)
 
 
-def weighted(errors, batch):
+def weighted(errors: Tensor, batch: Batch) -> Tensor:
     if "weight" in batch:
         errors = errors * torch.as_tensor(batch["weight"], device=errors.device)
     return errors.mean()
 
 
-def as_state(state, device):
+def as_state(state: Any, device: torch.device) -> State:
     if state is None:
         return None
     return tree_map(lambda h: torch.as_tensor(h, device=device), state)
 
 
-def states(*items):
+def split_state(state: State, n: int = 2) -> tuple[State, ...]:
+    if state is None:
+        return (None,) * n
+    if not isinstance(state, tuple) or len(state) != n:
+        raise ValueError("expected one state per network")
+    return state
+
+
+def states(*items: State) -> State:
     return None if all(h is None for h in items) else items
 
 
-def batch_size(x):
+def batch_size(x: Input) -> int:
     if isinstance(x, list):
         x = x[-1][1]
     return len(x) if isinstance(x, torch.Tensor) else len(tree_leaves(x)[0])
 
 
-def select(tree, rows):
-    return tree_map(lambda x: x.index_select(0, rows), tree)
+def select[T](tree: T, rows: Tensor) -> T:
+    return cast(T, tree_map(lambda x: x.index_select(0, rows), tree))
 
 
-def split_history(values, sizes, tail=None):
+def split_history(
+    values: Obs, sizes: Array, tail: Obs | None = None
+) -> list[tuple[Tensor | None, Obs]]:
     ends = sizes.cumsum()
     steps = []
     device = tree_leaves(values)[0].device
@@ -88,10 +102,12 @@ def split_history(values, sizes, tail=None):
 
 
 # Learn the output convention from normal calls, without imposing a model flag.
-_stateful = WeakKeyDictionary()
+_stateful: WeakKeyDictionary[nn.Module, bool] = WeakKeyDictionary()
 
 
-def _forward(net, obs, state=None, **kwargs):
+def _forward(
+    net: nn.Module, obs: Input, state: State = None, **kwargs: Tensor
+) -> tuple[Any, State]:
     if not isinstance(obs, list):
         y, h = net(obs, state, **kwargs)
         if type(net) not in (MLP, Atari):
@@ -112,6 +128,7 @@ def _forward(net, obs, state=None, **kwargs):
     if not _stateful[net]:
         return net(obs, state, **kwargs)
     for rows, x in history:
+        assert rows is not None
         _, h = net(x, select(state, rows), **select(kwargs, rows))
         if state is None:
             state = tree_map(lambda t: t.new_zeros(batch_size(obs), *t.shape[1:]), h)
@@ -122,7 +139,13 @@ def _forward(net, obs, state=None, **kwargs):
 class BasePolicy(nn.Module):
     save_state = False
 
-    def _apply(self, fn, recurse=True):
+    def act(self, obs: Obs, state: State, valid: Tensor | None) -> tuple[Tensor, State]:
+        raise NotImplementedError
+
+    def update(self, batch: Batch, *, buffer: ReplayBuffer) -> Metrics:
+        raise NotImplementedError
+
+    def _apply(self, fn: Callable[[Tensor], Tensor], recurse: bool = True) -> Self:
         """Keep optimizer references and accumulated moments on device moves."""
         old = list(self.parameters())
         super()._apply(fn, recurse)
@@ -136,12 +159,20 @@ class BasePolicy(nn.Module):
                     optim.load_state_dict(saved)
         return self
 
-    def inputs(self, buffer, batch, tail=None, extra=None, *, goal=None):
+    def inputs(
+        self,
+        buffer: ReplayBuffer | None,
+        batch: Batch,
+        tail: Obs | None = None,
+        extra: Array | None = None,
+        *,
+        goal: Array | None = None,
+    ) -> tuple[Input, State]:
         """Turn sampled row indices into model inputs, after any goal substitution."""
         if buffer is not None:
             buffer.check(batch)
 
-        def single_input(net):
+        def single_input(net: nn.Module) -> bool:
             if type(net) is nn.ModuleList:
                 return all(map(single_input, net))
             return type(net) in (MLP, Atari) or _stateful.get(net) is False
@@ -152,6 +183,8 @@ class BasePolicy(nn.Module):
         if "history_len" not in batch or all(map(single_input, self.children())):
             obs = features(raw, device) if tail is None else tail
             return obs, as_state(state, device)
+        if buffer is None:
+            raise ValueError("a sampled history requires its replay buffer")
         path = buffer.history(batch["indices"], batch["history_len"])
         if extra is not None:
             path = np.concatenate((path, extra), axis=1)
@@ -168,7 +201,7 @@ class BasePolicy(nn.Module):
         return steps, as_state(state, device)
 
     @property
-    def device(self):
+    def device(self) -> torch.device:
         # Keep a way to find the parameter. Device moves and parameter replacement stay visible.
         try:
             return self._first_parameter(self).device
@@ -178,14 +211,14 @@ class BasePolicy(nn.Module):
             return param.device
 
     @torch.no_grad()
-    def forward(self, batch):
+    def forward(self, batch: Batch) -> Batch:
         device = self.device
         obs = features(batch["obs"], device)
         state = as_state(batch.get("state"), device)
         action, new = self.act(obs, state, mask(batch.get("info", {})))
         if not action.is_floating_point():
             action = action.int()
-        result = {"act": action.cpu().numpy()}
+        result: Batch = {"act": action.cpu().numpy()}
         if new is not None:
             result["state_next"] = tree_map(lambda h: h.detach().cpu().numpy(), new)
             if self.save_state:

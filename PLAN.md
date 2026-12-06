@@ -8,11 +8,20 @@ Import classes from their Tianshou submodules, as in 0.4.x. With `import tiansho
 
 ## Run the core
 
-Use Python 3.10 or later in an isolated environment. Run from the root of this checkout. The core needs NumPy, optree and PyTorch. The Python subprocess example below also uses Gymnasium. EnvPool can be used directly on supported platforms.
+Use Python 3.12 or later in an isolated environment. Run from the root of this checkout. The core needs NumPy, optree, PyTorch and typing-extensions. The Python subprocess example below also uses Gymnasium. EnvPool can be used directly on supported platforms.
 
 ```sh
-python -m pip install numpy optree torch 'gymnasium>=1.1'
+python -m pip install numpy optree torch 'typing-extensions>=4.10' 'gymnasium>=1.1'
 python -B -c "import tianshou as ts; print(ts.__file__)"
+```
+
+To check the checkout, install the development tools in the same environment as the dependencies above. The `--group` option requires pip 25.1 or later.
+
+```sh
+python -m pip install --group dev
+ruff check .
+ruff format --check .
+ty check
 ```
 
 Run the following as a script with a main guard so that subprocesses can import it safely.

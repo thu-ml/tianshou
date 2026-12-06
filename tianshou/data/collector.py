@@ -1,15 +1,32 @@
 """Match EnvPool commands to observations, including partial and reordered batches."""
 
+from __future__ import annotations
+
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, Protocol
 
 import numpy as np
 import torch
-from optree import tree_map_
 
-from .buffer import put, take
+from .._tree import tree_map_
+from .._types import Array, Batch
+from .buffer import ReplayBuffer, put, take
+
+if TYPE_CHECKING:
+    from ..policy import BasePolicy
+
+    class _Env(Protocol):
+        config: Batch
+        action_space: Any
+
+        def __len__(self) -> int: ...
+        def async_reset(self) -> None: ...
+        def recv(self) -> tuple[Any, Array, Array, Array, Batch]: ...
+        def send(self, action: Any, env_id: Array, /) -> None: ...
 
 
-def receive(env):
+def receive(env: _Env) -> tuple[Array, Batch, Batch]:
     obs, rew, term, trunc, info = env.recv()
     ids = info["env_id"]
     if len(np.unique(ids)) != len(ids) or (ids < 0).any() or (ids >= len(env)).any():
@@ -34,47 +51,42 @@ def receive(env):
     owner[ids] = np.arange(len(ids))
     rows = owner[pe]
     if (rows < 0).any() or len(slots) != width * len(ids):
-        raise ValueError(
-            "expected all simultaneous players for each returned environment"
-        )
+        raise ValueError("expected all simultaneous players for each returned environment")
     shared = take({k: v for k, v in info.items() if k != "players"}, rows)
     frame = {"obs": obs, "info": dict(shared, players=players), "stream": slots}
     feedback = {"rew": rew, "terminated": term[rows], "truncated": trunc[rows]}
     return ids, frame, feedback
 
 
-def send(env, ids, slots, action):
+def send(env: _Env, ids: Array, slots: Array, action: Array) -> None:
     width = env.config["max_num_players"]
     if width > 1:
-        action = {"players": {"env_id": slots // width, "action": action}}
-    env.send(action, ids)
+        env.send({"players": {"env_id": slots // width, "action": action}}, ids)
+    else:
+        env.send(action, ids)
 
 
-def check_budget(n_step, n_episode):
+def check_budget(n_step: int | None, n_episode: int | None) -> None:
     budget = n_step if n_episode is None else n_episode
-    if (
-        (n_step is not None and n_episode is not None)
-        or type(budget) is not int
-        or budget < 1
-    ):
+    if (n_step is not None and n_episode is not None) or type(budget) is not int or budget < 1:
         raise ValueError("supply one positive step or episode budget")
 
 
 @dataclass
 class CollectStats:
     n_collected_steps: int = 0
-    returns: list = field(default_factory=list)
-    lens: list = field(default_factory=list)
+    returns: list[Array] = field(default_factory=list)
+    lens: list[np.int64] = field(default_factory=list)
 
     @property
-    def n_collected_episodes(self):
+    def n_collected_episodes(self) -> int:
         return len(self.returns)
 
 
 class Collector:
     """Run a policy across environments, optionally saving transitions to replay."""
 
-    def __init__(self, policy, env, buffer=None):
+    def __init__(self, policy: BasePolicy, env: _Env, buffer: ReplayBuffer | None = None) -> None:
         self.policy, self.env, self.buffer = policy, env, buffer
         n = len(env)
         space = getattr(env, "action_space", None)
@@ -91,12 +103,14 @@ class Collector:
         self.layout = [None] * n if env.config["max_num_players"] > 1 else None
         self.active = np.zeros(self.size, bool)
         self.done = np.zeros(self.size, bool)
-        self.frame, self.sent, self.state = {}, {}, {}
+        self.frame: Batch = {}
+        self.sent: Batch = {}
+        self.state: Batch = {}
         self.returns = np.zeros(self.size)
         self.lengths = np.zeros(n, np.int64)
         env.async_reset()
 
-    def _receive(self, stats, overwrite):
+    def _receive(self, stats: CollectStats, overwrite: bool) -> Array:
         ids, frame, feedback = receive(self.env)
         slots = frame["stream"]
         owner = frame["info"]["env_id"]
@@ -128,7 +142,7 @@ class Collector:
         put(self.frame, slots, frame, self.size)
         return ids
 
-    def _random_action(self, batch):
+    def _random_action(self, batch: Batch) -> Batch:
         info = batch["info"]
         valid = info["players"].get("action_mask", info.get("action_mask"))
         n = len(batch["stream"])
@@ -147,12 +161,8 @@ class Collector:
                 action = action.astype(np.int32, copy=False)
         return {"act": action}
 
-    def _send(self, ids, policy):
-        slots = (
-            ids
-            if self.layout is None
-            else np.concatenate([self.layout[e] for e in ids])
-        )
+    def _send(self, ids: Array, policy: Callable[[Batch], Batch]) -> None:
+        slots = ids if self.layout is None else np.concatenate([self.layout[e] for e in ids])
         live = slots[~self.done[slots]]
         if len(live):
             result = dict(policy(take(self.frame | self.state, live)))
@@ -170,8 +180,14 @@ class Collector:
 
     @torch.no_grad()
     def collect(
-        self, n_step=None, n_episode=None, *, random=False, drain=False, overwrite=True
-    ):
+        self,
+        n_step: int | None = None,
+        n_episode: int | None = None,
+        *,
+        random: bool = False,
+        drain: bool = False,
+        overwrite: bool = True,
+    ) -> CollectStats:
         """Collect at least the requested steps or episodes.
 
         Random warm-up finishes all outstanding actions before returning.
@@ -184,9 +200,9 @@ class Collector:
             self._send(np.flatnonzero(self.ready).astype(np.int32), policy)
         while True:
             ids = self._receive(stats, overwrite)
-            if stats.n_collected_steps >= (
-                n_step or np.inf
-            ) or stats.n_collected_episodes >= (n_episode or np.inf):
+            if stats.n_collected_steps >= (n_step or np.inf) or stats.n_collected_episodes >= (
+                n_episode or np.inf
+            ):
                 break
             self._send(ids, policy)
         if drain or random:

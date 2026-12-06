@@ -1,28 +1,30 @@
 """Examples of planning and learning from short model rollouts."""
 
 import torch
-from optree import tree_map
-from torch import nn
+from torch import Tensor, nn
 from torch.nn import functional as F
 from torch.optim import Adam
 
+from .._tree import tree_map
+from .._types import Batch, Metrics, Obs, OptimizerFactory, State
+from ..data import ReplayBuffer
 from ..utils.net.common import _mlp, features, optimize
 from .base import BasePolicy, masked
 
 
 class Dynamics(nn.Module):
     # Discrete actions, continuous observations. Local to the example.
-    def __init__(self, dim, actions, *, optim=Adam):
+    def __init__(self, dim: int, actions: int, *, optim: OptimizerFactory = Adam) -> None:
         super().__init__()
         self.actions = actions
         self.net = _mlp(dim + actions, dim + 2)
         self.optim = optim(self.net.parameters())
 
-    def forward(self, x, a):
+    def forward(self, x: Tensor, a: Tensor) -> tuple[Tensor, Tensor, Tensor]:
         raw = self.net(torch.cat([x, F.one_hot(a.long(), self.actions).float()], -1))
         return x + raw[:, :-2], raw[:, -2], raw[:, -1]
 
-    def fit(self, batch):
+    def fit(self, batch: Batch) -> dict[str, float]:
         device = next(self.parameters()).device
         y, r, logit = self(
             features(batch["obs"], device), torch.as_tensor(batch["act"], device=device)
@@ -38,35 +40,37 @@ class Dynamics(nn.Module):
 
 
 class Planner(BasePolicy):
-    def __init__(self, model):
+    def __init__(self, model: Dynamics) -> None:
         super().__init__()
         self.model = model
 
-    def act(self, x, state, valid):
+    def act(self, obs: Obs, state: State, valid: Tensor | None) -> tuple[Tensor, None]:
         # Two-step lookahead. Replan after the next real observation.
+        if not isinstance(obs, Tensor):
+            raise TypeError("planning expects vector observations")
         n = self.model.actions
-        actions = torch.arange(n, device=x.device).repeat(len(x))
-        y, reward, logit = self.model(x.repeat_interleave(n, 0), actions)
+        actions = torch.arange(n, device=obs.device).repeat(len(obs))
+        y, reward, logit = self.model(obs.repeat_interleave(n, 0), actions)
         _, r2, _ = self.model(y.repeat_interleave(n, 0), actions.repeat(n))
         score = reward + 0.99 * (1 - logit.sigmoid()) * r2.view(-1, n).amax(-1)
         return masked(score.view(-1, n), valid).argmax(-1), None
 
-    def update(self, batch, *, buffer=None):
+    def update(self, batch: Batch, *, buffer: ReplayBuffer | None = None) -> dict[str, float]:
         if buffer is not None:
             buffer.check(batch)
         return self.model.fit(batch)
 
 
 class ShortRollout(BasePolicy):
-    def __init__(self, policy, model, model_buffer):
+    def __init__(self, policy: BasePolicy, model: Dynamics, model_buffer: ReplayBuffer) -> None:
         super().__init__()
         self.policy, self.model, self.model_buffer = policy, model, model_buffer
 
-    def act(self, obs, state, valid):
+    def act(self, obs: Obs, state: State, valid: Tensor | None) -> tuple[Tensor, State]:
         return self.policy.act(obs, state, valid)
 
     @torch.no_grad()
-    def imagine(self, x):
+    def imagine(self, x: Tensor) -> None:
         stream = torch.arange(len(x), device=x.device)
         state = None
         for t in range(2):
@@ -91,14 +95,12 @@ class ShortRollout(BasePolicy):
             if not len(x):
                 break
 
-    def update(self, batch, *, buffer):
+    def update(self, batch: Batch, *, buffer: ReplayBuffer) -> Metrics:
         buffer.check(batch)
         fit = self.model.fit(batch)
         self.imagine(features(batch["obs"], self.device))
         real = self.policy.update(batch, buffer=buffer)
-        imagined = self.model_buffer.sample(
-            len(batch["act"]), history_len=batch.get("history_len")
-        )
+        imagined = self.model_buffer.sample(len(batch["act"]), history_len=batch.get("history_len"))
         return {
             "fit": fit,
             "real": real,

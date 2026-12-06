@@ -3,12 +3,13 @@
 from dataclasses import dataclass, field
 from fractions import Fraction
 
-from .data import Collector, ReplayBuffer
+from ._types import Batch, Metrics
+from .data import Collector, CollectStats, ReplayBuffer
 from .data.collector import check_budget
 from .policy import BasePolicy
 
 
-def check_collection(collector, n_step, n_episode):
+def check_collection(collector: Collector, n_step: int | None, n_episode: int | None) -> None:
     check_budget(n_step, n_episode)
     if collector.buffer is None:
         raise ValueError("training requires a collector with a buffer")
@@ -20,13 +21,13 @@ class TrainStats:
     episodes: int = 0
     updates: int = 0
     samples: int = 0
-    last: dict = field(default_factory=dict)
+    last: Metrics = field(default_factory=dict)
 
-    def collected(self, result):
+    def collected(self, result: CollectStats) -> None:
         self.steps += result.n_collected_steps
         self.episodes += result.n_collected_episodes
 
-    def updated(self, batch, metrics):
+    def updated(self, batch: Batch, metrics: Metrics) -> None:
         self.last = metrics
         self.updates += 1
         self.samples += len(batch["act"])
@@ -41,14 +42,13 @@ class OnpolicyTrainer:
     episode_per_collect: int | None = None
     history_len: int | None = None
 
-    def __post_init__(self):
-        check_collection(
-            self.train_collector, self.step_per_collect, self.episode_per_collect
-        )
+    def __post_init__(self) -> None:
+        check_collection(self.train_collector, self.step_per_collect, self.episode_per_collect)
 
-    def run(self, rounds=1):
+    def run(self, rounds: int = 1) -> TrainStats:
         collector = self.train_collector
         buffer = collector.buffer
+        assert buffer is not None
         stats = TrainStats()
         for _ in range(rounds):
             if len(buffer):
@@ -75,11 +75,11 @@ class OfflineTrainer:
     batch_size: int
     history_len: int | None = None
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         if type(self.batch_size) is not int or self.batch_size <= 0:
             raise ValueError("invalid batch size")
 
-    def run(self, rounds=1):
+    def run(self, rounds: int = 1) -> TrainStats:
         stats = TrainStats()
         for _ in range(rounds):
             batch = self.buffer.sample(self.batch_size, history_len=self.history_len)
@@ -99,21 +99,16 @@ class OffpolicyTrainer:
     credit: int = field(default=0, init=False)
     history_len: int | None = None
 
-    def __post_init__(self):
-        if (
-            type(self.batch_size) is not int
-            or self.batch_size <= 0
-            or self.update_per_step < 0
-        ):
+    def __post_init__(self) -> None:
+        if type(self.batch_size) is not int or self.batch_size <= 0 or self.update_per_step < 0:
             raise ValueError("invalid batch size or update rate")
-        check_collection(
-            self.train_collector, self.step_per_collect, self.episode_per_collect
-        )
+        check_collection(self.train_collector, self.step_per_collect, self.episode_per_collect)
         self._rate = Fraction(str(self.update_per_step))
 
-    def run(self, rounds=1):
+    def run(self, rounds: int = 1) -> TrainStats:
         collector = self.train_collector
         buffer = collector.buffer
+        assert buffer is not None
         stats = TrainStats()
         for _ in range(rounds):
             result = collector.collect(

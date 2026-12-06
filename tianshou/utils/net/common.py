@@ -1,11 +1,27 @@
 """Tensor conversion, optimization and feedforward networks."""
 
+from collections.abc import Callable, Sequence
+from typing import Any, overload
+
 import torch
-from optree import tree_map
-from torch import nn
+from torch import Tensor, nn
+from torch.optim import Optimizer
+
+from ..._tree import tree_map
+from ..._types import Array, Obs, State
 
 
-def features(x, device=None):
+@overload
+def features(x: Array | Tensor, device: torch.device | str | None = None) -> Tensor: ...
+
+
+@overload
+def features(
+    x: dict[str, Any] | tuple[Any, ...], device: torch.device | str | None = None
+) -> Obs: ...
+
+
+def features(x: Any, device: torch.device | str | None = None) -> Obs:
     if isinstance(x, (dict, tuple)):
         return tree_map(lambda a: features(a, device), x)
     x = torch.as_tensor(x, device=device)
@@ -14,20 +30,25 @@ def features(x, device=None):
     return x.float() if x.is_floating_point() else x
 
 
-def optimize(optimizer, loss):
+def optimize(optimizer: Optimizer, loss: Tensor) -> float:
     optimizer.zero_grad()
     loss.backward()
     optimizer.step()
     return loss.detach().item()
 
 
-def vector(obs):
+def vector(obs: Tensor | dict[str, Tensor]) -> Tensor:
     if isinstance(obs, dict):
         obs = torch.cat((obs["observation"], obs["desired_goal"]), -1)
     return obs.float()
 
 
-def _mlp(input_dim, output_dim, hidden_sizes=(64, 64), activation=nn.ReLU):
+def _mlp(
+    input_dim: int,
+    output_dim: int,
+    hidden_sizes: Sequence[int] = (64, 64),
+    activation: Callable[[], nn.Module] = nn.ReLU,
+) -> nn.Sequential:
     layers = []
     for width in hidden_sizes:
         layers.extend((nn.Linear(input_dim, width), activation()))
@@ -38,20 +59,26 @@ def _mlp(input_dim, output_dim, hidden_sizes=(64, 64), activation=nn.ReLU):
 class MLP(nn.Sequential):
     def __init__(
         self,
-        input_dim,
-        output_dim,
-        hidden_sizes=(64, 64),
-        activation=nn.ReLU,
+        input_dim: int,
+        output_dim: int,
+        hidden_sizes: Sequence[int] = (64, 64),
+        activation: Callable[[], nn.Module] = nn.ReLU,
         *,
-        cond=0,
-        head=None,
-    ):
+        cond: int = 0,
+        head: Callable[[], nn.Module] | None = None,
+    ) -> None:
         super().__init__(*_mlp(input_dim + cond, output_dim, hidden_sizes, activation))
         if head is not None:
             self.append(head())
 
-    def forward(self, obs, state=None, *, action=None):
-        x = vector(obs)
+    def forward(
+        self,
+        input: Tensor | dict[str, Tensor],
+        state: State = None,
+        *,
+        action: Tensor | None = None,
+    ) -> tuple[Tensor, None]:
+        x = vector(input)
         if action is not None:
             if action.ndim == 3:
                 x = x[:, None].expand(-1, action.shape[1], -1)

@@ -1,20 +1,35 @@
 """Policy-side n-step targets, goal relabelling and intrinsic rewards."""
 
+from collections.abc import Callable
+
 import numpy as np
 import torch
-from optree import tree_leaves
+from torch import Tensor
+from typing_extensions import TypedDict
 
-from ..data import take
+from .._tree import tree_leaves
+from .._types import Array, Batch, Input
+from ..data import ReplayBuffer, take
+from ..utils.net import IntrinsicCuriosityModule
 from ..utils.net.common import features
 from .base import BasePolicy, mask
 
+type GoalReward = Callable[[Batch], tuple[Array, Array]]
 
-def bootstrap(reward, discount, value):
+
+def bootstrap(reward: Tensor, discount: Tensor, value: Tensor) -> Tensor:
     """An undefined value at a terminal state must not enter the target."""
     return torch.where(discount == 0, reward, reward + discount * value)
 
 
-def relabel(buffer, ids, positions, batch, path, evaluate):
+def relabel(
+    buffer: ReplayBuffer,
+    ids: Array,
+    positions: Array,
+    batch: Batch,
+    path: Batch,
+    evaluate: GoalReward,
+) -> None:
     # Reservoir sampling gives one future per origin without padding episodes.
     future = ids.copy()
     cursor = buffer.next(ids)
@@ -34,19 +49,34 @@ def relabel(buffer, ids, positions, batch, path, evaluate):
     path["rew"], path["terminated"] = evaluate(path)
 
 
+# Subclasses forward these keywords. Only the constructor below supplies defaults.
+class NStepFields(TypedDict, total=False):
+    estimation_step: int
+    her: GoalReward | None
+    icm: IntrinsicCuriosityModule | None
+
+
+class NStepArgs(NStepFields, closed=True): ...
+
+
 class NStepPolicy(BasePolicy):
-    def __init__(self, *, gamma=0.99, estimation_step=3, her=None, icm=None):
+    def __init__(
+        self,
+        *,
+        gamma: float = 0.99,
+        estimation_step: int = 3,
+        her: GoalReward | None = None,
+        icm: IntrinsicCuriosityModule | None = None,
+    ) -> None:
         super().__init__()
-        if (
-            type(estimation_step) is not int
-            or estimation_step < 1
-            or not 0 <= gamma <= 1
-        ):
+        if type(estimation_step) is not int or estimation_step < 1 or not 0 <= gamma <= 1:
             raise ValueError("invalid return settings")
         self.gamma, self.n_step = gamma, estimation_step
         self.her, self.icm = her, icm
 
-    def compute_nstep_return(self, buffer, batch):
+    def compute_nstep_return(
+        self, buffer: ReplayBuffer, batch: Batch
+    ) -> tuple[tuple[Tensor, Tensor, Input, Tensor | None], dict[str, float]]:
         buffer.check(batch)
         ids = batch["indices"]
         chain = [ids]
@@ -101,11 +131,14 @@ class NStepPolicy(BasePolicy):
         )
         return target, aux
 
-    def update(self, batch, *, buffer):
+    def learn(
+        self, batch: Batch, x: Input, r: Tensor, d: Tensor, y: Input, valid: Tensor | None
+    ) -> tuple[dict[str, float], Tensor]:
+        raise NotImplementedError
+
+    def update(self, batch: Batch, *, buffer: ReplayBuffer) -> dict[str, float]:
         if self.her:
-            batch = dict(
-                batch, obs=dict(batch["obs"]), obs_next=dict(batch["obs_next"])
-            )
+            batch = dict(batch, obs=dict(batch["obs"]), obs_next=dict(batch["obs_next"]))
         target, aux = self.compute_nstep_return(buffer, batch)
         device = target[0].device
         goal = batch["obs"]["desired_goal"] if self.her else None

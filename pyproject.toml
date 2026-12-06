@@ -1,0 +1,32 @@
+[dependency-groups]
+dev = ["ruff==0.17.5", "ty==1.1.0"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+
+[tool.ruff.lint]
+preview = true
+explicit-preview-rules = true
+select = [
+    "E", "F", "W", "I", "B", "C4", "PIE", "NPY", "PLE", "UP",
+    "ANN0", "ANN2", "PGH003", "RUF045", "RUF100",
+]
+ignore = [
+    "E501",   # Leave line wrapping to the formatter.
+    "NPY002", # Replay and exploration share the stream seeded by np.random.seed.
+]
+unfixable = ["F841"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["ANN0", "ANN2"]
+
+[tool.ty.environment]
+python-version = "3.12"
+
+[tool.ty.rules]
+missing-type-argument = "error"
+blanket-ignore-comment = "error"
+
+[tool.ty.terminal]
+error-on-warning = true

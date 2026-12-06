@@ -1,33 +1,42 @@
 """Columnar batches and a shared FIFO replay with per-stream links."""
 
 from collections import deque
+from collections.abc import Callable, Collection, Hashable, Sequence
 from copy import deepcopy
+from typing import cast
 
 import numpy as np
-from optree import tree_map, tree_map_
+from numpy.typing import ArrayLike
+from torch import Tensor
+
+from .._tree import tree_map, tree_map_
+from .._types import Array, Batch
 
 
-def own(x):
+def own[T](x: T) -> T:
     if not hasattr(x, "dtype"):
         return deepcopy(x)
     return deepcopy(x) if getattr(x.dtype, "hasobject", False) else x
 
 
-def take(batch, ids):
+def take[T](batch: T, ids: Array | slice | Sequence[int] | int) -> T:
     """Index every column, preserving batch-wide metadata such as history length."""
-    return tree_map(lambda x: own(x[ids]) if hasattr(x, "shape") else x, batch)
+    return cast(T, tree_map(lambda x: own(x[ids]) if hasattr(x, "shape") else x, batch))
 
 
-def put(dst, ids, rows, size, allocate=np.empty):
+def put(
+    dst: Batch, ids: Array, rows: Batch, size: int, allocate: Callable[..., Array] = np.empty
+) -> None:
     if not dst:
-        dst.update(tree_map(lambda x: allocate((size, *x.shape[1:]), x.dtype), rows))
+        columns = tree_map(lambda x: allocate((size, *x.shape[1:]), x.dtype), rows)
+        dst.update(cast(Batch, columns))
     tree_map_(lambda x, y: x.__setitem__(ids, own(y)), dst, rows)
 
 
 class Priorities:
     """Sum, minimum and maximum over live masses in the same binary tree."""
 
-    def __init__(self, capacity, alpha, beta):
+    def __init__(self, capacity: int, alpha: float, beta: float) -> None:
         if not (0 <= alpha < np.inf and 0 <= beta < np.inf):
             raise ValueError("invalid PER parameters")
         self.alpha, self.beta = alpha, beta
@@ -36,15 +45,11 @@ class Priorities:
         self.low = np.full_like(self.total, np.inf)
         self.high = np.zeros_like(self.total)
 
-    def set(self, ids, error=None):
+    def set(self, ids: Array, error: Array | None = None) -> None:
         if len(ids) == 0:
             return
         i = self.base + ids
-        mass = (
-            (self.high[1] or 1.0)
-            if error is None
-            else (np.abs(error) + 1e-6) ** self.alpha
-        )
+        mass = (self.high[1] or 1.0) if error is None else (np.abs(error) + 1e-6) ** self.alpha
         # Combine duplicates within this update only. A previous, larger error
         # must be allowed to decrease.
         self.total[i] = 0
@@ -58,7 +63,7 @@ class Priorities:
             self.low[i] = np.minimum(self.low[left], self.low[right])
             self.high[i] = np.maximum(self.high[left], self.high[right])
 
-    def draw(self, size):
+    def draw(self, size: int) -> tuple[Array, Array]:
         x = np.random.random(size) * self.total[1]
         i = np.ones(size, dtype=np.intp)
         while i[0] < self.base:
@@ -78,7 +83,14 @@ class ReplayBuffer:
     can omit the stream and all transition fields.
     """
 
-    def __init__(self, size, *, alpha=None, beta=0.4, stack_num=None):
+    def __init__(
+        self,
+        size: int,
+        *,
+        alpha: float | None = None,
+        beta: float = 0.4,
+        stack_num: int | None = None,
+    ) -> None:
         if (
             type(size) is not int
             or size < 1
@@ -89,14 +101,16 @@ class ReplayBuffer:
         self.priorities = None if alpha is None else Priorities(size, alpha, beta)
         self.prev = np.full(size, -1, np.intp)
         self.succ = self.prev.copy()
-        self.data, self.tail, self.prefix = {}, {}, {}
+        self.data: Batch = {}
+        self.tail: dict[Hashable, int] = {}
+        self.prefix: dict[int, deque[Array]] = {}
         self.count = 0
         self._version = object()
 
-    def __len__(self):
+    def __len__(self) -> int:
         return min(self.count, self.maxsize)
 
-    def reset(self):
+    def reset(self) -> None:
         self.count = 0
         self._version = object()
         self.tail.clear()
@@ -107,7 +121,7 @@ class ReplayBuffer:
             p = self.priorities
             self.priorities = Priorities(self.maxsize, p.alpha, p.beta)
 
-    def add(self, batch, *, overwrite=True):
+    def add(self, batch: Batch, *, overwrite: bool = True) -> None:
         """Copy one batch. Rows from each stream must be in chronological order."""
         n = len(batch["act"])
         if not overwrite and len(self) + n > self.maxsize:
@@ -137,11 +151,9 @@ class ReplayBuffer:
         if self.priorities is not None:
             self.priorities.set(ids)
 
-    def _link(self, rows, ids):
+    def _link(self, rows: Batch, ids: Array) -> None:
         end = rows["terminated"] | rows["truncated"]
-        for j, (i, key) in enumerate(
-            zip(ids.tolist(), rows["stream"].tolist(), strict=True)
-        ):
+        for j, (i, key) in enumerate(zip(ids.tolist(), rows["stream"].tolist(), strict=True)):
             if self.count >= self.maxsize:
                 old = self.data["stream"][i]
                 if self.tail.get(old) == i:
@@ -169,18 +181,19 @@ class ReplayBuffer:
                 self.tail[key] = i
             self.count += 1
 
-    def next(self, index):
+    def next(self, index: Array) -> Array:
         j = self.succ[index]
         return np.where(j < 0, index, j)
 
-    def history(self, ids, length):
+    def history(self, ids: Array, length: int) -> Array:
         rows = [ids]
         for _ in range(1, length):
             prev = rows[-1]
             rows.append(np.where(prev < 0, -1, self.prev[prev]))
         return np.stack(rows[::-1], axis=1)
 
-    def _stack(self, ids, after):
+    def _stack(self, ids: Array, after: bool) -> Array:
+        assert self.stack_num is not None
         cursor = ids
         planes = []
         for _ in range(self.stack_num):
@@ -194,11 +207,9 @@ class ReplayBuffer:
             n = int((slots[row] < 0).sum())
             first = ids[row] if n == self.stack_num else slots[row, n]
             frames[row, :n] = list(self.prefix[first])[-n:]
-        return frames.reshape(
-            len(ids), self.stack_num * frames.shape[2], *frames.shape[3:]
-        )
+        return frames.reshape(len(ids), self.stack_num * frames.shape[2], *frames.shape[3:])
 
-    def read(self, ids, fields=None):
+    def read(self, ids: Array, fields: Collection[str] | None = None) -> Batch:
         if np.asarray(ids).dtype == bool:
             ids = np.flatnonzero(ids)
         cols = {
@@ -214,7 +225,7 @@ class ReplayBuffer:
 
         return batch
 
-    def sample(self, batch_size=None, *, history_len=None):
+    def sample(self, batch_size: int | None = None, *, history_len: int | None = None) -> Batch:
         """Draw with replacement, or return all rows in stream order if batch_size is omitted."""
         if not len(self) or (
             batch_size is not None and (type(batch_size) is not int or batch_size <= 0)
@@ -243,20 +254,17 @@ class ReplayBuffer:
         batch["version"] = self._version
         return batch
 
-    def check(self, batch):
+    def check(self, batch: Batch) -> None:
         if batch["version"] is not self._version:
             raise ValueError("the sample is stale or belongs to another buffer")
 
-    def update_weight(self, batch, new_weight):
+    def update_weight(self, batch: Batch, new_weight: ArrayLike | Tensor | None) -> None:
         """Write back only to the sampled anchors, even after reordering or grouping."""
         self.check(batch)
         if self.priorities is not None and new_weight is not None:
-            if hasattr(new_weight, "detach"):
+            if isinstance(new_weight, Tensor):
                 new_weight = new_weight.detach().cpu().numpy()
             new_weight = np.asarray(new_weight)
-            if (
-                new_weight.shape != batch["indices"].shape
-                or not np.isfinite(new_weight).all()
-            ):
+            if new_weight.shape != batch["indices"].shape or not np.isfinite(new_weight).all():
                 raise ValueError("expected one finite error per sampled row")
             self.priorities.set(batch["indices"], new_weight)
