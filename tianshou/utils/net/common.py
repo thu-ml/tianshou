@@ -586,15 +586,15 @@ class BranchingNet(ActionReprNet):
         act_args: ArgsType | None = None,
     ) -> None:
         """
-        :param state_shape: int or a sequence of int of the shape of state.
+        :param state_shape: shape of one observation. If ``common_hidden_sizes`` is omitted
+            or empty, the value and action heads receive the flattened observation directly.
         :param num_branches: number of action dimensions in the environment.
             Each branch represents one independent action dimension.
             For example, in a robot with 7 joints, you would set this to 7.
         :param action_per_branch: Number of possible discrete values for each action dimension.
              For example, if each joint can have 3 positions (left, center, right),
              you would set this to 3.
-        :param common_hidden_sizes: widths of the shared hidden layers. If omitted or empty,
-            the value and action heads receive the flattened observation directly.
+        :param common_hidden_sizes: shape of the common MLP network passed in as a list.
         :param value_hidden_sizes: shape of the value MLP network passed in as a list.
         :param action_hidden_sizes: shape of the action MLP network passed in as a list.
         :param norm_layer: use which normalization before activation, e.g.,
