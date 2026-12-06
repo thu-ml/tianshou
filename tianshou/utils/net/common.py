@@ -575,7 +575,7 @@ class BranchingNet(ActionReprNet):
         self,
         *,
         state_shape: int | Sequence[int],
-        num_branches: int = 0,
+        num_branches: int = 1,
         action_per_branch: int = 2,
         common_hidden_sizes: list[int] | None = None,
         value_hidden_sizes: list[int] | None = None,
@@ -593,7 +593,8 @@ class BranchingNet(ActionReprNet):
         :param action_per_branch: Number of possible discrete values for each action dimension.
              For example, if each joint can have 3 positions (left, center, right),
              you would set this to 3.
-        :param common_hidden_sizes: shape of the common MLP network passed in as a list.
+        :param common_hidden_sizes: widths of the shared hidden layers. If omitted or empty,
+            the value and action heads receive the flattened observation directly.
         :param value_hidden_sizes: shape of the value MLP network passed in as a list.
         :param action_hidden_sizes: shape of the action MLP network passed in as a list.
         :param norm_layer: use which normalization before activation, e.g.,
@@ -607,45 +608,36 @@ class BranchingNet(ActionReprNet):
             nn.ReLU.
         """
         super().__init__()
-        common_hidden_sizes = common_hidden_sizes or []
-        value_hidden_sizes = value_hidden_sizes or []
-        action_hidden_sizes = action_hidden_sizes or []
+        if num_branches <= 0:
+            raise ValueError(f"num_branches must be positive, got {num_branches}")
+        if action_per_branch <= 0:
+            raise ValueError(f"action_per_branch must be positive, got {action_per_branch}")
 
         self.num_branches = num_branches
         self.action_per_branch = action_per_branch
-        # common network
-        common_input_dim = int(np.prod(state_shape))
-        common_output_dim = 0
         self.common = MLP(
-            input_dim=common_input_dim,
-            output_dim=common_output_dim,
-            hidden_sizes=common_hidden_sizes,
+            input_dim=int(np.prod(state_shape)),
+            hidden_sizes=common_hidden_sizes or (),
             norm_layer=norm_layer,
             norm_args=norm_args,
             activation=activation,
             act_args=act_args,
         )
-        # value network
-        value_input_dim = common_hidden_sizes[-1]
-        value_output_dim = 1
         self.value = MLP(
-            input_dim=value_input_dim,
-            output_dim=value_output_dim,
-            hidden_sizes=value_hidden_sizes,
+            input_dim=self.common.output_dim,
+            output_dim=1,
+            hidden_sizes=value_hidden_sizes or (),
             norm_layer=norm_layer,
             norm_args=norm_args,
             activation=activation,
             act_args=act_args,
         )
-        # action branching network
-        action_input_dim = common_hidden_sizes[-1]
-        action_output_dim = action_per_branch
         self.branches = nn.ModuleList(
             [
                 MLP(
-                    input_dim=action_input_dim,
-                    output_dim=action_output_dim,
-                    hidden_sizes=action_hidden_sizes,
+                    input_dim=self.common.output_dim,
+                    output_dim=action_per_branch,
+                    hidden_sizes=action_hidden_sizes or (),
                     norm_layer=norm_layer,
                     norm_args=norm_args,
                     activation=activation,
