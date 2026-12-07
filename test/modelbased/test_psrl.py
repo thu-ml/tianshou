@@ -8,7 +8,7 @@ import torch
 from torch.utils.tensorboard import SummaryWriter
 
 from tianshou.algorithm import PSRL
-from tianshou.algorithm.modelbased.psrl import PSRLPolicy
+from tianshou.algorithm.modelbased.psrl import PSRLModel, PSRLPolicy
 from tianshou.data import Collector, CollectStats, ReplayBuffer, VectorReplayBuffer
 from tianshou.trainer import OnPolicyTrainerParams
 from tianshou.utils import LazyLogger, TensorboardLogger, WandbLogger
@@ -133,6 +133,41 @@ def test_psrl(args: argparse.Namespace = get_args()) -> None:
         )
     )
     assert result.best_reward >= args.reward_threshold
+
+
+@pytest.mark.parametrize("epsilon", [0.0, 0.01])
+def test_psrl_reward_posterior(epsilon: float) -> None:
+    """A tried pair's posterior mean depends only on its rewards; an untried pair keeps its prior."""
+    # One state and three actions. Actions 0 and 1 have different prior means and get the
+    # same reward, whose square overflows float16. Their prior std of 2**-10 overflows
+    # float16 when inverted and squared. Action 2 is never tried.
+    reward = 256.0
+    rew_count = np.array([[1.0, 1.0, 0.0]])
+    posteriors = []
+    for dtype in (np.float64, np.float16):
+        model = PSRLModel(
+            trans_count_prior=np.ones((1, 3, 1)),
+            rew_mean_prior=np.array([[0.0, reward, 1.0]], dtype=dtype),
+            rew_std_prior=np.array([[2**-10, 2**-10, 0.5]], dtype=dtype),
+            gamma=0.9,
+            epsilon=epsilon,
+        )
+        model.observe(
+            trans_count=rew_count[..., None],
+            rew_sum=reward * rew_count,
+            rew_square_sum=reward**2 * rew_count,
+            rew_count=rew_count,
+        )
+        assert model.rew_mean[0, 0] == model.rew_mean[0, 1] == reward
+        assert model.rew_std[0, 0] == model.rew_std[0, 1]
+        assert 0.0 < model.rew_std[0, 0] < 1.0
+        assert model.rew_mean[0, 2] == 1.0
+        assert model.rew_std[0, 2] == 0.5
+        posteriors.append((model.rew_mean, model.rew_std))
+        # A NaN reward made value iteration loop forever.
+        model.solve_policy()
+    float64_posterior, float16_posterior = posteriors
+    np.testing.assert_array_equal(float64_posterior, float16_posterior)
 
 
 def test_psrl_update_with_float16_rewards() -> None:
