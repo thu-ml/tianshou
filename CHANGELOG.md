@@ -22,6 +22,13 @@
   fields. Update handlers that caught `AttributeError` or `AssertionError` for these errors.
   Pass both `terminated` and `truncated`. The buffer derives `done` from them
   ([#1219](https://github.com/thu-ml/tianshou/issues/1219)).
+* `PSRL` keeps the reward prior for state-action pairs without observed rewards, and the
+  posterior mean of the other pairs depends only on their observed rewards, as its
+  docstring says. Before, untried pairs' reward standard deviation dropped from 1 to
+  0.0035 after the first update (with `rew_mean_prior=0` and the default `epsilon`), and a
+  nonzero `rew_mean_prior` or `epsilon=0` could make it NaN, which made value iteration
+  loop forever. The reward prior and statistics are now float64, so float16 priors no
+  longer overflow, and integer priors work.
 * `BCQ` now perturbs the VAE's candidate next actions with the target perturbation model
   when computing critic targets, as in the paper. It used to bootstrap from the
   unperturbed VAE samples and never used `actor_perturbation_target`.
