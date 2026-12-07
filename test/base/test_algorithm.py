@@ -25,6 +25,7 @@ from tianshou.data import Batch, Collector, ReplayBuffer, VectorReplayBuffer
 from tianshou.data.collector import CollectActionBatchProtocol
 from tianshou.data.types import DistBatchProtocol, RolloutBatchProtocol
 from tianshou.env import DummyVectorEnv
+from tianshou.env.atari.atari_wrapper import FrameStack
 from tianshou.utils.net.common import Net, Recurrent
 from tianshou.utils.net.discrete import DiscreteActor, DiscreteCritic, IntrinsicCuriosityModule
 from tianshou.utils.torch_utils import policy_within_training_step
@@ -125,8 +126,13 @@ def test_nested_wrappers_step_all_lr_schedulers_once(
         assert owner.lr_schedulers[0].optimizer.param_groups[0]["lr"] == pytest.approx(2e-4)
 
 
-@pytest.mark.parametrize(("stack_num", "with_icm"), [(1, False), (1, True), (2, False)])
-def test_ppo_reuses_recurrent_state_from_collection(stack_num: int, with_icm: bool) -> None:
+@pytest.mark.parametrize(
+    ("stack_num", "with_icm", "env_stack"),
+    [(1, False, False), (1, True, False), (2, False, False), (2, False, True)],
+)
+def test_ppo_reuses_recurrent_state_from_collection(
+    stack_num: int, with_icm: bool, env_stack: bool
+) -> None:
     policy = DiscreteActorPolicy(
         actor=Recurrent(layer_num=1, state_shape=1, action_shape=2, hidden_layer_size=8),
         action_space=gym.spaces.Discrete(2),
@@ -146,11 +152,15 @@ def test_ppo_reuses_recurrent_state_from_collection(stack_num: int, with_icm: bo
             torch.as_tensor(rollout_batch.act)
         ).detach()
 
-    env = DummyVectorEnv(
-        [lambda: gym.wrappers.TimeLimit(MoveToRightEnv(10), 2), lambda: MoveToRightEnv(10)]
-    )
+    def make_env() -> gym.Env:
+        env = MoveToRightEnv(10)
+        return FrameStack(env, stack_num) if env_stack else env
+
+    env = DummyVectorEnv([lambda: gym.wrappers.TimeLimit(make_env(), 2), make_env])
     algorithm = wrap_with_icm(ppo) if with_icm else ppo
-    buffer = VectorReplayBuffer(8, len(env), stack_num=stack_num)
+    buffer = VectorReplayBuffer(
+        8, len(env), stack_num=stack_num, save_only_last_obs=env_stack, sample_avail=env_stack
+    )
     collector: Collector = Collector(algorithm, env, buffer, on_step_hook=record_logp)
     collector.collect(n_step=2, reset_before_collect=True)
     # Both episodes continue across a buffer reset, then only the first one ends.
@@ -172,7 +182,7 @@ def test_ppo_reuses_recurrent_state_from_collection(stack_num: int, with_icm: bo
     policy.register_forward_hook(check_logp)
     with policy_within_training_step(policy):
         algorithm.update(buffer, batch_size=2, repeat=2)
-    assert checked == 2 * len(buffer)
+    assert checked == 2 * len(buffer.sample_indices(0)) > 0
 
 
 def test_icm_without_scheduler_steps_ppo_lr_once_per_update() -> None:

@@ -19,7 +19,9 @@ class PPO(A2C):
     For recurrent actors, PPO evaluates each action with the state saved before
     that decision. Gradients stop at this state. If replay adds a frame stack,
     the actor uses only the current frame and the critic keeps the full stack.
-    Stacks supplied by the environment are preserved.
+    With ``save_only_last_obs=True``, both use the stack reconstructed by replay.
+    Clearing the buffer mid-episode discards earlier frames. Store full observations
+    or set ``sample_avail=True`` to exclude incomplete stacks in that case.
     """
 
     def __init__(
@@ -155,7 +157,8 @@ class PPO(A2C):
         state = getattr(batch.get("policy"), "hidden_state_in", None)
         if state is not None and "ppo_actor_input" in batch.get_keys():
             batch = Batch(batch, **batch.ppo_actor_input)
-        dist = self.policy(batch, state=state).dist
+        result = self.policy(batch) if state is None else self.policy(batch, state)
+        dist = result.dist
         return dist, dist.log_prob(batch.act)
 
     def _preprocess_batch(
