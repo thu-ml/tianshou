@@ -1,5 +1,6 @@
 """Discrete Q-learning with scalar, categorical and quantile targets."""
 
+import math
 from typing import NotRequired, Unpack, cast
 
 import torch
@@ -102,7 +103,7 @@ class DQNPolicy(NStepPolicy):
         self, batch: Columns, x: Input, returns: NStepReturn
     ) -> tuple[dict[str, float], Tensor]:
         loss, error = self.objective(x, batch["act"].long(), returns, mask(batch.get("info", {})))
-        value = optimize(self.optim, weighted(loss, batch))
+        value = optimize(self.optim, weighted(loss, batch.get("weight")))
         self.updates += 1
         if self.target_update_freq and self.updates % self.target_update_freq == 0:
             soft_update(self.model_old, self.model, self.tau)
@@ -153,14 +154,23 @@ class C51Policy(DQNPolicy):
     support: Tensor
 
     def __init__(
-        self, model: nn.Module, num_atoms: int = 51, limit: float = 10, **opts: Unpack[_DQNArgs]
+        self,
+        model: nn.Module,
+        num_atoms: int = 51,
+        *,
+        v_min: float = -10.0,
+        v_max: float = 10.0,
+        **opts: Unpack[_DQNArgs],
     ) -> None:
+        if type(num_atoms) is not int or num_atoms < 2:
+            raise ValueError("num_atoms must be an integer of at least two")
+        if not -math.inf < v_min < v_max < math.inf:
+            raise ValueError("expected finite v_min < v_max")
         super().__init__(model, **opts)
-        if type(num_atoms) is not int or num_atoms < 2 or limit <= 0:
-            raise ValueError("need at least two atoms and a positive support limit")
-        self.register_buffer(
-            "support", torch.linspace(-limit, limit, num_atoms, device=self.device)
-        )
+        support = torch.linspace(v_min, v_max, num_atoms, device=self.device)
+        if not (support[1:] > support[:-1]).all():
+            raise ValueError("support atoms must be distinct at the chosen precision")
+        self.register_buffer("support", support)
 
     def logits(self, net: nn.Module, x: Input, state: State = None) -> tuple[Tensor, State]:
         z, state = _forward(net, x, state)
@@ -199,20 +209,11 @@ class Quantiles(TypedDict):
     loss: NotRequired[Tensor]
 
 
-class QRDQNPolicy(DQNPolicy):
-    def __init__(self, model: nn.Module, num_quantiles: int = 16, **opts: Unpack[_DQNArgs]) -> None:
-        super().__init__(model, **opts)
-        if type(num_quantiles) is not int or num_quantiles < 1:
-            raise ValueError("num_quantiles must be a positive integer")
-        self.num_quantiles = num_quantiles
-
+class _QuantilePolicy(DQNPolicy):
     def distribution(
         self, net: nn.Module, x: Input, state: State = None
     ) -> tuple[Quantiles, State]:
-        raw, state = _forward(net, x, state)
-        tau = (torch.arange(self.num_quantiles, device=raw.device) + 0.5) / self.num_quantiles
-        q = raw.view(len(raw), -1, self.num_quantiles)
-        return {"q": q, "tau": tau.expand(len(raw), -1), "mass": 1 / self.num_quantiles}, state
+        raise NotImplementedError
 
     def _compute_q_value(
         self, net: nn.Module, obs: Input, state: State = None, valid: Tensor | None = None
@@ -244,6 +245,22 @@ class QRDQNPolicy(DQNPolicy):
         return loss, diff.detach().abs().mean((1, 2))
 
 
+class QRDQNPolicy(_QuantilePolicy):
+    def __init__(self, model: nn.Module, num_quantiles: int = 16, **opts: Unpack[_DQNArgs]) -> None:
+        super().__init__(model, **opts)
+        if type(num_quantiles) is not int or num_quantiles < 1:
+            raise ValueError("num_quantiles must be a positive integer")
+        self.num_quantiles = num_quantiles
+
+    def distribution(
+        self, net: nn.Module, x: Input, state: State = None
+    ) -> tuple[Quantiles, State]:
+        raw, state = _forward(net, x, state)
+        tau = (torch.arange(self.num_quantiles, device=raw.device) + 0.5) / self.num_quantiles
+        q = raw.view(len(raw), -1, self.num_quantiles)
+        return {"q": q, "tau": tau.expand(len(raw), -1), "mass": 1 / self.num_quantiles}, state
+
+
 class IQNPolicy(QRDQNPolicy):
     def distribution(
         self, net: nn.Module, x: Input, state: State = None
@@ -254,7 +271,12 @@ class IQNPolicy(QRDQNPolicy):
         return {"q": net(h, tau), "tau": tau, "mass": 1 / self.num_quantiles}, state
 
 
-class FQFPolicy(QRDQNPolicy):
+class FQFPolicy(_QuantilePolicy):
+    def __init__(self, model: nn.Module, **opts: Unpack[_DQNArgs]) -> None:
+        if not callable(getattr(model, "proposal", None)):
+            raise ValueError("FQF needs a fraction proposal. Set num_fractions on QuantileHead.")
+        super().__init__(model, **opts)
+
     def distribution(
         self, net: nn.Module, x: Input, state: State = None
     ) -> tuple[Quantiles, State]:

@@ -65,9 +65,12 @@ A custom PyTorch module implements `y, state = net(obs, state=None)`. Memory ten
 
 A fixed value in a numerical check is one test input. Set coefficients on the policy or network that uses them. Change the update-to-data ratio on the trainer. Keep the same collector and replay calls.
 
+The [discrete CartPole example](examples/discrete.py) sets `v_min=0, v_max=100` for C51 and Rainbow and sets FQF's `num_fractions` on the network. A reward of 1 per step at γ = 0.99 gives an upper bound of 100 on the discounted return.
+
 Run [PPO on CartPole](examples/onpolicy.py) to change clipping and advantage settings, [REDQ on Pendulum](examples/pendulum.py) to change the critic ensemble and update schedule, and [discrete CQL](examples/offline.py) to change the number of quantiles per action.
 
 ```sh
+python -m examples.discrete
 python -m examples.onpolicy
 python -m examples.pendulum
 python -m examples.offline

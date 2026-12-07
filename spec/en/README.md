@@ -75,6 +75,8 @@ Unmasked, equally weighted BC needs only `obs` and `act`, even with a recurrent 
 
 Use a consistent column structure, trailing shapes and dtypes across writes. Store variable content in appropriately sized or object arrays. Replay snapshots data on write. The current implementation also deep-copies object arrays on read. This costs time proportional to the contents and requires Python objects that support `deepcopy`. Ordinary array slices in a `Batch` can be views.
 
+`Batch(data)` shares the column values. `Batch(batch_dict=data, copy=True)` deep-copies the values, including keyword fields and nested mutable objects. To store a column named `copy` or `batch_dict`, put it in the input dictionary, e.g. `Batch({"copy": flags})`. Currently, iterating over a batch yields column names. Use `b.keys()` for names and `b[i]` for row `i`.
+
 **Cross-module check.** At a time limit, only action 0 is legal at the current state and only action 1 at the final state. With reward 1, discount 0.5 and final Q values `[2, 10]`, the target is 6 even at the end of replay. Using the reset observation or the earlier mask would change it.
 
 ## 3. Replay, history and sampling
@@ -93,6 +95,8 @@ Capacity C, frames per observation K, history length L and return horizon n are 
 Use a consistent `stream` column for ordered replay. Each ID identifies one sequence at a time. Termination or truncation ends the segment. When adding rows manually, use a fresh ID after a gap.
 
 Repeated calls to `collect` on the same collector continue unfinished episodes. A new collector resets its environments and starts fresh trajectories for their IDs, even when reusing a saved buffer. Existing rows keep their final observations and both boundary flags. If handing a running environment to another collector, use `drain=True` on the last collection to finish any outstanding actions.
+
+For example, save a CartPole replay after step 3 of an unfinished episode. Two consecutive steps earning 1 give a two-step reward of 1.99 at γ = 0.99. If the environment restarts after step 3, the target for step 3 is `1 + 0.99 * V(obs_next[2])`. The first reward after restart belongs to a new episode.
 
 Uniform replay is the default. Supplying `alpha` enables [proportional PER](https://arxiv.org/abs/1511.05952). Here the combined absolute error e gives mass `m = (e + ε)^α`, with `ε > 0` and `α ≥ 0`. Draw with `P(i) = mᵢ / Σⱼ mⱼ`. The current weights `wᵢ = (minⱼ P(j) / P(i))^β` use all live rows and `β ≥ 0`. New rows inherit the current maximum mass, or 1 for an empty pool. With α = 0, sampling is uniform. With β = 0, weights are one.
 
@@ -121,6 +125,8 @@ On-policy training normally starts from the saved behavior state just before the
 ## 5. Policy updates
 
 `ReplayBuffer` determines temporal adjacency. Policies decide how to use it. TD methods share n-step returns. Policy gradients share return and advantage calculations. A new algorithm can specialize its action distribution, estimate, target or loss through shared functions or inheritance. `update` samples once and calls `learn`. The TD family computes returns before its loss and writes priorities once after a successful step. Policy gradients prepare a rollout before optimizing minibatches. Override a loss to reuse these steps.
+
+When implementing a TD update, call `returns, metrics = policy.compute_nstep_return(batch, buffer)` with rows sampled from that buffer. It follows `batch.buffer_indices`, uses the requested history, and returns the accumulated reward, bootstrap discount, final model input and action mask. With HER it relabels goals in the supplied batch. With ICM it also updates the curiosity model. After learning, call `buffer.update_weight(batch.buffer_indices, errors)` with one finite, unweighted error per selected row, in the same order. Uniform replay ignores this call. The built-in `learn` already does both steps.
 
 ### Returns and advantages
 

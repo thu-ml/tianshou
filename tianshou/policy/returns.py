@@ -92,8 +92,9 @@ class NStepPolicy(BasePolicy):
         self.her_ratio, self.icm = her_ratio, icm
 
     def compute_nstep_return(
-        self, buffer: ReplayBuffer, batch: Batch | Columns
+        self, batch: Batch | Columns, buffer: ReplayBuffer
     ) -> tuple[NStepReturn, dict[str, float]]:
+        """Follow batch.buffer_indices in the source buffer. HER relabels goals in batch."""
         ids = batch["buffer_indices"]
         chain = [ids]
         for _ in range(1, self.n_step):
@@ -156,11 +157,11 @@ class NStepPolicy(BasePolicy):
     def learn(self, batch: Batch | Columns, *, buffer: ReplayBuffer) -> dict[str, float]:
         if self.her:
             batch = dict(batch, obs=dict(batch["obs"]), obs_next=dict(batch["obs_next"]))
-        target, aux = self.compute_nstep_return(buffer, batch)
+        target, aux = self.compute_nstep_return(batch, buffer)
         device = target.reward.device
         goal = batch["obs"]["desired_goal"] if self.her else None
         x, _ = self.inputs(buffer, batch, goal=goal)
         batch = dict(batch, act=torch.as_tensor(batch["act"], device=device))
         metrics, priority = self.optimize_batch(batch, x, target)
-        buffer.update_weight(batch, priority)
+        buffer.update_weight(batch["buffer_indices"], priority)
         return metrics | aux

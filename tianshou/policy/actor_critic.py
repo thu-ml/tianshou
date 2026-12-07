@@ -73,7 +73,7 @@ class _ActorCritic(NStepPolicy):
     def update_critic(
         self, batch: Columns, x: Input, y: Input, q: Tensor, td: Tensor
     ) -> dict[str, float]:
-        return {"critic": optimize(self.critic_optim, weighted(td.square(), batch))}
+        return {"critic": optimize(self.critic_optim, weighted(td.square(), batch.get("weight")))}
 
     def optimize_batch(
         self, batch: Columns, x: Input, returns: NStepReturn

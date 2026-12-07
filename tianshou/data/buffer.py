@@ -212,7 +212,7 @@ class ReplayBuffer:
                 if fields is None or key in fields:
                     batch[key] = self._stack(ids, key == "obs_next")
 
-        return Batch(**batch)
+        return Batch(batch)
 
     def sample(self, batch_size: int | None = None, *, history_len: int | None = None) -> Batch:
         """Draw with replacement, or read all rows in stream order.
@@ -246,13 +246,17 @@ class ReplayBuffer:
         batch["buffer_indices"] = ids
         return batch
 
-    def update_weight(self, batch: Batch | Columns, new_weight: ArrayLike | Tensor | None) -> None:
-        """Write back only to the sampled anchors, even after reordering or grouping."""
-        if self.priorities is not None and new_weight is not None:
-            if isinstance(new_weight, Tensor):
-                new_weight = new_weight.detach().cpu().numpy()
-            new_weight = np.asarray(new_weight)
-            ids = batch["buffer_indices"]
-            if new_weight.shape != ids.shape or not np.isfinite(new_weight).all():
-                raise ValueError("expected one finite error per sampled row")
-            self.priorities.set(ids, new_weight)
+    def update_weight(self, index: Array, new_weight: ArrayLike | Tensor | None) -> None:
+        """Pair the selected batch.buffer_indices with unweighted errors in the same order."""
+        if self.priorities is None or new_weight is None:
+            return
+        if not isinstance(index, np.ndarray) or index.ndim != 1 or index.dtype.kind not in "iu":
+            raise ValueError("pass batch.buffer_indices as a vector of integers")
+        if ((index < 0) | (index >= len(self))).any():
+            raise IndexError("replay index out of range")
+        if isinstance(new_weight, Tensor):
+            new_weight = new_weight.detach().cpu().numpy()
+        errors = np.asarray(new_weight)
+        if errors.shape != index.shape or not np.isfinite(errors).all():
+            raise ValueError("expected one finite error per sampled row")
+        self.priorities.set(index.astype(np.intp, copy=False), errors)

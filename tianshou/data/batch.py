@@ -19,8 +19,14 @@ class Batch:
     __slots__ = ("_data",)
     _data: Columns
 
-    def __init__(self, data: "Batch | Columns | None" = None, /, **fields: Any) -> None:
-        object.__setattr__(self, "_data", fields if data is None else dict(data, **fields))
+    def __init__(
+        self, batch_dict: "Batch | Columns | None" = None, copy: bool = False, **fields: Any
+    ) -> None:
+        """Share column values by default. Pass copy=True for independent nested data."""
+        if type(copy) is not bool:
+            raise TypeError("copy must be a bool. Pass a column named 'copy' in batch_dict.")
+        columns = fields if batch_dict is None else dict(batch_dict, **fields)
+        object.__setattr__(self, "_data", deepcopy(columns) if copy else columns)
 
     def __len__(self) -> int:
         return min((len(x) for x in tree_leaves(self._data) if hasattr(x, "ndim")), default=0)
@@ -61,7 +67,7 @@ class Batch:
             # Even a contiguous one-element view can have a negative stride, which torch rejects.
             if min(key.strides, default=0) < 0:
                 key = key.copy()
-        return Batch(**take(self._data, key))
+        return Batch(take(self._data, key))
 
     def __iter__(self) -> Iterator[str]:
         return iter(self._data)

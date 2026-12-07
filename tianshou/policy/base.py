@@ -51,9 +51,9 @@ def soft_update(target: nn.Module, source: nn.Module, tau: float) -> None:
         t.copy_(p)
 
 
-def weighted(errors: Tensor, batch: Batch | Columns) -> Tensor:
-    if "weight" in batch:
-        errors = errors * torch.as_tensor(batch["weight"], device=errors.device)
+def weighted(errors: Tensor, weight: Array | Tensor | None) -> Tensor:
+    if weight is not None:
+        errors = errors * torch.as_tensor(weight, device=errors.device)
     return errors.mean()
 
 
@@ -229,5 +229,5 @@ class BasePolicy(nn.Module):
         if not action.is_floating_point():
             action = action.int()
         memory = None if new is None else tree_map(lambda h: h.detach().cpu().numpy(), new)
-        extra = decision[2] if len(decision) == 3 else {}
-        return Batch(act=action.cpu().numpy(), state=memory, **extra)
+        extra = decision[2] if len(decision) == 3 else None
+        return Batch(extra, act=action.cpu().numpy(), state=memory)

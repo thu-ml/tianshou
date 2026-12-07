@@ -29,8 +29,8 @@ if __name__ == "__main__":
     noisy = MLP(4, 64, head=lambda: Dueling(64, 2, 51, NoisyLinear))
     policies = {
         "Double DQN with dueling heads": DQNPolicy(dueling, is_double=True),
-        "C51": C51Policy(MLP(4, 2 * 51), limit=100),
-        "Rainbow": C51Policy(noisy, limit=100, eps=0, is_double=True, estimation_step=3),
+        "C51": C51Policy(MLP(4, 2 * 51), v_min=0, v_max=100),
+        "Rainbow": C51Policy(noisy, v_min=0, v_max=100, eps=0, is_double=True, estimation_step=3),
         "QR-DQN": QRDQNPolicy(MLP(4, 2 * 16), num_quantiles=16),
         "IQN": IQNPolicy(QuantileHead(MLP(4, 64, head=nn.ReLU), 64, 2)),
         "FQF": FQFPolicy(QuantileHead(MLP(4, 64, head=nn.ReLU), 64, 2, num_fractions=16)),

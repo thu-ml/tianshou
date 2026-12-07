@@ -171,7 +171,7 @@ class Collector:
 
     def _policy_action(self, frame: Columns, live: Array) -> Columns:
         state = take(self.state["state"], live) if self.state else None
-        batch = Batch(**frame)
+        batch = Batch(frame)
         result = dict(self.policy(batch) if state is None else self.policy(batch, state=state))
         new = result.pop("state", None)
         if new is not None:

@@ -41,7 +41,7 @@ from .returns import NStepFields, NStepReturn
 
 class ImitationPolicy(BasePolicy):
     def __init__(
-        self, model: nn.Module, continuous: bool = False, *, optim: OptimizerFactory = Adam
+        self, model: nn.Module, *, continuous: bool = False, optim: OptimizerFactory = Adam
     ) -> None:
         super().__init__()
         self.model, self.continuous = model, continuous
@@ -66,7 +66,7 @@ class ImitationPolicy(BasePolicy):
                 a.long(),
                 reduction="none",
             )
-        return {"bc": optimize(self.optim, weighted(loss, batch))}
+        return {"bc": optimize(self.optim, weighted(loss, batch.get("weight")))}
 
 
 class TD3BCPolicy(TD3Policy):
@@ -150,7 +150,8 @@ class CQLPolicy(SACPolicy):
     ) -> dict[str, float]:
         if self.cql_weight == 0:
             return super().update_critic(batch, x, y, q, td)
-        penalty = weighted(self.penalty(x, y, batch["act"], q), batch)
+        weight = batch.get("weight")
+        penalty = weighted(self.penalty(x, y, batch["act"], q), weight)
         stats = {}
         if self.lagrange_threshold is not None:
             gap = penalty - self.lagrange_threshold
@@ -160,7 +161,7 @@ class CQLPolicy(SACPolicy):
                 self.cql_log_alpha.clamp_(self.log_min, self.log_max)
             stats["cql_alpha"] = multiplier.detach().item()
             penalty = multiplier.detach() * gap
-        stats["critic"] = optimize(self.critic_optim, weighted(td.square(), batch) + penalty)
+        stats["critic"] = optimize(self.critic_optim, weighted(td.square(), weight) + penalty)
         return stats
 
 
@@ -249,7 +250,7 @@ class BCQPolicy(_ActorCritic):
         z = mu + log_std.exp() * torch.randn_like(mu)
         kl = (mu.square() + (2 * log_std).exp() - 1 - 2 * log_std).mean(-1) / 2
         mse = (_forward(self.decoder, x, action=z)[0].tanh() - a).square().mean(-1)
-        vae = optimize(self.vae_optim, weighted(mse + self.kl_weight * kl, batch))
+        vae = optimize(self.vae_optim, weighted(mse + self.kl_weight * kl, batch.get("weight")))
         metrics, error = super().optimize_batch(batch, x, returns)
         return dict(metrics, vae=vae), error
 
@@ -294,7 +295,7 @@ class DiscreteBCQPolicy(DQNPolicy):
             legal = torch.isfinite(logits)
             norm = logits.masked_fill(~legal, 0).square().sum(-1) / legal.sum(-1)
             ce = ce + self.imitation_logits_penalty * norm
-        bc = optimize(self.imitator_optim, weighted(ce, batch))
+        bc = optimize(self.imitator_optim, weighted(ce, batch.get("weight")))
         metrics, error = super().optimize_batch(batch, x, returns)
         return dict(metrics, bc=bc), error
 

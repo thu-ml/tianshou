@@ -43,12 +43,12 @@ class Atari(nn.Sequential):
 
 
 class NoisyLinear(nn.Linear):
-    def __init__(self, in_features: int, out_features: int, *, std_init: float = 0.5) -> None:
+    def __init__(self, in_features: int, out_features: int, noisy_std: float = 0.5) -> None:
         super().__init__(in_features, out_features)
-        if not 0 <= std_init < math.inf:
+        if not 0 <= noisy_std < math.inf:
             raise ValueError("invalid noise scale")
-        self.ws = nn.Parameter(torch.full_like(self.weight, std_init / in_features**0.5))
-        self.bs = nn.Parameter(torch.full_like(self.bias, std_init / out_features**0.5))
+        self.ws = nn.Parameter(torch.full_like(self.weight, noisy_std / in_features**0.5))
+        self.bs = nn.Parameter(torch.full_like(self.bias, noisy_std / out_features**0.5))
 
     def noise(self, n: int) -> Tensor:
         x = self.weight.new_empty(n).normal_()
@@ -88,6 +88,8 @@ class QuantileHead(nn.Module):
         self.embedding = nn.Sequential(nn.Linear(32, dim), nn.ReLU())
         self.head = nn.Linear(dim, actions)
         if num_fractions is not None:
+            if type(num_fractions) is not int or num_fractions < 1:
+                raise ValueError("num_fractions must be a positive integer")
             self.proposal = nn.Linear(dim, num_fractions)
 
     def forward(self, h: Tensor, tau: Tensor) -> Tensor:
