@@ -87,8 +87,8 @@ class ReplayBuffer:
     def __len__(self) -> int:
         return min(self.count, self.maxsize)
 
-    def end_streams(self, streams: Iterable[Hashable]) -> None:
-        """Start new segments on the next add, preserving all recorded transitions."""
+    def _end_streams(self, streams: Iterable[Hashable]) -> None:
+        """Detach unfinished trajectories for the IDs a new collector resets."""
         for stream in streams:
             self.tail.pop(stream, None)
 

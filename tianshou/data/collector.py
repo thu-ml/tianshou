@@ -113,7 +113,7 @@ class Collector:
         self._quota_start = 0
         env.async_reset()
         if buffer is not None:
-            buffer.end_streams(range(self.size))
+            buffer._end_streams(range(self.size))
 
     def _receive(self, stats: CollectStats, overwrite: bool, remaining: Array | None) -> Array:
         ids, frame, feedback = receive(self.env)
