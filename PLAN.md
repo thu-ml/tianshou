@@ -80,9 +80,9 @@ For REDQ, use a single environment to reproduce the paper's order of one transit
 
 | Family | Settings to vary independently |
 | --- | --- |
-| DQN | Choose `tau` for soft targets or `target_update_freq` for periodic copies. Frequency zero uses the online network. The default is a soft update of 0.05. Use `clip_loss_grad` for scalar Huber loss. |
+| DQN | Training starts at `eps=0.1`. Change it with `set_eps`. For targets, choose `tau` for soft updates (default 0.05) or `target_update_freq` for periodic copies. Frequency zero uses the online network. Use `clip_loss_grad` for scalar Huber loss. |
 | HER and ICM | `her` evaluates rewards and terminations for substituted goals. `her_ratio` controls their probability. Set `reward_scale` and `forward_loss_weight` on the curiosity module. |
-| PPO | The default clip is 0.2. Dual and value clipping, advantage normalization, advantage recomputation and running return normalization are opt-in. Keep the behavior statistics with the actions. For manually supplied rollouts without them, use an unchanged, reproducible behavior policy. |
+| PPO and GAIL | The defaults are `eps_clip=0.2` and `advantage_normalization=True`. Dual and value clipping, advantage recomputation and running return normalization are opt-in. Keep the behavior statistics with the actions. For manually supplied rollouts without them, use an unchanged, reproducible behavior policy. |
 | DDPG, TD3 and TD3+BC | Supply one critic for DDPG and two for TD3. Choose the exploration noise standard deviation or disable it with `None`. TD3 adds `policy_noise`, `noise_clip` and `update_actor_freq`. TD3+BC uses `alpha` for the normalized Q term. Use `actor_optim` and `critic_optim` to override the common optimizer factory separately. |
 | BCQ | Set `forward_sampled_times`, `num_sampled_action`, `phi`, `lmbda`, `kl_weight`, `latent_dim` and `latent_clip`. Discrete BCQ has a relative action threshold and an imitation logit penalty. |
 | CQL | Continuous CQL adds `temperature`, `num_repeat_actions` and `cql_weight`. A `lagrange_threshold` enables a separate multiplier with `cql_alpha_lr`, `alpha_min` and `alpha_max`. Discrete CQL defaults to 200 quantiles and `min_q_weight=10`. Zero conservative weight recovers the matching base objective. |

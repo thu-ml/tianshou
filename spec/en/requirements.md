@@ -24,14 +24,14 @@ The [use cases](#use-cases) give each user goal a stable number. Use the checkbo
 - [ ] **11** Optionally prefill replay with random legal actions before off-policy learning to avoid repeatedly sampling the first few transitions. Skip this with sufficient data.
 - [ ] **12** Use nested dictionary observations and recover the original values of regular, copyable `info` fields, including strings, tuples, records and mutable objects.
 - [ ] **13** Change the legal discrete actions at every step. Apply the right mask to random choices, exploration, greedy selection and target estimates.
-- [ ] **14** Train in bounded continuous action spaces. Send legal actions and account for the same transformation in log probabilities when needed.
+- [ ] **14** Train in bounded continuous action spaces. Store actions and compute log probabilities in normalized coordinates. Send actions scaled to the environment bounds.
 - [ ] **15** Distinguish true termination from time limits under automatic reset. Use the actual final observation and information for learning.
 
 ### Replay and history
 
-- [ ] **16** Share bounded replay across interleaved trajectories. Draw random rows or read whole trajectories in order. Also learn from independent transitions without assigning stream IDs.
+- [ ] **16** Share bounded replay across interleaved trajectories. Draw random rows or read whole trajectories in order. Omit `stream` for independent transitions.
 - [ ] **17** Use one-step TD returns by default. Choose a longer horizon or change the discount on existing data. Stop at the last available step of each segment.
-- [ ] **18** Choose uniform replay or PER. Update the correct anchors after duplication, shuffling or grouping by player.
+- [ ] **18** Choose uniform replay or PER. Adjust the importance weights during training. Update the correct anchors after duplication, shuffling or grouping by player.
 - [ ] **19** Train Atari agents under a memory budget. Store single-frame increments and reconstruct complete current and next stacks.
 - [ ] **20** Combine Atari frame stacking, recurrent training, multi-step returns and PER. Choose the training window independently of stack depth and reward horizon.
 
@@ -89,17 +89,17 @@ The [use cases](#use-cases) give each user goal a stable number. Use the checkbo
 | Cases | Requirement | Minimum check | Specification |
 | --- | --- | --- | --- |
 | 08, 09 | Use one collector for EnvPool and Python `SubprocVectorEnv`. | Check full Python batches and full or reordered partial EnvPool results. Pair actions and results per environment. Surface worker exceptions and stop collection after close. | [Environments](README.md#2-environments-collection-and-batches) |
-| 12 | Preserve nested observations and regular, copyable metadata. | `batch[rows]` must align strings, structured records and objects with `batch.obs` and `batch.buffer_indices`. Iteration yields `len(batch)` rows in order. `batch.keys()` gives column names. An integer selects one row and removes the batch axis. A one-element list or slice keeps it. Check repeated indices and empty masks. Mutate a nested input after `Batch(data, copy=True)` and check that the copy stays unchanged. Reuse environment buffers without corrupting history. Convert only numerical inputs required by the model. | [Batches](README.md#2-environments-collection-and-batches) · [Inputs](README.md#4-networks-actions-and-memory) |
+| 12 | Preserve nested observations and regular, copyable metadata. | `batch[rows]` must align strings, structured records and objects with `batch.obs` and `batch.buffer_indices`. Iteration yields `len(batch)` rows in order. `batch.keys()` gives column names. Construct two rows from lists and merge columns with `batch.update(batch=y)`. An integer selects one row and removes the batch axis. A one-element list or slice keeps it. Check repeated indices and empty masks. Mutate a nested input after `Batch(data, copy=True)` and check that the copy stays unchanged. Reuse environment buffers without corrupting history. Convert only numerical inputs required by the model. | [Batches](README.md#2-environments-collection-and-batches) · [Inputs](README.md#4-networks-actions-and-memory) |
 | 15 | Distinguish termination, external time limits and reset. | Use different current and final masks. A true termination needs no final value. A time limit uses the real final observation. If a target needs a next action and none is legal, report the error. | [Counterexample](README.md#2-environments-collection-and-batches) · [Boundaries](README.md#returns-and-advantages) |
 
 ### Replay and multi-step learning
 
 | Cases | Requirement | Minimum check | Specification |
 | --- | --- | --- | --- |
-| 16 | Learn from interleaved trajectories or independent rows. | With no stream IDs, adjacent rows are independent. A full read covers every live row once. Complete learning and priority feedback on the original buffer before adding or resetting. Draw fresh samples after a write. | [Replay](README.md#3-replay-history-and-sampling) |
+| 16 | Learn from interleaved trajectories or independent rows. | With no stream IDs, adjacent rows are independent. A full read covers every live row once. After wraparound, select slots by ID and verify both directions of each link. Complete learning and priority feedback on the original buffer before adding or resetting. Draw fresh samples after a write. | [Replay](README.md#3-replay-history-and-sampling) |
 | 19, 20 | Store stacked observations incrementally. | After boundary frames, each additional continuous step costs about one frame. Recover both stacks pixel by pixel across life loss, resets and wraparound. | [Frames](README.md#3-replay-history-and-sampling) |
 | 17, 20 | Vary stack depth, training history and return horizon independently. | `sample` chooses the history length. The policy sets `estimation_step`. Both default to 1. At fixed anchors, varying history preserves raw frames, rewards and sampling weights. | [History](README.md#3-replay-history-and-sampling) · [Returns](README.md#returns-and-advantages) |
-| 18, 20 | Choose uniform sampling or PER. | Check probabilities and weights for the selected PER rule. Combine duplicate signals independently of order. Feed back unweighted errors at the sampled anchors even when returns end elsewhere. | [Priorities](README.md#3-replay-history-and-sampling) · [Feedback](README.md#5-policy-updates) |
+| 18, 20 | Choose uniform sampling or PER. | Changing β affects subsequent weights and leaves sampling probabilities alone. Combine duplicate signals independently of order. Feed back unweighted errors at the sampled anchors even when returns end elsewhere. | [Priorities](README.md#3-replay-history-and-sampling) · [Feedback](README.md#5-policy-updates) |
 
 ### Offline data and demonstrations
 
@@ -116,7 +116,7 @@ The [use cases](#use-cases) give each user goal a stable number. Use the checkbo
 | 05, 21, 22, 23 | Start with an MLP or Atari CNN, then substitute a custom model. | Run the model independently. Support separate or shared actor/critic encoders. Interpret multiple predictions separately from memory. | [Networks](README.md#4-networks-actions-and-memory) |
 | 05, 20, 24 | Swap the model while retaining every other call. | For each of the 25 algorithms, omitting `history_len` must match setting it to 1. Support networks that accept one observation at a time. Check state and reset per stream. With an explicit longer window, check gradients through earlier inputs of the same episode. | [State and gradients](README.md#4-networks-actions-and-memory) |
 | 25 | Infer, learn and change device with the same model. | Preserve category IDs, including multidimensional byte arrays. Normalize byte images once in the image encoder. Keep model parameters, running statistics and optimizer state usable after migration. | [Devices](README.md#4-networks-actions-and-memory) |
-| 13, 14 | Choose legal discrete and bounded continuous actions. | Respect masks in random, exploratory and greedy decisions. Even a very negative sole legal score must win. Scale continuous actions to the bounds and account for the transform in log probabilities. | [Actions](README.md#4-networks-actions-and-memory) |
+| 13, 14 | Choose legal discrete and bounded continuous actions. | Respect masks in random, exploratory and greedy decisions. Even a very negative sole legal score must win. Check the log density after squashing and the action sent after scaling to the environment bounds. | [Actions](README.md#4-networks-actions-and-memory) |
 
 ### Algorithms and rewards
 
@@ -125,7 +125,7 @@ The [use cases](#use-cases) give each user goal a stable number. Use the checkbo
 | Cases | Requirement | Minimum check | Specification |
 | --- | --- | --- | --- |
 | 26, 27, 28 | Compare DQN variants and handle branching actions. | Vary action selection, target evaluation, architecture or distribution representation independently. Check predictions and targets on a small fixed batch. | [Discrete Q-learning](algorithms.md#discrete-q-learning) |
-| 29 | Compare policy gradients under a common collection loop. | Use episodic returns, advantages with a baseline, clipping or trust regions, preserving the required behavior data. Change the PPO clip and recompute advantages between epochs. Keep the original action log probabilities and value clipping reference fixed. | [Policy gradients](algorithms.md#policy-gradients) |
+| 29 | Compare policy gradients under a common collection loop. | Use episodic returns, advantages with a baseline, clipping or trust regions, preserving the required behavior data. Vary the PPO clip and advantage normalization. Optionally recompute GAE between epochs. Keep the original action log probabilities and value clipping reference fixed. | [Policy gradients](algorithms.md#policy-gradients) |
 | 30 | Compare deterministic and stochastic policies and vary the number of critics. | Check targets, policy gradients, entropy and critic aggregation for the chosen algorithm. Exercise both directions of temperature adaptation and check the configured update schedule. | [Actor-critic](algorithms.md#off-policy-actor-critic) |
 | 38 | Add a loss or value estimate. | Reuse family-specific n-step, GAE and priority handling. Changing a target formula with the same inputs requires no recollection or replay format change. | [Updates](README.md#5-policy-updates) |
 | 36, 37 | Use HER, ICM or both on a trajectory. | Relabel goals, rewards and terminations together. Add bonuses on surviving steps only, once per use of the original data. | [Returns](README.md#returns-and-advantages) |
@@ -134,7 +134,7 @@ The [use cases](#use-cases) give each user goal a stable number. Use the checkbo
 
 | Cases | Requirement | Minimum check | Specification |
 | --- | --- | --- | --- |
-| 39 | Select shared, independent or frozen policies per player. | Reorder players and environments. Check action, reward, memory and priority feedback by player ID. Count a simultaneous move once per environment. Preserve frozen parameters and keep global state separate from player memory. | [Multi-agent](README.md#7-extensions-and-composition) |
+| 39 | Select shared, independent or frozen policies per player. | Assign one policy to two positions in the list. Reorder players and environments. Check action, reward, memory and priority feedback by player ID. Count a simultaneous move once per environment. Preserve frozen parameters and keep global state separate from player memory. | [Multi-agent](README.md#7-extensions-and-composition) |
 | 40 | Compare candidate actions with an external model. | Only the chosen action reaches the environment. More candidate evaluations cannot advance the environment or live memory. | [Planning](README.md#7-extensions-and-composition) |
 | 41 | Learn from real observations and short simulated continuations. | Trace temporal relationships, weights and priority writes separately for each source. Distinguish model-predicted termination from an exhausted simulation budget. | [Rollouts](README.md#7-extensions-and-composition) |
 

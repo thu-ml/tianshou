@@ -17,7 +17,7 @@ if __name__ == "__main__":
     np.random.seed(7)
     torch.manual_seed(7)
     shared = player()
-    team = MultiAgentPolicyManager(shared, shared, player())
+    team = MultiAgentPolicyManager([shared, shared, player()])
 
     # Each game has one turn. The three players share the reward for reducing distance.
     games = 32

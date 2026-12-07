@@ -8,7 +8,7 @@ from numpy.typing import ArrayLike
 from torch import Tensor
 
 from .._types import Array, Columns
-from .batch import Batch, put, take
+from .batch import Batch, Index, put, take
 
 
 class Priorities:
@@ -77,8 +77,8 @@ class ReplayBuffer:
             raise ValueError("capacity and frame stack must be positive")
         self.maxsize, self.stack_num = size, stack_num
         self.priorities = None if alpha is None else Priorities(size, alpha, beta)
-        self.prev = np.full(size, -1, np.intp)
-        self.succ = self.prev.copy()
+        self._prev = np.full(size, -1, np.intp)
+        self.succ = self._prev.copy()
         self.data: Columns = {}
         self.tail: dict[Hashable, int] = {}
         self.prefix: dict[int, deque[Array]] = {}
@@ -86,6 +86,12 @@ class ReplayBuffer:
 
     def __len__(self) -> int:
         return min(self.count, self.maxsize)
+
+    def __setstate__(self, state: Columns) -> None:
+        # Older v3 pickles stored an array under the name of the prev() method.
+        if "prev" in state:
+            state["_prev"] = state.pop("prev")
+        self.__dict__.update(state)
 
     def _end_streams(self, streams: Iterable[Hashable]) -> None:
         """Detach unfinished trajectories for the IDs a new collector resets."""
@@ -96,7 +102,7 @@ class ReplayBuffer:
         self.count = 0
         self.tail.clear()
         self.prefix.clear()
-        self.prev.fill(-1)
+        self._prev.fill(-1)
         self.succ.fill(-1)
         if self.priorities is not None:
             p = self.priorities
@@ -149,14 +155,14 @@ class ReplayBuffer:
                     del self.tail[old]
                 nxt = self.succ[i]
                 if nxt >= 0:
-                    self.prev[nxt] = -1
+                    self._prev[nxt] = -1
                 if self.stack_num:
                     history = self.prefix.pop(i)
                     if nxt >= 0:
                         history.append(self.data["frame"][i].copy())
                         self.prefix[nxt] = history
             prev = self.tail.pop(key, -1)
-            self.prev[i], self.succ[i] = prev, -1
+            self._prev[i], self.succ[i] = prev, -1
             if prev >= 0:
                 self.succ[prev] = i
             elif self.stack_num:
@@ -170,7 +176,12 @@ class ReplayBuffer:
                 self.tail[key] = i
             self.count += 1
 
-    def next(self, index: Array) -> Array:
+    def prev(self, index: int | Array) -> Array:
+        """Return the preceding slot, or the same slot at the start of a segment."""
+        j = self._prev[index]
+        return np.where(j < 0, index, j)
+
+    def next(self, index: int | Array) -> Array:
         """Return the next slot in the trajectory, or the same slot at its end."""
         j = self.succ[index]
         return np.where(j < 0, index, j)
@@ -180,7 +191,7 @@ class ReplayBuffer:
         rows = [ids]
         for _ in range(1, length):
             current = rows[-1]
-            rows.append(np.where(current < 0, -1, self.prev[current]))
+            rows.append(np.where(current < 0, -1, self._prev[current]))
         return np.stack(rows[::-1], axis=1)
 
     def _stack(self, ids: Array, after: bool) -> Array:
@@ -199,6 +210,7 @@ class ReplayBuffer:
         return frames.reshape(len(ids), self.stack_num * frames.shape[2], *frames.shape[3:])
 
     def read(self, ids: Array, fields: Collection[str] | None = None) -> Batch:
+        """Read stored columns at live slots without adding sampling metadata."""
         if np.asarray(ids).dtype == bool:
             ids = np.flatnonzero(ids)
         cols = {
@@ -207,12 +219,41 @@ class ReplayBuffer:
             if (not self.stack_num or k != "frame") and (fields is None or k in fields)
         }
         batch = take(cols, ids)
-        if self.stack_num:
+        if self.stack_num and self.data:
             for key in ("obs", "obs_next"):
                 if fields is None or key in fields:
                     batch[key] = self._stack(ids, key == "obs_next")
 
         return Batch(batch)
+
+    def _batch(self, ids: Array, length: int, *, with_end: bool) -> Batch:
+        batch = self.read(ids)
+        batch["buffer_indices"] = ids
+        if "stream" in self.data or "rew" in self.data:
+            batch["history_len"] = length
+            if with_end:
+                batch["end"] = self.succ[ids] < 0
+        return batch
+
+    def __getitem__(self, index: Index) -> Batch:
+        """Select live slots. As in 0.4.x, buffer[:] reads all rows in trajectory order."""
+        if isinstance(index, slice):
+            if index == slice(None) and len(self):
+                return self.sample()
+            ids = np.arange(*index.indices(len(self)))
+        else:
+            ids = np.asarray(index.numpy(force=True) if isinstance(index, Tensor) else index)
+            if ids.dtype == bool:
+                if ids.shape != (len(self),):
+                    raise IndexError("expected one boolean per live slot")
+                ids = np.flatnonzero(ids)
+            if ids.ndim > 1 or (ids.size and ids.dtype.kind not in "iu"):
+                raise IndexError("expected a slot or a vector of slots")
+            if ((ids < 0) | (ids >= len(self))).any():
+                raise IndexError("replay index out of range")
+            ids = ids.astype(np.intp)
+        batch = self._batch(ids.reshape(-1), 1, with_end=True)
+        return batch[0] if ids.ndim == 0 else batch
 
     def sample(self, batch_size: int | None = None, *, history_len: int | None = None) -> Batch:
         """Draw with replacement, or read all rows in stream order.
@@ -236,15 +277,15 @@ class ReplayBuffer:
             ids, weight = self.priorities.draw(batch_size)
         else:
             ids = np.random.randint(len(self), size=batch_size)
-        batch = self.read(ids)
+        batch = self._batch(ids, length, with_end=batch_size is None)
         if weight is not None:
             batch["weight"] = weight.astype(np.float32)
-        if "stream" in self.data or "rew" in self.data:
-            if batch_size is None:
-                batch["end"] = self.succ[ids] < 0
-            batch["history_len"] = length
-        batch["buffer_indices"] = ids
         return batch
+
+    def set_beta(self, beta: float) -> None:
+        if self.priorities is None or not 0 <= beta < np.inf:
+            raise ValueError("set_beta requires PER and a finite nonnegative exponent")
+        self.priorities.beta = beta
 
     def update_weight(self, index: Array, new_weight: ArrayLike | Tensor | None) -> None:
         """Pair the selected batch.buffer_indices with unweighted errors in the same order."""

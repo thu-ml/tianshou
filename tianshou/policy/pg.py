@@ -161,9 +161,10 @@ class PGPolicy(BasePolicy):
 
     def learn(self, batch: Batch | Columns, *, buffer: ReplayBuffer) -> dict[str, float]:
         if "end" not in batch or not len(batch["buffer_indices"]):
-            raise ValueError("on-policy learning needs a rollout from buffer.sample()")
+            raise ValueError("expected a nonempty rollout from buffer.sample() or buffer[ids]")
         device = self.device
         batch = dict(batch)
+        batch.setdefault("info", {})
         x = self.inputs(buffer, batch)
         # A row selection can remove a successor or put a different stream next.
         ids = batch["buffer_indices"]
@@ -264,7 +265,7 @@ class PPOPolicy(A2CPolicy):
         eps_clip: float = 0.2,
         dual_clip: float | None = None,
         value_clip: bool = False,
-        advantage_normalization: bool = False,
+        advantage_normalization: bool = True,
         recompute_advantage: bool = False,
         **opts: Unpack[_A2CArgs],
     ) -> None:

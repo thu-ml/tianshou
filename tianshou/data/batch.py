@@ -1,6 +1,6 @@
 """Row selection for aligned columns of arrays and tensors."""
 
-from collections.abc import Callable, ItemsView, Iterator, KeysView, Sequence
+from collections.abc import Callable, ItemsView, Iterator, KeysView, Sequence, ValuesView
 from copy import deepcopy
 from typing import Any, cast, overload
 
@@ -13,6 +13,16 @@ from .._types import Array, Columns
 type Index = Array | slice | Sequence[int] | int | np.integer[Any] | Tensor
 
 
+def _column(value: Any) -> Any:
+    if isinstance(value, list):
+        return np.asarray(value)
+    if type(value) is dict:
+        return {k: _column(v) for k, v in value.items()}
+    if type(value) is tuple:
+        return tuple(map(_column, value))
+    return value
+
+
 class Batch:
     """Iterate over rows. Use b.keys() for names, b[0] for a row and b[:1] for a batch."""
 
@@ -22,11 +32,19 @@ class Batch:
     def __init__(
         self, batch_dict: "Batch | Columns | None" = None, copy: bool = False, **fields: Any
     ) -> None:
-        """Share column values by default. Pass copy=True for independent nested data."""
+        """Share arrays and tensors by default. Convert list columns to NumPy arrays."""
         if type(copy) is not bool:
             raise TypeError("copy must be a bool. Pass a column named 'copy' in batch_dict.")
-        columns = fields if batch_dict is None else dict(batch_dict, **fields)
-        object.__setattr__(self, "_data", deepcopy(columns) if copy else columns)
+        object.__setattr__(self, "_data", {})
+        if batch_dict is not None:
+            self.update(batch_dict)
+        if fields:
+            self.update(fields)
+        if copy:
+            object.__setattr__(self, "_data", deepcopy(self._data))
+
+    def __repr__(self) -> str:
+        return f"Batch({self._data!r})"
 
     def __len__(self) -> int:
         return min((len(x) for x in tree_leaves(self._data) if hasattr(x, "ndim")), default=0)
@@ -40,14 +58,17 @@ class Batch:
     def __setitem__(self, name: str, value: Any) -> None:
         if not isinstance(name, str):
             raise TypeError("assign a column by name")
-        self._data[name] = value
+        self._data[name] = _column(value)
 
     __setattr__ = __setitem__
 
-    def update(self, data: "Columns | Batch | None" = None, /, **fields: Any) -> None:
-        if data is not None:
-            self._data.update(data)
-        self._data.update(fields)
+    def update(self, batch: "Columns | Batch | None" = None, **fields: Any) -> None:
+        if isinstance(batch, Batch):
+            self._data.update(batch._data)
+        elif batch is not None:
+            fields = batch | fields if fields else batch
+        for name, value in fields.items():
+            self[name] = value
 
     @overload
     def __getitem__(self, key: str) -> Any: ...
@@ -67,7 +88,12 @@ class Batch:
             # Even a contiguous one-element view can have a negative stride, which torch rejects.
             if min(key.strides, default=0) < 0:
                 key = key.copy()
-        return Batch(take(self._data, key))
+        if not self._data and not isinstance(key, slice) and np.size(key):
+            raise IndexError("no rows in an empty Batch")
+        # A selected object can itself be a list. Preserve it as a row value.
+        rows = Batch()
+        rows._data.update(take(self._data, key))
+        return rows
 
     def __iter__(self) -> Iterator["Batch"]:
         return (self[i] for i in range(len(self)))
@@ -81,11 +107,17 @@ class Batch:
     def keys(self) -> KeysView[str]:
         return self._data.keys()
 
+    def values(self) -> ValuesView[Any]:
+        return self._data.values()
+
     def items(self) -> ItemsView[str, Any]:
         return self._data.items()
 
-    def __reduce__(self) -> tuple[type["Batch"], tuple[Columns]]:
-        return Batch, (self._data,)
+    def __getstate__(self) -> Columns:
+        return self._data.copy()
+
+    def __setstate__(self, state: Columns) -> None:
+        object.__setattr__(self, "_data", state)
 
 
 def own[T](x: T) -> T:

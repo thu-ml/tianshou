@@ -297,7 +297,7 @@ class DiscreteBCQPolicy(DQNPolicy):
             ce = ce + self.imitation_logits_penalty * norm
         bc = optimize(self.imitator_optim, weighted(ce, batch.get("weight")))
         metrics, error = super().optimize_batch(batch, x, returns)
-        return dict(metrics, bc=bc), error
+        return {"loss/q": metrics["loss"], "loss/bc": bc}, error
 
 
 class DiscreteCQLPolicy(QRDQNPolicy):

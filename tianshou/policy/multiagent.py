@@ -1,6 +1,6 @@
 """Route simultaneous players to independent or shared policies."""
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 
 import numpy as np
 from torch import Tensor, nn
@@ -12,7 +12,7 @@ from .base import BasePolicy
 
 
 class MultiAgentPolicyManager(BasePolicy):
-    def __init__(self, *policies: BasePolicy) -> None:
+    def __init__(self, policies: Sequence[BasePolicy]) -> None:
         super().__init__()
         unique = list(dict.fromkeys(policies))
         self.policies = nn.ModuleList(unique)

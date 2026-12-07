@@ -107,7 +107,7 @@ class DQNPolicy(NStepPolicy):
         self.updates += 1
         if self.target_update_freq and self.updates % self.target_update_freq == 0:
             soft_update(self.model_old, self.model, self.tau)
-        return {"q": value}, error
+        return {"loss": value}, error
 
 
 class _QFields(NStepFields, total=False):
