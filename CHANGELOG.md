@@ -22,6 +22,9 @@
   fields. Update handlers that caught `AttributeError` or `AssertionError` for these errors.
   Pass both `terminated` and `truncated`. The buffer derives `done` from them
   ([#1219](https://github.com/thu-ml/tianshou/issues/1219)).
+* `BCQ` now perturbs the VAE's candidate next actions with the target perturbation model
+  when computing critic targets, as in the paper. It used to bootstrap from the
+  unperturbed VAE samples and never used `actor_perturbation_target`.
 
 ## Documentation
 
