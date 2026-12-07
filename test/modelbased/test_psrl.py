@@ -133,28 +133,35 @@ def test_psrl(args: argparse.Namespace = get_args()) -> None:
     assert result.best_reward >= args.reward_threshold
 
 
-@pytest.mark.parametrize("rew_mean_prior", [0.0, 1.0])
-def test_psrl_reward_posterior(rew_mean_prior: float) -> None:
-    """Untried state-action pairs keep the reward prior; observed ones get a finite std."""
-    n_state, n_action = 2, 2
-    model = PSRLModel(
-        trans_count_prior=np.ones((n_state, n_action, n_state)),
-        rew_mean_prior=np.full((n_state, n_action), rew_mean_prior),
-        rew_std_prior=np.ones((n_state, n_action)),
-        gamma=0.9,
-        epsilon=0.01,
-    )
-    # A single transition from state 0 with action 0 and reward 0.
-    trans_count = np.zeros((n_state, n_action, n_state))
-    trans_count[0, 0, 1] = 1
-    rew_count = np.zeros((n_state, n_action))
-    rew_count[0, 0] = 1
-    model.observe(trans_count, np.zeros_like(rew_count), np.zeros_like(rew_count), rew_count)
-
-    assert np.isfinite(model.rew_std).all()
-    assert 0.0 < model.rew_std[0, 0] < 1.0
-    untried = rew_count == 0
-    np.testing.assert_array_equal(model.rew_std[untried], 1.0)
-    np.testing.assert_allclose(model.rew_mean[untried], rew_mean_prior)
-    # A NaN reward made value iteration loop forever.
-    model.solve_policy()
+@pytest.mark.parametrize("epsilon", [0.0, 0.01])
+def test_psrl_reward_posterior(epsilon: float) -> None:
+    """A tried pair's posterior depends only on its rewards; an untried pair keeps its prior."""
+    # One state and three actions. Actions 0 and 1 have different prior means and get the
+    # same reward, whose square overflows float16. Action 2 is never tried.
+    reward = 256.0
+    rew_count = np.array([[1.0, 1.0, 0.0]])
+    posteriors = []
+    for dtype in (np.float64, np.float16):
+        model = PSRLModel(
+            trans_count_prior=np.ones((1, 3, 1)),
+            rew_mean_prior=np.array([[0.0, reward, 1.0]], dtype=dtype),
+            rew_std_prior=np.array([[1.0, 1.0, 0.5]], dtype=dtype),
+            gamma=0.9,
+            epsilon=epsilon,
+        )
+        model.observe(
+            trans_count=rew_count[..., None],
+            rew_sum=reward * rew_count,
+            rew_square_sum=reward**2 * rew_count,
+            rew_count=rew_count,
+        )
+        assert model.rew_mean[0, 0] == model.rew_mean[0, 1] == reward
+        assert model.rew_std[0, 0] == model.rew_std[0, 1]
+        assert 0.0 < model.rew_std[0, 0] < 1.0
+        assert model.rew_mean[0, 2] == 1.0
+        assert model.rew_std[0, 2] == 0.5
+        posteriors.append((model.rew_mean, model.rew_std))
+        # A NaN reward made value iteration loop forever.
+        model.solve_policy()
+    for float64_stat, float16_stat in zip(*posteriors, strict=True):
+        np.testing.assert_array_equal(float64_stat, float16_stat)
