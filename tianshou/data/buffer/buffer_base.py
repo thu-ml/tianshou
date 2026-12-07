@@ -65,7 +65,6 @@ class ReplayBuffer:
         "rew",
         "terminated",
         "truncated",
-        "done",
     }
 
     def __init__(
@@ -442,15 +441,16 @@ class ReplayBuffer:
         for key in batch.get_keys():
             new_batch.__dict__[key] = batch[key]
         batch = new_batch
-        batch.__dict__["done"] = np.logical_or(batch.terminated, batch.truncated)
 
-        # has to be done after preprocess batch
         if not self._required_keys_for_add.issubset(
             batch.get_keys(),
         ):
+            missing_keys = sorted(self._required_keys_for_add.difference(batch.get_keys()))
             raise ValueError(
-                f"Input batch must have the following keys: {self._required_keys_for_add}",
+                f"Input batch is missing required keys: {missing_keys}. "
+                f"Required keys are: {sorted(self._required_keys_for_add)}",
             )
+        batch.__dict__["done"] = np.logical_or(batch.terminated, batch.truncated)
 
         batch_is_stacked = False
         """True when instead of passing a batch of shape (len(data)), a batch of shape (1, len(data)) is passed."""
