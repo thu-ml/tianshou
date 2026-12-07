@@ -29,6 +29,7 @@ if __name__ == "__main__":
         max_grad_norm=0.5,
         advantage_normalization=True,
         recompute_advantage=True,
+        reward_normalization=True,
         repeat=4,
         batch_size=64,
     )

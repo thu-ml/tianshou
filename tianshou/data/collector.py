@@ -110,7 +110,10 @@ class Collector:
         self.state: Columns = {}
         self.returns = np.zeros(self.size)
         self.lengths = np.zeros(n, np.int64)
+        self._quota_start = 0
         env.async_reset()
+        if buffer is not None:
+            buffer.end_streams(range(self.size))
 
     def _receive(self, stats: CollectStats, overwrite: bool, remaining: Array | None) -> Array:
         ids, frame, feedback = receive(self.env)
@@ -207,9 +210,8 @@ class Collector:
     ) -> CollectStats:
         """Collect whole batches until the step or episode budget is reached.
 
-        With exact=True, assign the requested episodes to environments in advance
-        and report only their returns and lengths. All completed steps still count
-        and go to replay when a buffer is attached.
+        With exact=True, divide the scored episodes evenly and rotate any
+        remainder across calls. All completed steps count and go to attached replay.
 
         Random warm-up finishes all outstanding actions before returning.
         Use drain=True and overwrite=False for an on-policy rollout.
@@ -219,8 +221,10 @@ class Collector:
         if exact:
             if n_episode is None:
                 raise ValueError("exact requires n_episode")
-            per_env, extra = divmod(n_episode, len(self.env))
-            remaining = per_env + (np.arange(len(self.env)) < extra)
+            n = len(self.env)
+            per_env, extra = divmod(n_episode, n)
+            remaining = per_env + ((np.arange(n) - self._quota_start) % n < extra)
+            self._quota_start = (self._quota_start + extra) % n
         stats = CollectStats()
         if self.ready.any():
             self._send(np.flatnonzero(self.ready).astype(np.int32), random)

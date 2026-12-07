@@ -25,7 +25,6 @@ from .imitation import (
     ImitationPolicy,
     TD3BCPolicy,
 )
-from .modelbased import Dynamics, Planner, ShortRollout
 from .multiagent import MultiAgentPolicyManager
 from .pg import A2CPolicy, GAILPolicy, NPGPolicy, PGPolicy, PPOPolicy, TRPOPolicy, gae
 from .returns import NStepPolicy
@@ -43,7 +42,6 @@ __all__ = [
     "DiscreteCQLPolicy",
     "DiscreteCRRPolicy",
     "DiscreteSACPolicy",
-    "Dynamics",
     "FQFPolicy",
     "GAILPolicy",
     "IQNPolicy",
@@ -53,11 +51,9 @@ __all__ = [
     "NStepPolicy",
     "PGPolicy",
     "PPOPolicy",
-    "Planner",
     "QRDQNPolicy",
     "REDQPolicy",
     "SACPolicy",
-    "ShortRollout",
     "TD3BCPolicy",
     "TD3Policy",
     "TRPOPolicy",

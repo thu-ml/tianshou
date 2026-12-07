@@ -17,7 +17,7 @@ def transpose_state(state: State) -> State:
 
 
 class Recurrent(nn.Module):
-    """Keep memory batch-first for Tianshou and layer-first for PyTorch."""
+    """Keep memory batch-first for Tianshou. None and zero both start a new sequence."""
 
     def __init__(
         self, core: nn.GRU | nn.LSTM, head: nn.Module, critic: nn.Module | None = None

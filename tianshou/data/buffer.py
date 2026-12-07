@@ -1,7 +1,7 @@
 """Columnar batches and a shared FIFO replay with per-stream links."""
 
 from collections import deque
-from collections.abc import Collection, Hashable
+from collections.abc import Collection, Hashable, Iterable
 
 import numpy as np
 from numpy.typing import ArrayLike
@@ -57,8 +57,8 @@ class ReplayBuffer:
     """One ring shared by all streams.
 
     Each stream ID identifies a source, environment and player. A terminal or
-    truncated transition closes its segment. Unordered demonstration pairs
-    can omit the stream and all transition fields.
+    truncated transition closes its segment. Without stream IDs each row
+    stands alone, including transitions with rewards and demonstration pairs.
     """
 
     def __init__(
@@ -87,6 +87,11 @@ class ReplayBuffer:
     def __len__(self) -> int:
         return min(self.count, self.maxsize)
 
+    def end_streams(self, streams: Iterable[Hashable]) -> None:
+        """Start new segments on the next add, preserving all recorded transitions."""
+        for stream in streams:
+            self.tail.pop(stream, None)
+
     def reset(self) -> None:
         self.count = 0
         self.tail.clear()
@@ -99,8 +104,13 @@ class ReplayBuffer:
 
     def add(self, batch: Batch | Columns, *, overwrite: bool = True) -> None:
         """Copy one batch. Rows from each stream must be in chronological order."""
-        if "buffer_indices" in batch:
-            raise ValueError("buffer_indices is reserved for replay samples")
+        for key in ("buffer_indices", "history_len", "end"):
+            if key in batch:
+                raise ValueError(f"{key} is reserved for replay samples")
+        if self.priorities is not None and "weight" in batch:
+            raise ValueError("weight is reserved for prioritized samples")
+        if self.data and ("stream" in batch) != ("stream" in self.data):
+            raise ValueError("expected a consistent stream column")
         if isinstance(batch, Batch):
             batch = dict(batch)
         n = len(batch["act"])
@@ -111,6 +121,8 @@ class ReplayBuffer:
                 self.add(take(batch, slice(start, start + self.maxsize)))
             return
         if self.stack_num:
+            if "stream" not in batch or "frame" in batch:
+                raise ValueError("frame compression needs stream IDs and reserves the frame column")
             obs = batch["obs"]
             c, remainder = divmod(obs.shape[1], self.stack_num)
             if not c or remainder or obs.shape != batch["obs_next"].shape:
@@ -118,8 +130,6 @@ class ReplayBuffer:
         ids = (self.count + np.arange(n)) % self.maxsize
         if "stream" in batch:
             self._link(batch, ids)
-        elif self.stack_num or "rew" in batch:
-            raise ValueError("trajectory data needs a stream ID per row")
         else:
             self.count += n
         if self.stack_num:
@@ -229,7 +239,7 @@ class ReplayBuffer:
         batch = self.read(ids)
         if weight is not None:
             batch["weight"] = weight.astype(np.float32)
-        if "stream" in self.data:
+        if "stream" in self.data or "rew" in self.data:
             if batch_size is None:
                 batch["end"] = self.succ[ids] < 0
             batch["history_len"] = length

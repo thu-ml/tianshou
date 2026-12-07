@@ -308,7 +308,6 @@ class DiscreteCQLPolicy(QRDQNPolicy):
         min_q_weight: float = 10.0,
         **opts: Unpack[_DQNArgs],
     ) -> None:
-        opts.setdefault("estimation_step", 1)
         super().__init__(model, num_quantiles, **opts)
         if not 0 <= min_q_weight < math.inf:
             raise ValueError("invalid conservative weight")

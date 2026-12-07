@@ -34,7 +34,7 @@ if __name__ == "__main__":
     buffer = ReplayBuffer(size=5)
     buffer.add(data)
 
-    # The network sees both the position and the desired goal.
-    policy = DQNPolicy(MLP(2, 2), her=reward, her_ratio=0.8, icm=IntrinsicCuriosityModule(2, 2))
+    # Accumulate up to three rewards, stopping early if the new goal is reached.
+    policy = DQNPolicy(MLP(2, 2), estimation_step=3, her=reward, icm=IntrinsicCuriosityModule(2, 2))
     print(policy.update(None, buffer))
     print("Original rewards", buffer.sample().rew)

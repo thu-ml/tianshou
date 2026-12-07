@@ -13,10 +13,17 @@ from ...data import Batch
 from .common import _mlp, features, optimize, vector
 
 
+class _AtariEncoder(nn.Sequential):
+    def forward(self, input: Tensor) -> Tensor:
+        if input.dtype == torch.uint8:
+            input = input / 255
+        return super().forward(input)
+
+
 class Atari(nn.Sequential):
     @staticmethod
     def encoder(channels: int = 4) -> nn.Sequential:
-        return nn.Sequential(
+        return _AtariEncoder(
             nn.Conv2d(channels, 32, 8, 4),
             nn.ReLU(),
             nn.Conv2d(32, 64, 4, 2),

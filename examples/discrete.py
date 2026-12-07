@@ -8,18 +8,16 @@ import numpy as np
 import torch
 from torch import nn
 
+from examples.modelbased import Dynamics, Planner, ShortRollout
 from tianshou.data import Collector, ReplayBuffer
 from tianshou.env import SubprocVectorEnv
 from tianshou.policy import (
     C51Policy,
     DiscreteSACPolicy,
     DQNPolicy,
-    Dynamics,
     FQFPolicy,
     IQNPolicy,
-    Planner,
     QRDQNPolicy,
-    ShortRollout,
 )
 from tianshou.trainer import OffpolicyTrainer
 from tianshou.utils.net import MLP, Dueling, NoisyLinear, QuantileHead

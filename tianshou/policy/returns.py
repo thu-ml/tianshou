@@ -77,7 +77,7 @@ class NStepPolicy(BasePolicy):
         self,
         *,
         gamma: float = 0.99,
-        estimation_step: int = 3,
+        estimation_step: int = 1,
         her: GoalReward | None = None,
         her_ratio: float = 0.8,
         icm: IntrinsicCuriosityModule | None = None,
@@ -112,8 +112,6 @@ class NStepPolicy(BasePolicy):
         keep = t <= stop[col]
         t, col = t[keep], col[keep]
         path = take(path, keep)
-        aux = {} if self.icm is None else {"icm": self.icm.augment(path)}
-        reward = np.bincount(col, self.gamma**t * path["rew"], minlength=len(ids))
         k = np.bincount(col, minlength=len(ids))
         discount = self.gamma**k * (stop == self.n_step)
         last = links[k - 1, np.arange(len(ids))]
@@ -122,15 +120,18 @@ class NStepPolicy(BasePolicy):
         if goal is not None:
             tail["obs_next"]["desired_goal"] = goal
         valid_actions = mask(tail.get("info_next", {}), allow_empty=True)
+        suppressed = discount == 0
         if valid_actions is not None:
             empty = ~valid_actions.any(-1, keepdim=True)
-            discount[empty.flatten(1).any(-1).numpy()] = 0
+            if empty[~suppressed].any():
+                raise ValueError("no legal action at a state that requires bootstrapping")
             valid_actions = valid_actions | empty
+        aux = {} if self.icm is None else {"icm": self.icm.augment(path)}
+        reward = np.bincount(col, self.gamma**t * path["rew"], minlength=len(ids))
         device = self.device
         data = features(tail["obs_next"], device)
         # Distribution constructors can reject NaNs even before the bootstrap
         # is masked out. Only sanitize the local copy of suppressed inputs.
-        suppressed = discount == 0
         if suppressed.any():
             for x in tree_leaves(data):
                 if x.is_floating_point():

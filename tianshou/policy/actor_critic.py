@@ -278,7 +278,6 @@ class REDQPolicy(SACPolicy):
         target_mode: Literal["min", "mean"] = "min",
         **opts: Unpack[_SACArgs],
     ) -> None:
-        opts.setdefault("estimation_step", 1)
         super().__init__(actor, critics, **opts)
         if type(subset_size) is not int or not 1 <= subset_size <= len(self.critics):
             raise ValueError("invalid REDQ subset size")

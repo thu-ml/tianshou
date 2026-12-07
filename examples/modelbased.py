@@ -1,27 +1,29 @@
-"""Examples of planning and learning from short model rollouts."""
+"""Two policies for the discrete control example. Run with python -m examples.discrete."""
 
 import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
 from torch.optim import Adam
 
-from .._tree import tree_map
-from .._types import Columns, Metrics, Obs, OptimizerFactory, State
-from ..data import Batch, ReplayBuffer
-from ..utils.net.common import _mlp, features, optimize
-from .base import BasePolicy, masked
+from tianshou._types import Columns, Metrics, Obs, OptimizerFactory, State
+from tianshou.data import Batch, ReplayBuffer, take
+from tianshou.policy import BasePolicy
+from tianshou.policy.base import masked
+from tianshou.utils.net import MLP
+from tianshou.utils.net.common import features, optimize
 
 
 class Dynamics(nn.Module):
-    # Discrete actions, continuous observations. Local to the example.
+    """Predict the next observation, reward and termination logit for a discrete action."""
+
     def __init__(self, dim: int, actions: int, *, optim: OptimizerFactory = Adam) -> None:
         super().__init__()
         self.actions = actions
-        self.net = _mlp(dim + actions, dim + 2)
+        self.net = MLP(dim + actions, dim + 2)
         self.optim = optim(self.net.parameters())
 
     def forward(self, x: Tensor, a: Tensor) -> tuple[Tensor, Tensor, Tensor]:
-        raw = self.net(torch.cat([x, F.one_hot(a.long(), self.actions).float()], -1))
+        raw, _ = self.net(torch.cat([x, F.one_hot(a.long(), self.actions).float()], -1))
         return x + raw[:, :-2], raw[:, -2], raw[:, -1]
 
     def fit(self, batch: Batch | Columns) -> dict[str, float]:
@@ -98,7 +100,7 @@ class ShortRollout(BasePolicy):
                 }
             )
             x, stream = y[~done], stream[~done]
-            state = tree_map(lambda h, done=done: h[~done], state)
+            state = take(state, ~done)
             if not len(x):
                 break
 

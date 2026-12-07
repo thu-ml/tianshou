@@ -25,8 +25,6 @@ def features(x: Any, device: torch.device | str | None = None) -> Obs:
     if isinstance(x, (dict, tuple)):
         return tree_map(lambda a: features(a, device), x)
     x = torch.as_tensor(x, device=device)
-    if x.dtype == torch.uint8 and x.ndim >= 3:
-        return x.float() / 255
     return x.float() if x.is_floating_point() else x
 
 

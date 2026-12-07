@@ -16,13 +16,14 @@ python -m examples.cartpole
 | Command · 运行命令 | What to look for | 观察重点 |
 | --- | --- | --- |
 | [`python -m examples.cartpole --model gru --rounds 2`](cartpole.py) | Use an MLP, [GRU or LSTM](recurrent.py) with the same policy, replay and trainer. | 在 MLP、[GRU 和 LSTM](recurrent.py) 之间切换，策略、采样和训练的代码保持不变。 |
-| [`python -m examples.discrete`](discrete.py) | Double and dueling DQN, C51, Rainbow, QR-DQN, IQN, FQF, discrete SAC, planning and short model rollouts. | 同一采集循环可以换用多种离散策略。模型生成的经验单独存放。 |
-| [`python -m examples.onpolicy`](onpolicy.py) | PG, A2C, PPO, NPG and TRPO. PPO also runs with a shared LSTM. | 每轮采集三局完整轨迹。PPO 的策略和价值网络可以共享 LSTM。 |
+| [`python -m examples.discrete`](discrete.py) | Double and dueling DQN, C51, three-step Rainbow, QR-DQN, IQN, FQF, discrete SAC and two [model-based examples](modelbased.py). | TD 默认用一步回报，Rainbow 显式用三步。[规划和短程模拟](modelbased.py)也沿用同一采集循环。 |
+| [`python -m examples.onpolicy`](onpolicy.py) | PG, A2C, PPO, NPG and TRPO. Try PPO with normalized value targets or a shared LSTM. | 每轮采集三局完整轨迹。PPO 分别演示价值目标归一化和策略与价值网络共享 LSTM。 |
 | [`python -m examples.pendulum`](pendulum.py) | DDPG, TD3, SAC and REDQ. Watch the actor delay, temperature and update count. | 先随机采集 256 步。REDQ 每步更新 20 次，两轮共更新 40 次。 |
 | [`python -m examples.imitation`](imitation.py) | Behavior cloning from pairs or replay, then GAIL with a separate expert buffer. | 用脚本生成专家示范。BC 只需观测和动作，GAIL 还会采集当前策略的轨迹。 |
+| [`python -m examples.checkpoint`](checkpoint.py) | Save and reload a local replay, resume BC from 10 updates and evaluate with frozen observation statistics. Only unpickle trusted files. | 保存并读回本地回放，恢复 BC 模型和优化器，从第 10 次更新继续训练。评估时冻结观测统计量。只用 pickle 读取可信文件。 |
 | [`python -m examples.offline`](offline.py) | Discrete BCQ, CQL and CRR on CartPole. Continuous BCQ, CQL and TD3+BC on Pendulum. | 先生成两份固定数据并关闭环境。六个策略各自更新 10 次，训练时环境步数为零。 |
 | [`python -m examples.goals`](goals.py) | HER and ICM on a five-step walk. The original rewards stay zero. | 用实际到达的位置替换目标，再加入好奇心奖励。回放池里的奖励保持不变。 |
-| [`python -m examples.multiagent`](multiagent.py) | Three players choose two actions each with Branching DQN. Two players share a policy. | 每人分别选择横向和纵向动作。前两人共享参数，三个玩家产生两组更新。 |
+| [`python -m examples.multiagent`](multiagent.py) | Map names to player IDs. Red and blue share a Branching DQN policy. Each game is one turn. | 把玩家名字映射到策略编号。红方和蓝方共享策略。各局都是独立的单步经验，可以省略 `stream`。 |
 | [`python -m examples.atari`](atari.py) | Pong with partial EnvPool batches, four-frame stacks, three-step returns and PER. | 每次接收四个环境中的两个结果。加 `--gru` 使用自定义网络，采样时最多回看八步。 |
 
 Only Pong requires EnvPool. It uses CUDA when available and otherwise runs on CPU.

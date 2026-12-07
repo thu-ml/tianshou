@@ -4,6 +4,7 @@ Read the [plan](PLAN.md) and the relevant use cases in [English](spec/en/require
 
 ## Design
 
+- Separate required behavior from current defaults and numerical examples. A supported option need not be enabled by default.
 - Use established Tianshou 0.4.x names for equivalent public concepts. Keep one name per concept and make examples use the same imports and keywords as the implementation.
 - Keep the manual loop usable. A collector pairs actions and feedback. `ReplayBuffer` owns storage, sample identity and chronology. A policy chooses targets and losses. The three trainers schedule collection and updates.
 - Resolve configuration where it belongs. Keep live state separate. A model accepts one observation batch and optional memory and returns predictions and optional memory. Changing the network should leave policy, sampling and trainer calls intact.

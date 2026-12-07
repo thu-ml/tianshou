@@ -22,8 +22,11 @@ if __name__ == "__main__":
     # Each game has one turn. The three players share the reward for reducing distance.
     games = 32
     offset = np.random.uniform(-2, 2, (games * 3, 2)).astype(np.float32)
-    ids = np.tile(np.arange(3), games)
-    info = {"players": {"id": ids, "env_id": np.repeat(np.arange(games), 3)}}
+    # Map stable player names to policy positions at the environment boundary.
+    players = {"red": 0, "blue": 1, "green": 2}
+    names = np.tile(["green", "red", "blue"], games)
+    ids = np.array([players[name] for name in names])
+    info = {"players": {"name": names, "id": ids, "env_id": np.repeat(np.arange(games), 3)}}
     action = team(Batch(obs=offset, info=info)).act
     remaining = offset - (2 * action - 1).astype(np.float32)
     gain = np.abs(offset).sum(1) - np.abs(remaining).sum(1)
@@ -37,11 +40,9 @@ if __name__ == "__main__":
             rew=np.repeat(reward, 3),
             obs_next=remaining,
             terminated=np.ones(len(ids), bool),
-            truncated=np.zeros(len(ids), bool),
-            stream=np.arange(len(ids)),
             info=info,
             info_next=info,
         )
     )
-    # The first two players contribute to a single update of their shared policy.
+    # Red and blue contribute to a single update of their shared policy.
     print(team.update(None, buffer))
