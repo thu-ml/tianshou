@@ -243,6 +243,7 @@ class PSRL(OnPolicyAlgorithm[PSRLPolicy]):
             in the MDP.
             If True, whenever an episode terminates, an artificial transition from the terminal state
             back to itself is added to the transition counts for all actions.
+            Truncated episodes (e.g. by a time limit) don't add one.
             This modification can help stabilize learning for terminal states that have limited samples.
             Setting to True can be beneficial in environments where episodes frequently terminate,
             ensuring that terminal states receive sufficient updates to their value estimates.
@@ -273,10 +274,12 @@ class PSRL(OnPolicyAlgorithm[PSRLPolicy]):
             obs = cast(np.ndarray, obs)
             trans_count[obs, act, obs_next] += 1
             rew_sum[obs, act] += minibatch.rew
-            rew_square_sum[obs, act] += minibatch.rew**2
+            # Square in float64. In a narrower reward dtype, squares can overflow, wrap around
+            # or lose precision.
+            rew_square_sum[obs, act] += np.square(minibatch.rew, dtype=np.float64)
             rew_count[obs, act] += 1
-            if self._add_done_loop and minibatch.done:
-                # special operation for terminal states: add a self-loop
+            if self._add_done_loop and minibatch.terminated:
+                # Add a self-loop for terminal states only. Truncation isn't termination.
                 trans_count[obs_next, :, obs_next] += 1
                 rew_count[obs_next, :] += 1
         self.policy.model.observe(trans_count, rew_sum, rew_square_sum, rew_count)

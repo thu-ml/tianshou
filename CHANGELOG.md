@@ -29,6 +29,12 @@
   nonzero `rew_mean_prior` or `epsilon=0` could make it NaN, which made value iteration
   loop forever. The reward prior and statistics are now float64, so float16 priors no
   longer overflow, and integer priors work.
+* `PSRL` now squares rewards in `float64`. For buffers loaded via `ReplayBuffer.from_data`,
+  this prevents overflow for `float16` rewards of magnitude 256 or more, wraparound for
+  integer rewards and precision loss for large `float32` rewards.
+* `PSRL(add_done_loop=True)` adds the terminal self-loop only when an episode terminates.
+  Truncated episodes used to get it too, which added a self-transition and a zero reward
+  for every action at the state where the episode was cut off.
 * `BCQ` now perturbs the VAE's candidate next actions with the target perturbation model
   when computing critic targets, as in the paper. It used to bootstrap from the
   unperturbed VAE samples and never used `actor_perturbation_target`.
