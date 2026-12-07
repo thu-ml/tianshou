@@ -2,6 +2,7 @@
 
 import math
 from collections.abc import Callable
+from contextlib import nullcontext
 from typing import Unpack
 
 import numpy as np
@@ -396,10 +397,13 @@ class NPGPolicy(A2CPolicy):
 
         gain, _ = objective()
         gradient = flatgrad(gain, params)
+        cuda_rnn = gradient.is_cuda and any(isinstance(m, nn.RNNBase) for m in self.actor.modules())
 
         def fisher(v: Tensor) -> Tensor:
-            slope = flatgrad(objective()[1], params, True)
-            return flatgrad(slope.dot(v), params) + self.damping * v
+            # cuDNN's RNN backward cannot be differentiated for the Fisher product.
+            with torch.backends.cudnn.flags(enabled=False) if cuda_rnn else nullcontext():
+                slope = flatgrad(objective()[1], params, True)
+                return flatgrad(slope.dot(v), params) + self.damping * v
 
         step = conjugate_gradient(fisher, gradient, self.cg_iters)
         start = parameters_to_vector(params).detach()
