@@ -35,6 +35,12 @@
 * `PSRL(add_done_loop=True)` adds the terminal self-loop only when an episode terminates.
   Truncated episodes used to get it too, which added a self-transition and a zero reward
   for every action at the state where the episode was cut off.
+* `BCQ` now perturbs the VAE's candidate next actions with the target perturbation model
+  when computing critic targets, as in the paper. It used to bootstrap from the
+  unperturbed VAE samples and never used `actor_perturbation_target`.
+* `Perturbation` now perturbs each candidate action with its own output when the
+  preprocess network returns a plain tensor (such as `MLP`). It used to take the first
+  row and apply that one perturbation to every candidate.
 
 ## Documentation
 

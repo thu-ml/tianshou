@@ -414,8 +414,9 @@ class Perturbation(nn.Module):
         self.phi = phi
 
     def forward(self, state: torch.Tensor, action: torch.Tensor) -> torch.Tensor:
-        # preprocess_net
-        logits = self.preprocess_net(torch.cat([state, action], -1))[0]
+        # preprocess_net may return the logits alone (e.g. MLP) or (logits, state)
+        out = self.preprocess_net(torch.cat([state, action], -1))
+        logits = out[0] if isinstance(out, tuple) else out
         noise = self.phi * self.max_action * torch.tanh(logits)
         # clip to [-max_action, max_action]
         return (noise + action).clamp(-self.max_action, self.max_action)
