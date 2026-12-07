@@ -2,6 +2,10 @@
 
 ## Algorithms and training
 
+* `PPO` now uses the actor's incoming recurrent state for both the old and current
+  action probabilities, even when a rollout starts mid-episode. `ProbabilisticActorPolicy`
+  saves this state in `policy.hidden_state_in`. `policy.hidden_state` still holds the
+  state for the next step.
 * `PrioritizedReplayBuffer` and `PrioritizedVectorReplayBuffer` now respect `sample_avail=True`
   when stacking frames. Only transitions with a complete stack determine sampling
   probabilities and importance weights, even after circular overwrites. Requesting a

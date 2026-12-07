@@ -7,14 +7,20 @@ from tianshou.algorithm import A2C
 from tianshou.algorithm.modelfree.a2c import A2CTrainingStats
 from tianshou.algorithm.modelfree.reinforce import ProbabilisticActorPolicy
 from tianshou.algorithm.optim import OptimizerFactory
-from tianshou.data import ReplayBuffer, SequenceSummaryStats, to_torch_as
+from tianshou.data import Batch, ReplayBuffer, SequenceSummaryStats, to_torch_as
 from tianshou.data.types import LogpOldProtocol, RolloutBatchProtocol
 from tianshou.utils.net.continuous import ContinuousCritic
 from tianshou.utils.net.discrete import DiscreteCritic
 
 
 class PPO(A2C):
-    """Implementation of Proximal Policy Optimization. arXiv:1707.06347."""
+    """Implementation of Proximal Policy Optimization. arXiv:1707.06347.
+
+    For recurrent actors, PPO evaluates each action with the state saved before
+    that decision. Gradients stop at this state. If replay adds a frame stack,
+    the actor uses only the current frame and the critic keeps the full stack.
+    Stacks supplied by the environment are preserved.
+    """
 
     def __init__(
         self,
@@ -143,6 +149,15 @@ class PPO(A2C):
         self.advantage_normalization = advantage_normalization
         self.recompute_adv = recompute_advantage
 
+    def _dist_and_log_prob(
+        self, batch: RolloutBatchProtocol
+    ) -> tuple[torch.distributions.Distribution, torch.Tensor]:
+        state = getattr(batch.get("policy"), "hidden_state_in", None)
+        if state is not None and "ppo_actor_input" in batch.get_keys():
+            batch = Batch(batch, **batch.ppo_actor_input)
+        dist = self.policy(batch, state=state).dist
+        return dist, dist.log_prob(batch.act)
+
     def _preprocess_batch(
         self,
         batch: RolloutBatchProtocol,
@@ -154,10 +169,18 @@ class PPO(A2C):
             self._buffer, self._indices = buffer, indices
         batch = self._add_returns_and_advantages(batch, buffer, indices)
         batch.act = to_torch_as(batch.act, batch.v_s)
+        if buffer.stack_num > 1 and hasattr(batch.get("policy"), "hidden_state_in"):
+            # The incoming state already encodes the history before this action.
+            # Keep the critic's stack intact and avoid replaying that history twice.
+            batch.policy.hidden_state_in = batch.policy.hidden_state_in[:, -1]
+            batch.ppo_actor_input = Batch(info=batch.info)[:, -1]
+            if not buffer.options["save_only_last_obs"]:
+                batch.ppo_actor_input.obs = batch.obs[:, -1]
         logp_old = []
         with torch.no_grad():
             for minibatch in batch.split(self.max_batchsize, shuffle=False, merge_last=True):
-                logp_old.append(self.policy(minibatch).dist.log_prob(minibatch.act))
+                _, logp = self._dist_and_log_prob(minibatch)
+                logp_old.append(logp)
             batch.logp_old = torch.cat(logp_old, dim=0).flatten()
         return cast(LogpOldProtocol, batch)
 
@@ -180,11 +203,11 @@ class PPO(A2C):
                 gradient_steps += 1
                 # calculate loss for actor
                 advantages = minibatch.adv
-                dist = self.policy(minibatch).dist
+                dist, logp = self._dist_and_log_prob(minibatch)
                 if self.advantage_normalization:
                     mean, std = advantages.mean(), advantages.std()
                     advantages = (advantages - mean) / (std + self._eps)  # per-batch norm
-                ratios = (dist.log_prob(minibatch.act) - minibatch.logp_old).exp().float()
+                ratios = (logp - minibatch.logp_old).exp().float()
                 ratios = ratios.reshape(ratios.size(0), -1).transpose(0, 1)
                 surr1 = ratios * advantages
                 surr2 = ratios.clamp(1.0 - self.eps_clip, 1.0 + self.eps_clip) * advantages

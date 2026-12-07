@@ -79,7 +79,9 @@ class _ICMMixin:
         batch: RolloutBatchProtocol,
     ) -> None:
         mse_loss, act_hat = self.model(batch.obs, batch.act, batch.obs_next)
-        batch.policy = Batch(orig_rew=batch.rew, act_hat=act_hat, mse_loss=mse_loss)
+        batch.policy = Batch(
+            batch.get("policy"), orig_rew=batch.rew, act_hat=act_hat, mse_loss=mse_loss
+        )
         batch.rew += to_numpy(mse_loss * self.reward_scale)
 
     @staticmethod

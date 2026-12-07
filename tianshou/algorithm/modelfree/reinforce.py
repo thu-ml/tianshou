@@ -22,7 +22,7 @@ from tianshou.data import (
     to_torch,
     to_torch_as,
 )
-from tianshou.data.batch import BatchProtocol
+from tianshou.data.batch import BatchProtocol, create_value
 from tianshou.data.types import (
     BatchWithReturnsProtocol,
     DistBatchProtocol,
@@ -174,7 +174,16 @@ class ProbabilisticActorPolicy(Policy):
         Will sample from the dist_fn, if appropriate.
         Returns a new object representing the processed batch data
         (contrary to other methods that modify the input batch inplace).
+
+        For recurrent actors, ``policy.hidden_state_in`` records the incoming
+        state for replay. A missing initial state uses the same zero convention
+        as a collector reset. The returned ``state`` is for the next decision.
         """
+        if state is not None:
+            # Advanced indexing copies even nested states before the actor can mutate
+            # them. Don't retain the rollout's computation graph in replay.
+            with torch.no_grad():
+                policy_data = Batch(hidden_state_in=state)[np.arange(len(batch.obs))]
         action_dist_input_BD, hidden_BH = self.actor(batch.obs, state=state, info=batch.info)
         # in the case that self.action_type == "discrete", the dist should always be Categorical, and D=A
         # therefore action_dist_input_BD is equivalent to logits_BA
@@ -189,6 +198,13 @@ class ProbabilisticActorPolicy(Policy):
         )
         # act is of dimension BA in continuous case and of dimension B in discrete
         result = Batch(logits=action_dist_input_BD, act=act_B, state=hidden_BH, dist=dist)
+        if hidden_BH is not None:
+            # Collector stores the outgoing state separately as policy.hidden_state.
+            if state is None:
+                policy_data = Batch(
+                    hidden_state_in=create_value(hidden_BH, len(batch.obs), stack=False)
+                )
+            result.policy = policy_data
         return cast(DistBatchProtocol, result)
 
 
