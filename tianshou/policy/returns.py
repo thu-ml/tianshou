@@ -41,12 +41,13 @@ def relabel(
 ) -> None:
     # Reservoir sampling gives one future per origin without padding episodes.
     future = ids.copy()
-    cursor = buffer.next(ids)
+    at = buffer.check(batch)
+    cursor = buffer.next(ids, at=at)
     n = 2
     while (cursor != ids).any():
         use = (cursor != ids) & (np.random.rand(len(ids)) < 1 / n)
         future[use] = cursor[use]
-        ids, cursor = cursor, buffer.next(cursor)
+        ids, cursor = cursor, buffer.next(cursor, at=at)
         n += 1
     achieved = buffer.read(future, ("obs_next",))["obs_next"]["achieved_goal"]
     goal = batch["obs"]["desired_goal"].copy()
@@ -94,11 +95,11 @@ class NStepPolicy(BasePolicy):
     def compute_nstep_return(
         self, buffer: ReplayBuffer, batch: Batch | Columns
     ) -> tuple[NStepReturn, dict[str, float]]:
-        buffer.check(batch)
+        at = buffer.check(batch)
         ids = batch["buffer_indices"]
         chain = [ids]
         for _ in range(1, self.n_step):
-            chain.append(buffer.next(chain[-1]))
+            chain.append(buffer.next(chain[-1], at=at))
         links = np.stack(chain)
         valid = np.ones_like(links, dtype=bool)
         valid[1:] = links[1:] != links[:-1]

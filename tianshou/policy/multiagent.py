@@ -44,6 +44,7 @@ class MultiAgentPolicyManager(BasePolicy):
         return Batch({name: col["value"] for name, col in columns.items()}, state=states or None)
 
     def learn(self, batch: Batch | Columns, *, buffer: ReplayBuffer) -> Metrics:
+        buffer.check(batch)
         metrics = {}
         for key, policy, rows in self.groups(batch):
             if any(param.requires_grad for param in policy.parameters()):

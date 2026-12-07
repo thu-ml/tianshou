@@ -54,7 +54,7 @@ class Priorities:
 
 
 class ReplayBuffer:
-    """One ring shared by all streams. Finish an update before the next write.
+    """One ring shared by all streams. Serialize writes and learning.
 
     Each stream ID identifies a source, environment and player. A terminal or
     truncated transition closes its segment. Unordered demonstration pairs
@@ -77,6 +77,7 @@ class ReplayBuffer:
             raise ValueError("capacity and frame stack must be positive")
         self.maxsize, self.stack_num = size, stack_num
         self.priorities = None if alpha is None else Priorities(size, alpha, beta)
+        # Links and tails hold insertion numbers. Only array access wraps at capacity.
         self.prev = np.full(size, -1, np.intp)
         self.succ = self.prev.copy()
         self.data: Columns = {}
@@ -118,7 +119,6 @@ class ReplayBuffer:
             if not c or remainder or obs.shape != batch["obs_next"].shape:
                 raise ValueError("expected matching K-frame stacks")
         ids = (self.count + np.arange(n)) % self.maxsize
-        self._version = object()
         if "stream" in batch:
             self._link(batch, ids)
         elif self.stack_num or "rew" in batch:
@@ -138,20 +138,18 @@ class ReplayBuffer:
         for j, (i, key) in enumerate(zip(ids.tolist(), rows["stream"].tolist(), strict=True)):
             if self.count >= self.maxsize:
                 old = self.data["stream"][i]
-                if self.tail.get(old) == i:
+                if self.tail.get(old) == self.count - self.maxsize:
                     del self.tail[old]
-                nxt = self.succ[i]
-                if nxt >= 0:
-                    self.prev[nxt] = -1
                 if self.stack_num:
+                    nxt = self.succ[i]
                     history = self.prefix.pop(i)
                     if nxt >= 0:
                         history.append(self.data["frame"][i].copy())
-                        self.prefix[nxt] = history
+                        self.prefix[nxt % self.maxsize] = history
             prev = self.tail.pop(key, -1)
             self.prev[i], self.succ[i] = prev, -1
             if prev >= 0:
-                self.succ[prev] = i
+                self.succ[prev % self.maxsize] = self.count
             elif self.stack_num:
                 frames = np.split(rows["obs"][j], self.stack_num)
                 if all(np.array_equal(x, frames[0]) for x in frames[1:]):
@@ -160,29 +158,35 @@ class ReplayBuffer:
                     frames = [x.copy() for x in frames]
                 self.prefix[i] = deque(frames, maxlen=self.stack_num)
             if not end[j]:
-                self.tail[key] = i
+                self.tail[key] = self.count
             self.count += 1
 
-    def next(self, index: Array) -> Array:
+    def next(self, index: Array, *, at: int | None = None) -> Array:
+        """Return the next slot visible at the given write count, or the same slot at the end."""
         j = self.succ[index]
-        return np.where(j < 0, index, j)
+        limit = self.count if at is None else at
+        return np.where((j >= 0) & (j < limit), j % self.maxsize, index)
 
-    def history(self, ids: Array, length: int) -> Array:
+    def history(self, ids: Array, length: int, *, at: int | None = None) -> Array:
+        """Look back within the sampled window, rejecting missing steps that were visible then."""
         rows = [ids]
+        oldest = max(0, self.count - self.maxsize)
+        first = oldest if at is None else max(0, at - self.maxsize)
         for _ in range(1, length):
-            prev = rows[-1]
-            rows.append(np.where(prev < 0, -1, self.prev[prev]))
+            prev = self.prev[rows[-1]]
+            valid = (rows[-1] >= 0) & (prev >= first)
+            if first < oldest and (valid & (prev < oldest)).any():
+                raise ValueError("part of the sampled history was evicted")
+            rows.append(np.where(valid, prev % self.maxsize, -1))
         return np.stack(rows[::-1], axis=1)
 
     def _stack(self, ids: Array, after: bool) -> Array:
         assert self.stack_num is not None
-        cursor = ids
-        planes = []
-        for _ in range(self.stack_num):
-            prev = np.where(cursor < 0, -1, self.prev[cursor])
-            planes.append(cursor if after else prev)
-            cursor = prev
-        slots = np.stack(planes[::-1], axis=1)
+        slots = (
+            self.history(ids, self.stack_num)
+            if after
+            else self.history(ids, self.stack_num + 1)[:, :-1]
+        )
         frames = self.data["frame"][slots]
         # On an episode start, splice only the missing leading frames.
         for row in np.flatnonzero(slots[:, 0] < 0):
@@ -233,17 +237,30 @@ class ReplayBuffer:
                 batch["end"] = self.succ[ids] < 0
             batch["history_len"] = length
         batch["buffer_indices"] = ids
-        batch["buffer_version"] = self._version
+        batch["buffer_version"] = self._version, self.count
         return batch
 
-    def check(self, batch: Batch | Columns) -> None:
-        """Require a sample from this buffer since its last add or reset."""
-        if batch["buffer_version"] is not self._version:
+    def _check_rows(self, batch: Batch | Columns) -> int:
+        source, count = batch["buffer_version"]
+        if source is not self._version:
             raise ValueError("the sample is stale or belongs to another buffer")
+        if count < self.count and self.count > self.maxsize:
+            # Writes start at count % maxsize and advance one slot per row.
+            offset = (batch["buffer_indices"] - count) % self.maxsize
+            if (offset < self.count - count).any():
+                raise ValueError("a sampled row has been overwritten")
+        return count
+
+    def check(self, batch: Batch | Columns) -> int:
+        """Check the selected rows and requested history. Return the write count at sampling."""
+        at = self._check_rows(batch)
+        if at < self.count and self.count > self.maxsize and batch.get("history_len", 1) > 1:
+            self.history(np.atleast_1d(batch["buffer_indices"]), batch["history_len"], at=at)
+        return at
 
     def update_weight(self, batch: Batch | Columns, new_weight: ArrayLike | Tensor | None) -> None:
         """Write back only to the sampled anchors, even after reordering or grouping."""
-        self.check(batch)
+        self._check_rows(batch)
         if self.priorities is not None and new_weight is not None:
             if isinstance(new_weight, Tensor):
                 new_weight = new_weight.detach().cpu().numpy()
