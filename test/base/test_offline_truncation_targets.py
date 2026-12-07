@@ -5,9 +5,11 @@ buffer, both when it is stored and when the buffer is created with ``ignore_obs_
 """
 
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 import gymnasium as gym
+import h5py
 import numpy as np
 import pytest
 import torch
@@ -29,13 +31,15 @@ REW = 1.0
 FROZEN = AdamOptimizerFactory(lr=0.0)
 
 # Each transition is (obs, obs_next, terminated, truncated). With Q(s) = s the critic
-# target is REW + GAMMA * obs_next when bootstrapping and REW otherwise.
+# target is REW + GAMMA * obs_next when bootstrapping and REW otherwise. A negative
+# observation has the value -inf, which must not leak into a target that does not bootstrap.
 # The last two entries are the expected targets with and without stored obs_next.
 SCENARIOS = [
     # A time limit: bootstrap from the stored final observation. Without it, replay
     # returns the transition itself as its successor, and only the reward is left.
     pytest.param([(2.0, 6.0, False, True)], [4.0], [REW], id="truncated"),
     pytest.param([(2.0, 6.0, True, False)], [REW], [REW], id="terminated"),
+    pytest.param([(2.0, -1.0, True, False)], [REW], [REW], id="terminated_inf_next_q"),
     pytest.param(
         [(2.0, 6.0, False, False), (6.0, 3.0, True, False)], [4.0, REW], [4.0, REW], id="running"
     ),
@@ -45,7 +49,7 @@ SCENARIOS = [
 
 
 class _StateValueCritic(torch.nn.Module):
-    """Q(s, a) = s for every action; ``num_actions`` columns for discrete critics."""
+    """Q(s, a) = s (-inf for s < 0) for every action; ``num_actions`` columns if discrete."""
 
     def __init__(self, num_actions: int = 1) -> None:
         super().__init__()
@@ -53,8 +57,9 @@ class _StateValueCritic(torch.nn.Module):
         self.num_actions = num_actions
 
     def forward(self, obs: Any, act: torch.Tensor | None = None) -> torch.Tensor:
-        obs = torch.as_tensor(obs, dtype=torch.float32)
-        return (self.scale * obs[:, :1]).expand(len(obs), self.num_actions)
+        state = torch.as_tensor(obs, dtype=torch.float32)[:, :1]
+        q = (self.scale * state).masked_fill(state < 0, float("-inf"))
+        return q.expand(len(state), self.num_actions)
 
 
 def _bcq() -> BCQ:
@@ -139,10 +144,16 @@ def _buffer(
                 terminated=terminated,
                 truncated=truncated,
                 obs_next=np.array([obs_next], dtype=np.float32),
-                info={},
             )
         )
     return buffer
+
+
+def _expected_loss(
+    transitions: list[tuple[float, float, bool, bool]], targets: list[float], loss_factor: float
+) -> float:
+    current_q = np.array([obs for obs, *_ in transitions])
+    return loss_factor * float(np.mean((current_q - np.array(targets)) ** 2))
 
 
 @pytest.mark.parametrize("ignore_obs_next", [False, True], ids=["obs_next", "ignore_obs_next"])
@@ -160,12 +171,53 @@ def test_offline_critic_targets_through_update(
 ) -> None:
     algorithm = make_algorithm()
     buffer = _buffer(transitions, act, ignore_obs_next)
-    targets = np.array(ignored_targets if ignore_obs_next else stored_targets)
-    current_q = np.array([obs for obs, *_ in transitions])
-    expected_loss = loss_factor * np.mean((current_q - targets) ** 2)
+    targets = ignored_targets if ignore_obs_next else stored_targets
+    expected_loss = _expected_loss(transitions, targets, loss_factor)
 
     with policy_within_training_step(algorithm.policy):
         stats = algorithm.update(buffer, sample_size=0)  # all transitions, in order
 
+    for name in loss_names:
+        assert getattr(stats, name) == pytest.approx(expected_loss)
+
+
+@pytest.mark.parametrize("flag_dtype", [np.uint8, np.float32])
+@pytest.mark.parametrize(("transitions", "stored_targets", "ignored_targets"), SCENARIOS)
+@pytest.mark.parametrize(("make_algorithm", "act", "loss_names", "loss_factor"), ALGORITHMS)
+def test_offline_critic_targets_from_hdf5_data(
+    make_algorithm: Callable[[], OfflineAlgorithm],
+    act: Any,
+    loss_names: list[str],
+    loss_factor: float,
+    transitions: list[tuple[float, float, bool, bool]],
+    stored_targets: list[float],
+    ignored_targets: list[float],
+    flag_dtype: type,
+    tmp_path: Path,
+) -> None:
+    """``ReplayBuffer.from_data`` keeps the numeric 0/1 dtype of the HDF5 flags."""
+    algorithm = make_algorithm()
+    obs, obs_next, terminated, truncated = (
+        np.array(column) for column in zip(*transitions, strict=True)
+    )
+    n = len(transitions)
+    columns = {
+        "obs": obs.reshape(n, 1).astype(np.float32),
+        "act": np.stack([act] * n),
+        "rew": np.full(n, REW, dtype=np.float32),
+        "terminated": terminated.astype(flag_dtype),
+        "truncated": truncated.astype(flag_dtype),
+        "done": (terminated | truncated).astype(flag_dtype),
+        "obs_next": obs_next.reshape(n, 1).astype(np.float32),
+    }
+    with h5py.File(tmp_path / "data.hdf5", "w") as f:
+        for key, value in columns.items():
+            f.create_dataset(key, data=value)
+        buffer = ReplayBuffer.from_data(**{key: f[key] for key in columns})
+
+    with policy_within_training_step(algorithm.policy):
+        stats = algorithm.update(buffer, sample_size=0)  # all transitions, in order
+
+    expected_loss = _expected_loss(transitions, stored_targets, loss_factor)
     for name in loss_names:
         assert getattr(stats, name) == pytest.approx(expected_loss)

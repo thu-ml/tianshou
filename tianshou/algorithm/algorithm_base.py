@@ -652,18 +652,19 @@ class Algorithm(torch.nn.Module, Generic[TPolicy, TTrainerParams], ABC):
         :return: A bool type numpy.ndarray in the same shape with indices. "True" means
             "obs_next" of that buffer[indices] is valid.
         """
-        return ~buffer.terminated[indices]
+        return np.logical_not(buffer.terminated[indices])
 
     @staticmethod
     def bootstrap_mask(buffer: ReplayBuffer, indices: np.ndarray) -> np.ndarray:
         """Determine which transitions of buffer[indices] may bootstrap from their obs_next.
 
-        Only termination cuts the bootstrap. A truncated transition (e.g. at a time limit)
-        still bootstraps, so its "obs_next" must be the actual final observation recorded
-        in the buffer. If the buffer was created with ``ignore_obs_next=True``, that final
-        observation is not stored: "obs_next" is read from :meth:`ReplayBuffer.next`, which
-        points back to the transition itself at episode and buffer boundaries (including
-        the newest, still unfinished transition). These transitions cannot bootstrap.
+        This is :meth:`value_mask`, restricted further for buffers created with
+        ``ignore_obs_next=True``. Such a buffer does not store "obs_next" but reads it from
+        :meth:`ReplayBuffer.next`, and ``next(i) == i`` at episode and buffer boundaries,
+        including a truncated transition and the newest, still unfinished one. There the
+        returned "obs_next" is the observation of the transition itself, not its successor,
+        so these transitions cannot bootstrap. Bootstrapping through a time limit needs the
+        actual final observation recorded as "obs_next" in the buffer.
 
         :param buffer: the corresponding replay buffer.
         :param indices: indices of replay buffer whose "obs_next" will be judged.

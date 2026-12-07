@@ -30,7 +30,12 @@
   truncated transitions: a transition added without `obs_next` to a buffer that has this key
   gets a zero-filled observation, which is used as if it were real. Buffers created with
   `ignore_obs_next=True` do not keep the final observation, so these targets, like that of
-  the newest unfinished transition, use only the reward.
+  the newest unfinished transition, use only the reward. Next-state values that are not
+  bootstrapped are zeroed rather than multiplied by zero, so a non-finite value such as
+  `-inf` no longer turns the target into NaN.
+* `Algorithm.value_mask` negates `terminated` logically instead of bitwise. Numeric 0/1
+  flags, e.g. `uint8` or `float32` HDF5 datasets loaded with `ReplayBuffer.from_data`,
+  used to give integer masks such as 254 for terminal transitions or raise `TypeError`.
 
 ## Documentation
 

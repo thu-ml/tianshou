@@ -239,10 +239,9 @@ class BCQ(
             target_Q = target_Q.reshape(batch_size, -1).max(dim=1)[0].reshape(-1, 1)
             # now target_Q: (batch_size, 1)
 
-            target_Q = (
-                batch.rew.reshape(-1, 1)
-                + batch.bootstrap_mask.reshape(-1, 1) * self.gamma * target_Q
-            )
+            # zero instead of multiplying, so that a non-finite value is dropped, too
+            target_Q = target_Q.masked_fill(~batch.bootstrap_mask.bool().reshape(-1, 1), 0.0)
+            target_Q = batch.rew.reshape(-1, 1) + self.gamma * target_Q
             target_Q = target_Q.float()
 
         current_Q1 = self.policy.critic(obs, act)
