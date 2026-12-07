@@ -25,6 +25,9 @@
 * `BCQ` now perturbs the VAE's candidate next actions with the target perturbation model
   when computing critic targets, as in the paper. It used to bootstrap from the
   unperturbed VAE samples and never used `actor_perturbation_target`.
+* `Perturbation` now perturbs each candidate action with its own output when the
+  preprocess network returns a plain tensor (such as `MLP`). It used to take the first
+  row and apply that one perturbation to every candidate.
 
 ## Documentation
 

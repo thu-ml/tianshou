@@ -9,18 +9,8 @@ from tianshou.algorithm import BCQ
 from tianshou.algorithm.imitation.bcq import BCQPolicy
 from tianshou.algorithm.optim import AdamOptimizerFactory
 from tianshou.data import Batch
+from tianshou.utils.net.common import MLP
 from tianshou.utils.net.continuous import VAE, Perturbation
-
-
-class _ConstantLogit(torch.nn.Module):
-    """Perturbation head whose output ignores its input."""
-
-    def __init__(self, logit: float) -> None:
-        super().__init__()
-        self.logit = torch.nn.Parameter(torch.tensor(logit))
-
-    def forward(self, obs_act: torch.Tensor) -> tuple[torch.Tensor, Any]:
-        return self.logit.expand(*obs_act.shape[:-1], 1), None
 
 
 class _ActionSumCritic(torch.nn.Module):
@@ -42,7 +32,18 @@ def _zero_decoder() -> torch.nn.Linear:
     return decoder
 
 
-def _bcq(phi: float, gamma: float) -> BCQ:
+def _state_sign_mlp() -> MLP:
+    # A real MLP returning a plain tensor: logit = 20 * state, ignoring the action.
+    mlp = MLP(input_dim=2, output_dim=1)
+    linear = next(m for m in mlp.modules() if isinstance(m, torch.nn.Linear))
+    with torch.no_grad():
+        linear.weight.copy_(torch.tensor([[20.0, 0.0]]))
+        linear.bias.zero_()
+    return mlp
+
+
+def test_bcq_target_uses_lagged_per_state_perturbation() -> None:
+    gamma, phi = 0.9, 0.25
     vae = VAE(
         encoder=torch.nn.Linear(2, 4),
         decoder=_zero_decoder(),
@@ -51,16 +52,14 @@ def _bcq(phi: float, gamma: float) -> BCQ:
         max_action=1.0,
     )
     policy = BCQPolicy(
-        actor_perturbation=Perturbation(
-            preprocess_net=_ConstantLogit(20.0), max_action=1.0, phi=phi
-        ),
+        actor_perturbation=Perturbation(preprocess_net=_state_sign_mlp(), max_action=1.0, phi=phi),
         critic=_ActionSumCritic(),
         vae=vae,
         action_space=gym.spaces.Box(-1.0, 1.0, (1,)),
     )
     # A zero learning rate keeps every network fixed during the update.
     frozen = AdamOptimizerFactory(lr=0.0)
-    return BCQ(
+    algorithm = BCQ(
         policy=policy,
         actor_perturbation_optim=frozen,
         critic_optim=frozen,
@@ -68,40 +67,50 @@ def _bcq(phi: float, gamma: float) -> BCQ:
         gamma=gamma,
         num_sampled_action=3,
     )
-
-
-def _batch(act: float, rew: float) -> Batch:
-    return Batch(
-        obs=np.zeros((1, 1), dtype=np.float32),
-        act=np.full((1, 1), act, dtype=np.float32),
-        rew=np.array([rew]),
-        terminated=np.array([False]),
-        truncated=np.array([False]),
-        done=np.array([False]),
-        obs_next=np.zeros((1, 1), dtype=np.float32),
-    )
-
-
-@pytest.mark.parametrize("phi", [0.5, 0.25])
-def test_bcq_target_uses_perturbed_next_action(phi: float) -> None:
-    gamma, rew = 0.9, 1.0
-    algorithm = _bcq(phi=phi, gamma=gamma)
-    # The VAE proposes 0 and the target perturbation adds phi * tanh(20) ~= phi,
-    # so Q_target(s', a') = phi and the critic target is rew + gamma * phi.
-    expected_target = rew + gamma * phi
-    current_q = 0.5
-    stats = algorithm._update_with_batch(_batch(act=current_q, rew=rew))
-    assert stats.critic1_loss == pytest.approx((current_q - expected_target) ** 2, abs=1e-6)
-    assert stats.critic2_loss == pytest.approx((current_q - expected_target) ** 2, abs=1e-6)
-
-
-def test_bcq_target_uses_lagged_perturbation() -> None:
-    gamma, rew, phi = 0.9, 1.0, 0.5
-    algorithm = _bcq(phi=phi, gamma=gamma)
-    # Move the online perturbation to -phi. The target network still adds +phi.
+    # Flip only the online perturbation; the lagged target copy keeps the original sign.
     with torch.no_grad():
-        algorithm.policy.actor_perturbation.preprocess_net.logit.fill_(-20.0)
-    expected_target = rew + gamma * phi
-    current_q = 0.5
-    stats = algorithm._update_with_batch(_batch(act=current_q, rew=rew))
-    assert stats.critic1_loss == pytest.approx((current_q - expected_target) ** 2, abs=1e-6)
+        for param in algorithm.policy.actor_perturbation.parameters():
+            param.neg_()
+
+    # Next states +1 and -1 get target offsets +phi and -phi on the zero VAE proposals.
+    rew = np.array([1.0, 2.0])
+    batch = Batch(
+        obs=np.zeros((2, 1), dtype=np.float32),
+        act=np.full((2, 1), 0.5, dtype=np.float32),
+        rew=rew,
+        terminated=np.array([False, False]),
+        truncated=np.array([False, False]),
+        done=np.array([False, False]),
+        obs_next=np.array([[1.0], [-1.0]], dtype=np.float32),
+    )
+    expected_target = rew + gamma * np.array([phi, -phi])
+    expected_loss = float(np.mean((0.5 - expected_target) ** 2))
+    # Skipping the perturbation gives 1.25, the online network 1.525625 and
+    # broadcasting the first state's offset 1.750625.
+    assert expected_loss == pytest.approx(1.075625)
+    stats = algorithm._update_with_batch(batch)
+    assert stats.critic1_loss == pytest.approx(expected_loss, abs=1e-6)
+    assert stats.critic2_loss == pytest.approx(expected_loss, abs=1e-6)
+
+
+class _TupleNet(torch.nn.Module):
+    """Wraps a network to return (logits, state) like tianshou's Net."""
+
+    def __init__(self, net: torch.nn.Module) -> None:
+        super().__init__()
+        self.net = net
+
+    def forward(self, obs_act: torch.Tensor) -> tuple[torch.Tensor, Any]:
+        return self.net(obs_act), None
+
+
+@pytest.mark.parametrize("tuple_output", [False, True])
+def test_perturbation_is_per_row(tuple_output: bool) -> None:
+    mlp = _state_sign_mlp()
+    net: torch.nn.Module = _TupleNet(mlp) if tuple_output else mlp
+    perturbation = Perturbation(preprocess_net=net, max_action=1.0, phi=0.25)
+    state = torch.tensor([[1.0], [-1.0], [1.0]])
+    action = torch.zeros(3, 1)
+    out = perturbation(state, action)
+    expected = 0.25 * torch.tanh(torch.tensor([[20.0], [-20.0], [20.0]]))
+    torch.testing.assert_close(out, expected)
