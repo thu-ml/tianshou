@@ -19,12 +19,12 @@
 * `Trainer.execute_epoch()` now returns the statistics of the epoch's last training
   collection in `EpochStats.train_collect_stat`. It used to be `None` for online trainers.
 * `PSRL` keeps the reward prior for state-action pairs without observed rewards, and the
-  reward posterior of the other pairs depends only on their observed rewards, as its
+  posterior mean of the other pairs depends only on their observed rewards, as its
   docstring says. Before, untried pairs' reward standard deviation dropped from 1 to
   0.0035 after the first update (with `rew_mean_prior=0` and the default `epsilon`), and a
   nonzero `rew_mean_prior` or `epsilon=0` could make it NaN, which made value iteration
-  loop forever. Reward statistics are now accumulated in float64, so a float16 prior no
-  longer overflows them.
+  loop forever. The reward prior and statistics are now float64, so float16 priors no
+  longer overflow, and integer priors work.
 
 ## Documentation
 

@@ -50,11 +50,12 @@ class PSRLModel:
         """
         self.trans_count = trans_count_prior
         self.n_state, self.n_action = rew_mean_prior.shape
-        self.rew_mean = rew_mean_prior
-        self.rew_std = rew_std_prior
-        # Accumulate in float64, like the batch statistics passed to `observe`.
+        # Keep the prior and the posterior in float64, separate from the caller's arrays,
+        # like the batch statistics passed to `observe`.
+        self.rew_mean = np.array(rew_mean_prior, dtype=np.float64)
+        self.rew_std_prior = np.array(rew_std_prior, dtype=np.float64)
+        self.rew_std = self.rew_std_prior.copy()
         self.rew_square_sum = np.zeros(rew_mean_prior.shape, dtype=np.float64)
-        self.rew_std_prior = rew_std_prior
         self.gamma = gamma
         self.rew_count = np.zeros(rew_mean_prior.shape, dtype=np.float64)
         self.eps = epsilon
@@ -92,20 +93,20 @@ class PSRLModel:
         self.trans_count += trans_count
         sum_count = self.rew_count + rew_count
         self.rew_square_sum += rew_square_sum
-        # Only update pairs with observed rewards. Counts start at zero, so the prior
-        # mean gets no weight once a pair has an observation.
-        seen = sum_count > 0
-        rew_mean = np.array(self.rew_mean, dtype=np.float64)
-        rew_mean[seen] = (rew_mean[seen] * self.rew_count[seen] + rew_sum[seen]) / sum_count[seen]
+        # Only update pairs with new rewards. Counts start at zero, so the prior mean
+        # gets no weight once a pair has an observation.
+        seen = rew_count > 0
+        self.rew_mean[seen] = (
+            self.rew_mean[seen] * self.rew_count[seen] + rew_sum[seen]
+        ) / sum_count[seen]
         # Clip rounding errors, which can make the variance slightly negative.
         raw_std2 = np.maximum(
-            self.rew_square_sum[seen] / sum_count[seen] - rew_mean[seen] ** 2, 0.0
+            self.rew_square_sum[seen] / sum_count[seen] - self.rew_mean[seen] ** 2, 0.0
         )
-        rew_std = np.array(self.rew_std, dtype=np.float64)
-        rew_std[seen] = np.sqrt(
+        self.rew_std[seen] = np.sqrt(
             1 / (sum_count[seen] / (raw_std2 + self.__eps) + 1 / self.rew_std_prior[seen] ** 2),
         )
-        self.rew_mean, self.rew_std, self.rew_count = rew_mean, rew_std, sum_count
+        self.rew_count = sum_count
 
     def sample_trans_prob(self) -> np.ndarray:
         return torch.distributions.Dirichlet(torch.from_numpy(self.trans_count)).sample().numpy()
