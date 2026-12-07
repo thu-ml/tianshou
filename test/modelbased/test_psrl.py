@@ -170,29 +170,67 @@ def test_psrl_reward_posterior(epsilon: float) -> None:
     np.testing.assert_array_equal(float64_posterior, float16_posterior)
 
 
-def test_psrl_update_with_float16_rewards() -> None:
-    """A float16 reward gives the same posterior as the same reward in float64."""
-    posteriors = []
-    for dtype in (np.float64, np.float16):
-        policy = PSRLPolicy(
-            trans_count_prior=np.ones((1, 1, 1)),
-            rew_mean_prior=np.zeros((1, 1)),
-            rew_std_prior=np.ones((1, 1)),
-            action_space=gym.spaces.Discrete(1),
-        )
-        algorithm = PSRL(policy=policy)
-        # `from_data` keeps the reward dtype, unlike `add`. 256**2 overflows float16.
-        buffer = ReplayBuffer.from_data(
-            obs=np.zeros(1, dtype=int),
-            act=np.zeros(1, dtype=int),
-            rew=np.array([256.0], dtype=dtype),
-            terminated=np.array([False]),
-            truncated=np.array([False]),
-            done=np.array([False]),
-            obs_next=np.zeros(1, dtype=int),
-        )
-        with policy_within_training_step(policy):
-            algorithm.update(buffer, batch_size=None, repeat=1)
-        posteriors.append((policy.model.rew_mean, policy.model.rew_std))
-    float64_posterior, float16_posterior = posteriors
-    np.testing.assert_array_equal(float64_posterior, float16_posterior)
+@pytest.mark.parametrize(
+    ("rewards", "mean"),
+    [
+        (np.array([255, 257], dtype=np.float16), 256),
+        (np.array([99, 101], dtype=np.int8), 100),
+        (np.array([9999, 10001], dtype=np.float32), 10000),
+    ],
+    ids=["float16", "int8", "float32"],
+)
+def test_psrl_update_squares_rewards_in_float64(rewards: np.ndarray, mean: float) -> None:
+    """The batch update gives the same posterior for any reward dtype."""
+    # Each pair has variance 1. In its own dtype, its squares overflow (float16), wrap around
+    # (int8) or lose precision (float32).
+    policy = PSRLPolicy(
+        trans_count_prior=np.ones((1, 1, 1)),
+        rew_mean_prior=np.zeros((1, 1)),
+        rew_std_prior=np.ones((1, 1)),
+        action_space=gym.spaces.Discrete(1),
+    )
+    algorithm = PSRL(policy=policy)
+    index = np.zeros(len(rewards), dtype=int)
+    flags = np.zeros(len(rewards), dtype=bool)
+    # `from_data` keeps the reward dtype, unlike `add`.
+    buffer = ReplayBuffer.from_data(
+        obs=index,
+        act=index,
+        rew=rewards,
+        terminated=flags,
+        truncated=flags,
+        done=flags,
+        obs_next=index,
+    )
+    with policy_within_training_step(policy):
+        algorithm.update(buffer, batch_size=None, repeat=1)
+    assert policy.model.rew_mean.item() == mean
+    assert policy.model.rew_std.item() == pytest.approx(1 / np.sqrt(3))
+
+
+@pytest.mark.parametrize(("terminated", "truncated"), [(True, False), (False, True)])
+def test_psrl_done_loop_only_on_termination(terminated: bool, truncated: bool) -> None:
+    """`add_done_loop` adds a self-loop after a termination, but not after a truncation."""
+    policy = PSRLPolicy(
+        trans_count_prior=np.ones((2, 2, 2)),
+        rew_mean_prior=np.zeros((2, 2)),
+        rew_std_prior=np.ones((2, 2)),
+        action_space=gym.spaces.Discrete(2),
+    )
+    algorithm = PSRL(policy=policy, add_done_loop=True)
+    # One transition from state 0 to state 1, where the episode ends.
+    buffer = ReplayBuffer.from_data(
+        obs=np.array([0]),
+        act=np.array([0]),
+        rew=np.array([1.0]),
+        terminated=np.array([terminated]),
+        truncated=np.array([truncated]),
+        done=np.array([True]),
+        obs_next=np.array([1]),
+    )
+    with policy_within_training_step(policy):
+        algorithm.update(buffer, batch_size=None, repeat=1)
+    # Each action at state 1 gets one self-loop and one zero reward only on termination.
+    added = int(terminated)
+    np.testing.assert_array_equal(policy.model.trans_count[1, :, 1], 1 + added)
+    np.testing.assert_array_equal(policy.model.rew_count[1], added)
