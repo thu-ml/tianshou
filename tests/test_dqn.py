@@ -30,6 +30,7 @@ def test_legal_actions_and_masked_huber_targets():
     buf = replay(rows)
     p = policy.DQNPolicy(constant(2, 8, 90), discount_factor=0.5, clip_loss_grad=True)
     p.set_eps(1)
+    pytest.raises(ValueError, p.set_eps, -1)
     torch.manual_seed(7)
     assert set(p(buf.sample(64)).act) == {0, 1}
     assert p.eval()(buf[:]).act.tolist() == [1, 1, 1]
@@ -100,6 +101,7 @@ def test_learned_and_sampled_fractions():
     with torch.no_grad():
         net.proposal.weight.zero_()
         net.proposal.bias.copy_(torch.tensor([0.0, np.log(3)]))
+    pytest.raises(TypeError, policy.FQFPolicy, net, num_fractions=3)
     fqf = policy.FQFPolicy(net)
     out, _ = fqf.distribution(net, x)
     # Widths 1/4 and 3/4 place the midpoints at 1/8 and 5/8.

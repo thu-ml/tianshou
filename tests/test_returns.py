@@ -56,6 +56,7 @@ def test_her_stops_intrinsic_rewards_without_changing_samples():
         for param in (*icm.parameters(), *model.head.parameters()):
             param.zero_()
         list(icm.predictor.parameters())[-1].fill_(2)
+    pytest.raises(ValueError, DQNPolicy, model, her=reward, her_ratio=1.5)
     p = DQNPolicy(model, her=reward, her_ratio=1, icm=icm, estimation_step=3)
     # Bonus = 0.25 * 2^2. The TD target is 1 + 1 and Q starts at zero.
     assert p.learn(batch, buffer=buf)["loss"] == pytest.approx(4)
