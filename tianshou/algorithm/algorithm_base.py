@@ -652,15 +652,16 @@ class Algorithm(torch.nn.Module, Generic[TPolicy, TTrainerParams], ABC):
         :return: A bool type numpy.ndarray in the same shape with indices. "True" means
             "obs_next" of that buffer[indices] is valid.
         """
-        return np.logical_not(buffer.terminated[indices])
+        return np.logical_not(to_numpy(buffer.terminated[indices]))
 
-    @staticmethod
-    def bootstrap_mask(buffer: ReplayBuffer, indices: np.ndarray) -> np.ndarray:
+    @classmethod
+    def bootstrap_mask(cls, buffer: ReplayBuffer, indices: np.ndarray) -> np.ndarray:
         """Determine which transitions of buffer[indices] may bootstrap from their obs_next.
 
-        This is :meth:`value_mask`, restricted further for buffers created with
-        ``ignore_obs_next=True``. Such a buffer does not store "obs_next" but reads it from
-        :meth:`ReplayBuffer.next`, and ``next(i) == i`` at episode and buffer boundaries,
+        This is the class's :meth:`value_mask`, so subclass overrides apply, restricted
+        further for buffers created with ``ignore_obs_next=True``. Such a buffer does not
+        store "obs_next" but reads it from :meth:`ReplayBuffer.next`, and
+        ``next(i) == i`` at episode and buffer boundaries,
         including a truncated transition and the newest, still unfinished one. There the
         returned "obs_next" is the observation of the transition itself, not its successor,
         so these transitions cannot bootstrap. Bootstrapping through a time limit needs the
@@ -672,7 +673,7 @@ class Algorithm(torch.nn.Module, Generic[TPolicy, TTrainerParams], ABC):
         :return: A bool type numpy.ndarray in the same shape with indices. "True" means
             the target of that buffer[indices] may bootstrap from its "obs_next".
         """
-        mask = Algorithm.value_mask(buffer, indices)
+        mask = cls.value_mask(buffer, indices)
         if buffer.options["ignore_obs_next"]:
             mask &= buffer.next(indices) != indices
         return mask
