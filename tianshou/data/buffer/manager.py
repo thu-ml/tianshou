@@ -5,7 +5,7 @@ import numpy as np
 from numba import njit
 from overrides import override
 
-from tianshou.data import Batch, HERReplayBuffer, PrioritizedReplayBuffer, ReplayBuffer
+from tianshou.data import HERReplayBuffer, PrioritizedReplayBuffer, ReplayBuffer
 from tianshou.data.batch import alloc_by_keys_diff, create_value
 from tianshou.data.types import RolloutBatchProtocol
 
@@ -137,22 +137,15 @@ class ReplayBufferManager(ReplayBuffer):
 
         Each of the data's length (first dimension) must equal to the length of
         buffer_ids. By default buffer_ids is [0, 1, ..., buffer_num - 1].
+        See :meth:`~tianshou.data.buffer.buffer_base.ReplayBuffer.add` for the required
+        fields. Missing fields raise `ValueError`.
 
         Return (current_index, episode_reward, episode_length, episode_start_index). If
         the episode is not finished, the return value of episode_length and
         episode_reward is 0.
         """
-        # preprocess batch
-        new_batch = Batch()
-        for key in set(self._reserved_keys).intersection(batch.get_keys()):
-            new_batch.__dict__[key] = batch[key]
-        batch = new_batch
-        assert self._required_keys_for_add.issubset(batch.get_keys()), (
-            f"Input batch is missing required keys: "
-            f"{sorted(self._required_keys_for_add.difference(batch.get_keys()))}. "
-            f"Required keys are: {sorted(self._required_keys_for_add)}"
-        )
-        batch.__dict__["done"] = np.logical_or(batch.terminated, batch.truncated)
+        keys = set(self._reserved_keys).intersection(batch.get_keys())
+        batch = self._prepare_batch_for_add(batch, keys)
         if self._save_only_last_obs:
             batch.obs = batch.obs[:, -1]
         if not self._save_obs_next:

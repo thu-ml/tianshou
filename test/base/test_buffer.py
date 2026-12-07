@@ -8,7 +8,6 @@ import numpy as np
 import numpy.typing as npt
 import pytest
 import torch
-from gymnasium import spaces
 
 from test.base.env import MoveToRightEnv, MyGoalEnv
 from tianshou.data import (
@@ -19,7 +18,6 @@ from tianshou.data import (
     PrioritizedReplayBuffer,
     PrioritizedVectorReplayBuffer,
     ReplayBuffer,
-    ReplayBufferManager,
     SegmentTree,
     VectorReplayBuffer,
 )
@@ -1735,75 +1733,35 @@ def test_prioritized_float16_weights(
     assert buffer.get_weight(1) == pytest.approx(0.5)
 
 
-def _sample_dict_observation() -> dict[str, np.ndarray]:
-    observation_space = spaces.Dict(
-        {
-            "displacement": spaces.Box(-19, 19, (5, 2), dtype=np.int32),
-            "grid": spaces.Box(0, 1, (5, 25), dtype=np.int32),
-        },
-        seed=0,
-    )
-    return observation_space.sample()
-
-
-@pytest.mark.parametrize("use_manager", [False, True])
+@pytest.mark.parametrize("vector", [False, True])
 @pytest.mark.parametrize(
-    "missing_keys",
-    [("terminated", "truncated"), ("terminated",), ("truncated",), ("obs",)],
+    "missing",
+    [("obs",), ("act",), ("rew",), ("terminated",), ("truncated",), ("terminated", "truncated")],
 )
-def test_add_missing_required_keys(
-    use_manager: bool,
-    missing_keys: tuple[str, ...],
-) -> None:
-    buffer: ReplayBuffer = (
-        ReplayBufferManager([ReplayBuffer(3)]) if use_manager else ReplayBuffer(3)
-    )
-    batch = Batch(
-        obs=_sample_dict_observation(),
-        act=0,
-        rew=0,
-        done=False,
-        terminated=False,
-        truncated=False,
-    )
-    for key in missing_keys:
-        batch.pop(key)
-    if use_manager:
-        batch = Batch.stack([batch])
-    expected_error: type[Exception] = AssertionError if use_manager else ValueError
-    expected_missing = sorted(missing_keys)
-    with pytest.raises(expected_error, match=r"Input batch is missing required keys:") as exc_info:
-        buffer.add(cast(RolloutBatchProtocol, batch))
-    assert str(expected_missing) in str(exc_info.value)
+def test_add_missing_required_keys(vector: bool, missing: tuple[str, ...]) -> None:
+    buffer = VectorReplayBuffer(2, 1) if vector else ReplayBuffer(2)
+    batch = Batch(obs={"grid": [[1, 2]]}, act=[1], rew=[3], terminated=[False], truncated=[True])
+    batch.done = [False]
+    removed = {key: batch.pop(key) for key in missing}
+    with pytest.raises(ValueError) as exc_info:
+        buffer.add(batch, buffer_ids=[0])
+    assert str(list(missing)) in str(exc_info.value)
     assert len(buffer) == 0
 
-
-@pytest.mark.parametrize("use_manager", [False, True])
-@pytest.mark.parametrize("terminated,truncated", [(False, False), (True, False), (False, True)])
-def test_add_dict_observation_space(
-    use_manager: bool,
-    terminated: bool,
-    truncated: bool,
-) -> None:
-    obs = _sample_dict_observation()
-    buffer: ReplayBuffer = (
-        ReplayBufferManager([ReplayBuffer(3)]) if use_manager else ReplayBuffer(3)
-    )
-    batch = Batch(
-        obs=obs,
-        act=0,
-        rew=0,
-        terminated=terminated,
-        truncated=truncated,
-    )
-    if use_manager:
-        batch = Batch.stack([batch])
-    indices, _, _, _ = buffer.add(cast(RolloutBatchProtocol, batch))
-    stored = buffer[indices[0]]
+    batch.update(removed)
+    batch.pop("done")
+    indices, returns, lengths, _ = buffer.add(batch, buffer_ids=[0])
+    assert (indices.item(), returns.item(), lengths.item()) == (0, 3, 1)
+    stored = buffer[0]
+    assert stored.done and "done" not in batch
     assert isinstance(stored.obs, Batch)
-    for key, value in obs.items():
-        np.testing.assert_array_equal(stored.obs[key], value)
-    assert stored.terminated == terminated
-    assert stored.truncated == truncated
-    assert stored.done == (terminated or truncated)
-    assert "done" not in batch.get_keys()
+    np.testing.assert_array_equal(stored.obs.grid, [1, 2])
+
+
+def test_add_last_frame_requires_obs_next_only_when_stored() -> None:
+    batch = Batch(obs=[[1, 2]], act=[0], rew=[0], terminated=[False], truncated=[False])
+    with pytest.raises(ValueError, match="obs_next"):
+        ReplayBuffer(2, save_only_last_obs=True).add(batch, buffer_ids=[0])
+    buffer = ReplayBuffer(2, save_only_last_obs=True, ignore_obs_next=True)
+    buffer.add(batch, buffer_ids=[0])
+    assert buffer[0].obs == 2

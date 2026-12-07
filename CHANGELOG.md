@@ -18,6 +18,10 @@
   `IQN` and `FQF` now prefer legal actions even when their scores tie the mask's fill value.
 * `Trainer.execute_epoch()` now returns the statistics of the epoch's last training
   collection in `EpochStats.train_collect_stat`. It used to be `None` for online trainers.
+* `ReplayBuffer.add` and `ReplayBufferManager.add` now raise `ValueError` listing missing
+  fields. Update handlers that caught `AttributeError` or `AssertionError` for these errors.
+  Pass both `terminated` and `truncated`. The buffer derives `done` from them
+  ([#1219](https://github.com/thu-ml/tianshou/issues/1219)).
 
 ## Documentation
 
