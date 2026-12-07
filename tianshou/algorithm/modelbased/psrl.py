@@ -50,12 +50,14 @@ class PSRLModel:
         """
         self.trans_count = trans_count_prior
         self.n_state, self.n_action = rew_mean_prior.shape
-        self.rew_mean = rew_mean_prior
-        self.rew_std = rew_std_prior
-        self.rew_square_sum = np.zeros_like(rew_mean_prior)
-        self.rew_std_prior = rew_std_prior
+        # Keep the prior and the posterior in float64, separate from the caller's arrays,
+        # like the batch statistics passed to `observe`.
+        self.rew_mean = np.array(rew_mean_prior, dtype=np.float64)
+        self.rew_std_prior = np.array(rew_std_prior, dtype=np.float64)
+        self.rew_std = self.rew_std_prior.copy()
+        self.rew_square_sum = np.zeros(rew_mean_prior.shape, dtype=np.float64)
         self.gamma = gamma
-        self.rew_count = np.full(rew_mean_prior.shape, epsilon)  # no weight
+        self.rew_count = np.zeros(rew_mean_prior.shape, dtype=np.float64)
         self.eps = epsilon
         self.policy: np.ndarray
         self.value = np.zeros(self.n_state)
@@ -75,7 +77,8 @@ class PSRLModel:
         reward for a given state-action pair, we use the mean value of our
         observations instead of the prior mean as the posterior mean. The
         standard deviations are in inverse proportion to the number of the
-        corresponding observations.
+        corresponding observations. Pairs without observed rewards keep
+        the prior.
 
         :param trans_count: the number of observations, with shape
             (n_state, n_action, n_state).
@@ -89,11 +92,19 @@ class PSRLModel:
         self.updated = False
         self.trans_count += trans_count
         sum_count = self.rew_count + rew_count
-        self.rew_mean = (self.rew_mean * self.rew_count + rew_sum) / sum_count
         self.rew_square_sum += rew_square_sum
-        raw_std2 = self.rew_square_sum / sum_count - self.rew_mean**2
-        self.rew_std = np.sqrt(
-            1 / (sum_count / (raw_std2 + self.__eps) + 1 / self.rew_std_prior**2),
+        # Only update pairs with new rewards. Counts start at zero, so the prior mean
+        # gets no weight once a pair has an observation.
+        seen = rew_count > 0
+        self.rew_mean[seen] = (
+            self.rew_mean[seen] * self.rew_count[seen] + rew_sum[seen]
+        ) / sum_count[seen]
+        # Clip rounding errors, which can make the variance slightly negative.
+        raw_std2 = np.maximum(
+            self.rew_square_sum[seen] / sum_count[seen] - self.rew_mean[seen] ** 2, 0.0
+        )
+        self.rew_std[seen] = np.sqrt(
+            1 / (sum_count[seen] / (raw_std2 + self.__eps) + 1 / self.rew_std_prior[seen] ** 2),
         )
         self.rew_count = sum_count
 
