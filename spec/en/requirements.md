@@ -40,7 +40,7 @@ The [use cases](#use-cases) give each user goal a stable number. The [requiremen
 - [ ] **21** Start with a three-layer MLP for vectors and an Atari CNN for images.
 - [ ] **22** Use a custom PyTorch model, including multiple prediction heads. Check its outputs independently of a policy.
 - [ ] **23** Use separate actor and critic networks or share an encoder.
-- [ ] **24** Swap only the network in a training script. Keep policy, collection, sampling and training calls and arguments fixed across feedforward, GRU and LSTM models. Available history must work even when `history_len` is omitted.
+- [ ] **24** Swap only the network in a training script. Keep policy, collection, sampling and training calls and arguments fixed across feedforward, GRU and LSTM models. Collection carries recurrent state across steps. Training defaults to `history_len=1`. Request a longer window when sampling for gradients through earlier observations.
 - [ ] **25** Move a model between CPU and GPU and continue inference and learning. Preserve image, category and metadata semantics.
 
 ### Choosing and extending algorithms
@@ -114,7 +114,7 @@ The [use cases](#use-cases) give each user goal a stable number. The [requiremen
 | Cases | Requirement | Minimum check | Specification |
 | --- | --- | --- | --- |
 | 05, 21, 22, 23 | Start with an MLP or Atari CNN, then substitute a custom model. | Run the model independently. Support separate or shared actor/critic encoders. Interpret multiple predictions separately from memory. | [Networks](README.md#4-networks-actions-and-memory) |
-| 05, 20, 24 | Swap the model while retaining every other call. | Run all 25 algorithms with default and explicit history lengths. Support single-step-only networks. Check state per stream including independent reset. On continuous data check gradients with an example that depends on earlier inputs. | [State and gradients](README.md#4-networks-actions-and-memory) |
+| 05, 20, 24 | Swap the model while retaining every other call. | For each of the 25 algorithms, omitting `history_len` must match setting it to 1. Support networks that accept one observation at a time. Check state and reset per stream. With an explicit longer window, check gradients through earlier inputs of the same episode. | [State and gradients](README.md#4-networks-actions-and-memory) |
 | 25 | Infer, learn and change device with the same model. | Distinguish images from integer categories. After migration, compare outputs and one update to a fresh equivalent model on that device within numeric tolerances. | [Devices](README.md#4-networks-actions-and-memory) |
 | 13, 14 | Choose legal discrete and bounded continuous actions. | Respect masks in random, exploratory and greedy decisions. Even a very negative sole legal score must win. Scale continuous actions to the bounds and account for the transform in log probabilities. | [Actions](README.md#4-networks-actions-and-memory) |
 

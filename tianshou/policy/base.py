@@ -177,14 +177,15 @@ class BasePolicy(nn.Module):
         device = self.device
         current = features(batch["obs"], device) if tail is None else tail
         state = batch.get("state")
-        if "history_len" not in batch:
+        length = batch.get("history_len")
+        if length is None or (length == 1 and tail is None):
             return current, as_state(state, device)
 
         @cache
         def load() -> tuple[list[tuple[Tensor, Obs]], State]:
             if buffer is None:
                 raise ValueError("a sampled history requires its replay buffer")
-            path = buffer.history(batch["buffer_indices"], batch["history_len"])
+            path = buffer.history(batch["buffer_indices"], length)
             before = None
             if state is not None:
                 starts = path[np.arange(len(path)), (path >= 0).argmax(1)]

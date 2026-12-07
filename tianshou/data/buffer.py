@@ -205,15 +205,16 @@ class ReplayBuffer:
         return Batch(**batch)
 
     def sample(self, batch_size: int | None = None, *, history_len: int | None = None) -> Batch:
-        """Draw with replacement, or read all rows in stream order. The default window is four.
+        """Draw with replacement, or read all rows in stream order.
 
+        History includes the selected row and defaults to one step.
         Use the indices with this buffer before its next add or reset, including PER feedback.
         """
         if not len(self) or (
             batch_size is not None and (type(batch_size) is not int or batch_size <= 0)
         ):
             raise ValueError("cannot draw a nonpositive or empty batch")
-        length = 4 if history_len is None else history_len
+        length = 1 if history_len is None else history_len
         if type(length) is not int or length < 1:
             raise ValueError("history_len must be a positive integer")
         weight = None
