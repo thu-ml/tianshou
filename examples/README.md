@@ -1,0 +1,39 @@
+# Tianshou 3.0 examples · 运行示例
+
+Use Python 3.12 or later. Run these commands at the repository root.
+
+使用 Python 3.12 或更高版本，在仓库根目录运行以下命令。
+
+```sh
+python -m pip install numpy optree torch 'typing-extensions>=4.10' 'gymnasium>=1.1'
+python -m examples.cartpole
+```
+
+[CartPole](cartpole.py) first performs two manual updates, then runs the trainer for 100 rounds and evaluates 10 episodes in fresh environments. Use `--rounds 2` for a quick check.
+
+[CartPole](cartpole.py) 先手动更新两次，再交给 Trainer 训练 100 轮，最后用独立环境评估 10 局。加上 `--rounds 2` 可以快速检查调用流程。
+
+| Command · 运行命令 | What to look for | 观察重点 |
+| --- | --- | --- |
+| [`python -m examples.cartpole --model gru --rounds 2`](cartpole.py) | Swap `gru` for `lstm` or `mlp` with the same policy, replay and trainer. | 把 `gru` 换成 `lstm` 或 `mlp`，策略、采样和训练的代码保持不变。 |
+| [`python -m examples.discrete`](discrete.py) | Double and dueling DQN, C51, Rainbow, QR-DQN, IQN, FQF, discrete SAC, planning and short model rollouts. | 同一采集循环可以换用多种离散策略。模型生成的经验单独存放。 |
+| [`python -m examples.onpolicy`](onpolicy.py) | PG, A2C, PPO, NPG and TRPO. PPO also runs with a shared LSTM. | 每轮采集三局完整轨迹。PPO 的策略和价值网络可以共享 LSTM。 |
+| [`python -m examples.pendulum`](pendulum.py) | DDPG, TD3, SAC and REDQ. Watch the actor delay, temperature and update count. | 先随机采集 256 步。REDQ 每步更新 20 次，两轮共更新 40 次。 |
+| [`python -m examples.imitation`](imitation.py) | Behavior cloning from pairs or replay, then GAIL with a separate expert buffer. | 用脚本生成专家示范。BC 只需观测和动作，GAIL 还会采集当前策略的轨迹。 |
+| [`python -m examples.offline`](offline.py) | Discrete BCQ, CQL and CRR on CartPole. Continuous BCQ, CQL and TD3+BC on Pendulum. | 先生成两份固定数据并关闭环境。六个策略各自更新 10 次，训练时环境步数为零。 |
+| [`python -m examples.goals`](goals.py) | HER and ICM on a five-step walk. The original rewards stay zero. | 用实际到达的位置替换目标，再加入好奇心奖励。回放池里的奖励保持不变。 |
+| [`python -m examples.multiagent`](multiagent.py) | Three players choose two actions each with Branching DQN. Two players share a policy. | 每人分别选择横向和纵向动作。前两人共享参数，三个玩家产生两组更新。 |
+| [`python -m examples.atari`](atari.py) | Pong with partial EnvPool batches, four-frame stacks, three-step returns and PER. | 每次接收四个环境中的两个结果。加 `--gru` 使用自定义网络，采样时最多回看八步。 |
+
+Only Pong requires EnvPool. It uses CUDA when available and otherwise runs on CPU.
+
+只有 Pong 需要额外安装 EnvPool。它会优先使用 CUDA，也支持 CPU。
+
+```sh
+python -m pip install envpool
+python -m examples.atari --gru
+```
+
+Use these short runs to check the [algorithm APIs](../spec/en/algorithms.md). To assess learning quality, train for longer and compare several seeds.
+
+短示例用于核对[算法调用](../spec/zh/algorithms.md)。评估学习效果还需要延长训练时间并比较多个随机种子。

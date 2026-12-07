@@ -1,6 +1,6 @@
 # Tianshou core specification
 
-[中文 · 核心行为规范](../zh/README.md)
+[中文 · 核心行为规范](../zh/README.md) · [Runnable examples](../../examples/README.md)
 
 Start with the [use cases](requirements.md#use-cases). The [requirements table](requirements.md#requirements) maps each case to a check here or in the [algorithm checks](algorithms.md). The [plan](../../PLAN.md) describes the implementation and validation work.
 

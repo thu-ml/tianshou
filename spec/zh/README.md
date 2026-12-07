@@ -1,6 +1,6 @@
 # Tianshou 核心行为规范
 
-[English · Core specification](../en/README.md)
+[English · Core specification](../en/README.md) · [运行示例](../../examples/README.md)
 
 [使用场景与功能需求](requirements.md)列出用户要完成的事。可以先[逐条核对用例](requirements.md#用例清单)，再从[功能需求表](requirements.md#功能需求)跳到本页的验收条款。
 

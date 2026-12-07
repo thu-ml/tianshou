@@ -1,6 +1,6 @@
 # Tianshou 3.0 implementation plan
 
-[English specification](spec/en/README.md) · [中文规范](spec/zh/README.md) · [45 use cases](spec/en/requirements.md) · [45 个用例](spec/zh/requirements.md) · [Algorithm checks](spec/en/algorithms.md) · [算法验收](spec/zh/algorithms.md)
+[English specification](spec/en/README.md) · [中文规范](spec/zh/README.md) · [45 use cases](spec/en/requirements.md) · [45 个用例](spec/zh/requirements.md) · [Algorithm checks](spec/en/algorithms.md) · [算法验收](spec/zh/algorithms.md) · [Runnable examples](examples/README.md)
 
 The first milestone is a small training library that can be read from the manual loop down. The behavior specification defines the acceptance criteria. This branch starts a new source tree and API. Packaging, the previous test suite, CI and published documentation are outside this change.
 
@@ -8,79 +8,33 @@ Import classes from their Tianshou submodules, as in 0.4.x. With `import tiansho
 
 ## Run the core
 
-Use Python 3.12 or later in an isolated environment. Run from the root of this checkout. The core needs NumPy, optree, PyTorch and typing-extensions. The Python subprocess example below also uses Gymnasium. EnvPool can be used directly on supported platforms.
+Use Python 3.12 or later in an isolated environment. Run from the root of this checkout. The core needs NumPy, optree, PyTorch and typing-extensions. The Python subprocess examples use Gymnasium. The Pong example uses EnvPool.
 
 ```sh
 python -m pip install numpy optree torch 'typing-extensions>=4.10' 'gymnasium>=1.1'
 python -B -c "import tianshou as ts; print(ts.__file__)"
 ```
 
-To check the checkout, install the development tools in the same environment as the dependencies above. The `--group` option requires pip 25.1 or later.
+To type-check the full checkout, include EnvPool for the Pong example alongside the development tools. The `--group` option requires pip 25.1 or later.
 
 ```sh
-python -m pip install --group dev
+python -m pip install --group dev envpool
 ruff check .
 ruff format --check .
 ty check
 ```
 
-Run the following as a script with a main guard so that subprocesses can import it safely.
+Run the [CartPole example](examples/cartpole.py) to compare a fresh sample with a selected batch, then train and evaluate. The three commands check case 24 by changing only the network.
 
-```python
-import gymnasium as gym
-from tianshou.data import Collector, ReplayBuffer
-from tianshou.env import SubprocVectorEnv
-from tianshou.policy import DQNPolicy
-from tianshou.trainer import OffpolicyTrainer
-from tianshou.utils.net import MLP
-
-
-def cartpole():
-    return gym.make("CartPole-v1")
-
-
-def train(q):
-    env = SubprocVectorEnv([cartpole] * 4, seed=7)
-    try:
-        policy = DQNPolicy(model=q, estimation_step=3)
-        buffer = ReplayBuffer(size=4096, alpha=0.6)
-        collector = Collector(policy, env, buffer)
-        collector.collect(n_step=128)
-        print(policy.update(32, buffer))
-
-        # A second update with a hand-picked batch. Keep indices and weights aligned.
-        batch = buffer.sample(64)
-        print(policy.learn(batch[:32], buffer=buffer))
-
-        trainer = OffpolicyTrainer(
-            train_collector=collector,
-            batch_size=32,
-            step_per_collect=64,
-            update_per_step=0.125,
-        )
-        print(trainer.run(2))
-    finally:
-        env.close()
-
-
-if __name__ == "__main__":
-    train(MLP(input_dim=4, output_dim=2))
+```sh
+python -m examples.cartpole --rounds 2
+python -m examples.cartpole --model gru --rounds 2
+python -m examples.cartpole --model lstm --rounds 2
 ```
 
 Both online trainers use the policy and buffer of their training collector. For random warm-up, start with `collector.collect(n_step=128, random=True)`. For evaluation, call `policy.eval()` and use `Collector(policy, test_env).collect(n_episode=10)` on a separate environment. Without replay, the collector assigns quotas before the first result and scores exactly ten episodes. Actual step counts include extra work required by a vector batch. Training with replay keeps every completed transition. Call `policy.train()` before resuming training.
 
-For partial batches, substitute `envpool.make("CartPole-v1", env_type="gym", num_envs=5, batch_size=2)` after installing and importing EnvPool.
-
-To check case 24, change only the network passed to `train`. The state has a leading batch dimension. The same convention works for a pair of LSTM tensors. Append the following to the script. `Recurrent` is an optional concrete model. A custom PyTorch module just implements `y, state = net(obs, state=None)`.
-
-```python
-from torch import nn
-from tianshou.utils.net import Recurrent
-
-if __name__ == "__main__":
-    train(Recurrent(nn.GRU(4, 64), nn.Linear(64, 2)))
-    train(Recurrent(nn.LSTM(4, 64), nn.Linear(64, 2)))
-```
+A custom PyTorch module implements `y, state = net(obs, state=None)`. Any memory tensors have a leading batch dimension, including both LSTM tensors. The [Pong example](examples/atari.py) shows how to use partial EnvPool batches and replace the CNN with a custom module that adds a GRU.
 
 ## Implementation milestones
 
@@ -100,54 +54,21 @@ if __name__ == "__main__":
 - **Updates.** A family can share a prepared learning step internally. Trainers invoke only `update`. For instance, overriding `DQNPolicy.td_loss` preserves sampling, return construction and priority feedback. On-policy data is cleared after a successful update. Size the rollout for actual completions, including overshoot while draining.
 - **Models.** Call `result = policy(batch, state=h)`. Use `result.act` and carry `result.state` into the next decision. Stored `batch.state`, when present, holds the memory before each action. A feedforward model returns `(prediction, None)`. Move the assembled policy with `policy.to(device)` so target networks and optimizer state move too. The built-in vector models concatenate observation and desired goal for goal tasks. Batched byte images are scaled to `[0, 1]`. Metadata stays in the batch.
 - **Continuous control.** Critics accept `action=` alongside the observation and optional state. The policy computes actions and log densities in normalized coordinates. The buffer retains these actions. The collector maps `[-1, 1]` to the environment's finite action bounds when sending a command.
-- **Composition.** Rainbow uses a categorical policy with Double selection, dueling noisy heads, multi-step targets and PER. Import `C51Policy` from `tianshou.policy` and `Dueling` and `NoisyLinear` from `tianshou.utils.net`. Use `q = MLP(4, 64, head=lambda: Dueling(64, 2, 51, NoisyLinear))` with `C51Policy(q, eps=0, is_double=True, estimation_step=3)`. For simultaneous players, pass the same policy object twice to share weights. A frozen opponent can use `requires_grad_(False).eval()`.
+- **Composition.** [Rainbow](examples/discrete.py) combines a categorical policy with Double selection, dueling noisy heads, multi-step targets and PER. For [simultaneous players](examples/multiagent.py), pass the same policy object twice to share weights. A frozen opponent can use `requires_grad_(False).eval()`.
 
 ## Choosing algorithm settings
 
 A fixed value in a numerical check is one test input. Set coefficients on the policy or network that uses them. Change the update-to-data ratio on the trainer. Keep the same collector and replay calls.
 
-```python
-from tianshou.data import Collector, ReplayBuffer
-from tianshou.policy import DiscreteCQLPolicy, PPOPolicy, REDQPolicy
-from tianshou.trainer import OffpolicyTrainer
-from tianshou.utils.net import MLP
+Run [PPO on CartPole](examples/onpolicy.py) to change clipping and advantage settings, [REDQ on Pendulum](examples/pendulum.py) to change the critic ensemble and update schedule, and [discrete CQL](examples/offline.py) to change the number of quantiles per action.
 
-ppo = PPOPolicy(
-    MLP(4, 2),
-    MLP(4, 1),
-    eps_clip=0.1,
-    dual_clip=3.0,
-    value_clip=True,
-    vf_coef=0.5,
-    ent_coef=0.01,
-    max_grad_norm=0.5,
-    advantage_normalization=True,
-    recompute_advantage=True,
-    repeat=4,
-    batch_size=64,
-)
-# Two actions, 32 quantiles per action. The output width is actions * num_quantiles.
-offline = DiscreteCQLPolicy(MLP(4, 2 * 32), num_quantiles=32, min_q_weight=1.0)
-
-
-def redq_trainer(env):
-    # Three observation coordinates and one normalized continuous action.
-    policy = REDQPolicy(
-        MLP(3, 2),
-        [MLP(3, 1, cond=1) for _ in range(10)],
-        subset_size=2,
-        actor_delay=20,
-        estimation_step=1,
-        alpha=0.2,
-        target_entropy=-1.0,
-        alpha_lr=3e-4,
-    )
-    collector = Collector(policy, env, ReplayBuffer(100_000))
-    collector.collect(n_step=256, random=True)
-    return OffpolicyTrainer(collector, 256, step_per_collect=1, update_per_step=20)
+```sh
+python -m examples.onpolicy
+python -m examples.pendulum
+python -m examples.offline
 ```
 
-Use a single environment to reproduce the paper's order of one transition followed by 20 updates. A vector batch of four steps schedules 80 updates after that batch. Each update samples again. Use `alpha` alone for a fixed SAC temperature. With `target_entropy`, it sets the positive starting value. A common continuous target is minus the action dimension. Use entropy in nats for discrete actions, taking legal actions into account.
+For REDQ, use a single environment to reproduce the paper's order of one transition followed by 20 updates. A vector batch of four steps schedules 80 updates after that batch. Each update samples again. Use `alpha` alone for a fixed SAC temperature. With `target_entropy`, it sets the positive starting value. A common continuous target is minus the action dimension. Use entropy in nats for discrete actions, taking legal actions into account.
 
 | Family | Settings to vary independently |
 | --- | --- |
