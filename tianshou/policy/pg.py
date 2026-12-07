@@ -24,7 +24,8 @@ from .base import BasePolicy, _forward, mask, masked, split_state, states
 def gae(
     batch: Batch | Columns, value: Tensor, tail: Tensor, gamma: float, gae_lambda: float
 ) -> Tensor:
-    tail = tail.masked_fill(torch.as_tensor(batch["terminated"], device=value.device), 0)
+    terminated = torch.as_tensor(batch["terminated"], device=value.device, dtype=torch.bool)
+    tail = tail.masked_fill(terminated, 0)
     reward = torch.as_tensor(batch["rew"], device=value.device, dtype=value.dtype)
     td = reward + gamma * tail - value
     out = td if td.requires_grad or td.dtype == torch.bfloat16 else td.cpu().numpy()

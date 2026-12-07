@@ -120,7 +120,7 @@ class Collector:
         slots = frame["stream"]
         owner = frame["info"]["env_id"]
         live = self.active[slots]
-        done = feedback["terminated"] | feedback["truncated"]
+        done = np.logical_or(feedback["terminated"], feedback["truncated"])
         pending = slots[live]
         if self.buffer is not None and pending.size:
             rows = take(self.frame | self.sent, pending)

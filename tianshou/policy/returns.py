@@ -108,8 +108,8 @@ class NStepPolicy(BasePolicy):
         if self.her:
             relabel(buffer, ids, col, batch, path, self.her, self.her_ratio)
         stop = np.full(len(ids), self.n_step, np.intp)
-        done = path["terminated"]
-        np.minimum.at(stop, col[done], t[done])
+        terminated = np.asarray(path["terminated"], dtype=bool)
+        np.minimum.at(stop, col[terminated], t[terminated])
         keep = t <= stop[col]
         t, col = t[keep], col[keep]
         path = take(path, keep)

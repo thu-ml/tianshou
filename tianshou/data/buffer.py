@@ -147,7 +147,7 @@ class ReplayBuffer:
             self.priorities.set(ids)
 
     def _link(self, rows: Columns, ids: Array) -> None:
-        end = rows["terminated"] | rows["truncated"]
+        end = np.logical_or(rows["terminated"], rows["truncated"])
         for j, (i, key) in enumerate(zip(ids.tolist(), rows["stream"].tolist(), strict=True)):
             if self.count >= self.maxsize:
                 old = self.data["stream"][i]
