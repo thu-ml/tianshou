@@ -15,7 +15,7 @@ python -m pip install numpy optree torch 'typing-extensions>=4.10' 'gymnasium>=1
 python -B -c "import tianshou as ts; print(ts.__file__)"
 ```
 
-To type-check the full checkout, include EnvPool for the Pong example alongside the development tools. The `--group` option requires pip 25.1 or later.
+For the full checks install the development tools and EnvPool with `IntersectionMultiAgent-v0`. The `--group` option requires pip 25.1 or later.
 
 ```sh
 python -m pip install --group dev envpool
@@ -37,6 +37,34 @@ Both online trainers use the policy and buffer of their training collector. For 
 For evaluation, construct `test = Collector(policy, test_env)` on separate environments. Call `policy.eval()` and `test.collect(n_episode=10, exact=True)`. The collector divides the scored episodes in advance to limit bias from short episodes. Reuse it to rotate any remainder across calls. All completed steps count, and an attached buffer stores every transition. Call `policy.train()` before resuming training.
 
 A custom PyTorch module implements `y, state = net(obs, state=None)`. Memory tensors, including both LSTM tensors, have a leading batch dimension. For a reset row, zero memory must mean the same as `None`. The [Pong example](examples/atari.py) uses the Atari encoder with and without a GRU.
+
+## CPU tests
+
+The [routine test requirements](spec/en/README.md#routine-tests) apply to the whole package. Run a single test file while iterating. These two subsets can run independently.
+
+```sh
+export OMP_NUM_THREADS=1
+python -m pytest -q tests --ignore=tests/test_collector.py
+python -m pytest -q tests/test_collector.py
+```
+
+The offline tests use [FrozenLake](tests/lake.csv) and [Pendulum](tests/pendulum.csv) trajectories recorded with Gymnasium 1.2.3. The [data loaders](tests/helpers.py) give the map, time limits, seeds and action units. The [environment tests](tests/test_collector.py) exercise Gymnasium workers and EnvPool without fitting a policy.
+
+Before delivery, run both subsets together. The [coverage check](tests/check_coverage.py) applies the threshold in [pyproject.toml](pyproject.toml) to the line and branch totals independently. Use `python -m coverage report -m` to locate missed code.
+
+```sh
+export COVERAGE_FILE="$(mktemp -d)/.coverage"
+python -m coverage run -m pytest -q tests
+python -m tests.check_coverage
+```
+
+## EnvPool convergence
+
+Run the [PPO integration test](tests/test_envpool.py) separately after changes to the online training loop. It trains from scratch on CartPole-v1. The default pytest run omits tests marked `convergence`. See the [acceptance criteria](spec/en/README.md#envpool-convergence) for the training budget and the two evaluation points.
+
+```sh
+OMP_NUM_THREADS=1 python -m pytest -qs -m convergence tests/test_envpool.py
+```
 
 ## Implementation milestones
 

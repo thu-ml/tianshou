@@ -14,7 +14,7 @@ from torch.optim import Adam
 from .._types import Columns, Input, OptimizerFactory, State
 from ..data import Batch, ReplayBuffer
 from ..utils.net import MLP
-from ..utils.net.common import optimize
+from ..utils.net.common import features, optimize
 from .actor_critic import (
     DiscreteSACPolicy,
     SACPolicy,
@@ -57,7 +57,7 @@ class ImitationPolicy(BasePolicy):
     ) -> dict[str, float]:
         device = self.device
         x, _ = self.inputs(buffer, batch)
-        a = torch.as_tensor(batch["act"], device=device)
+        a = features(batch["act"], device)
         if self.continuous:
             loss = (_forward(self.model, x)[0].tanh() - a).square().mean(-1)
         else:
@@ -87,7 +87,7 @@ class TD3BCPolicy(TD3Policy):
         pred = _forward(self.actor, x)[0].tanh()
         q = _forward(self.critics[0], x, action=pred)[0]
         scale = self.alpha / q.detach().abs().mean().clamp_min(1e-6)
-        return F.mse_loss(pred, a) - scale * q.mean()
+        return F.mse_loss(pred, a.to(pred)) - scale * q.mean()
 
 
 class _BCQArgs(NStepFields, total=False, closed=True):

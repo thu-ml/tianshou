@@ -13,7 +13,7 @@ Read the [plan](PLAN.md) and the relevant use cases in [English](spec/en/require
 
 ## Verification
 
-1. Run the relevant example from [the plan](PLAN.md) against this checkout. Exercise changes through the public call path. Use small, independent calculations from the [core](spec/en/README.md) and [algorithm](spec/en/algorithms.md) specifications.
+1. Run the relevant [CPU tests](PLAN.md#cpu-tests) and check both coverage totals before delivery. Exercise the public call path and use independent calculations from the [core](spec/en/README.md) and [algorithm](spec/en/algorithms.md) specifications. Run relevant examples separately.
 2. Check the boundaries affected by the change. Examples include partial environment batches, a time limit, a wrapped replay, duplicate samples or a recurrent gradient through the first visible input.
-3. For performance changes, fix seeds, batch sizes and update counts. Measure collection and learning together, warm up first and synchronize devices at timing boundaries. Keep one-step correctness and multi-seed learning quality separate.
+3. After online training changes, run the separate [EnvPool convergence test](PLAN.md#envpool-convergence). For performance changes, fix seeds, batch sizes and update counts. Measure collection and learning together, warm up first and synchronize devices at timing boundaries.
 4. Review the complete diff and related callers. Report what ran and what remains unverified. Keep local traces, caches and benchmark outputs outside the source tree.

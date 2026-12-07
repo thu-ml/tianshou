@@ -161,7 +161,7 @@ class NStepPolicy(BasePolicy):
         device = target.reward.device
         goal = batch["obs"]["desired_goal"] if self.her else None
         x, _ = self.inputs(buffer, batch, goal=goal)
-        batch = dict(batch, act=torch.as_tensor(batch["act"], device=device))
+        batch = dict(batch, act=features(batch["act"], device))
         metrics, priority = self.optimize_batch(batch, x, target)
         buffer.update_weight(batch["buffer_indices"], priority)
         return metrics | aux

@@ -60,14 +60,6 @@ def receive(env: _Env) -> tuple[Array, Columns, Columns]:
     return ids, frame, feedback
 
 
-def send(env: _Env, ids: Array, slots: Array, action: Array) -> None:
-    width = env.config["max_num_players"]
-    if width > 1:
-        env.send({"players": {"env_id": slots // width, "action": action}}, ids)
-    else:
-        env.send(action, ids)
-
-
 def check_budget(n_step: int | None, n_episode: int | None) -> None:
     budget = n_step if n_episode is None else n_episode
     if (n_step is not None and n_episode is not None) or type(budget) is not int or budget < 1:
@@ -194,7 +186,9 @@ class Collector:
         if self.bounds is not None:
             low, high = self.bounds
             action = np.clip(low + (action + 1) * (high - low) / 2, low, high)
-        send(self.env, ids, slots, action)
+        if self.layout is not None:
+            action = {"players": {"env_id": self.frame["info"]["env_id"][slots], "action": action}}
+        self.env.send(action, ids)
         self.ready[ids] = False
 
     @torch.no_grad()

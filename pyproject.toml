@@ -1,5 +1,17 @@
 [dependency-groups]
-dev = ["ruff==0.17.5", "ty==1.1.0"]
+dev = ["ruff==0.17.5", "ty==1.1.0", "pytest>=8", "coverage>=7.10"]
+
+[tool.pytest.ini_options]
+addopts = ["-m", "not convergence"]
+markers = ["convergence: train from scratch and evaluate on independent environments"]
+
+[tool.coverage.run]
+source = ["tianshou"]
+branch = true
+
+[tool.coverage.report]
+precision = 2
+fail_under = 95
 
 [tool.ruff]
 target-version = "py312"

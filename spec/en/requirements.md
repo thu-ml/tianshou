@@ -2,7 +2,7 @@
 
 [中文 · 使用场景与功能需求](../zh/requirements.md)
 
-The [use cases](#use-cases) give each user goal a stable number. Use the checkboxes to review scope. The [requirements](#requirements) define the minimum behavior. The [core specification](README.md) and [algorithm checks](algorithms.md) also document current defaults and give examples for testing them. A supported option need not be enabled by default. Cases 26–35 list the algorithms. See the [plan](../../PLAN.md) for implementation and verification.
+The [use cases](#use-cases) give each user goal a stable number. Use the checkboxes to review scope. The [requirements](#requirements) define the minimum behavior. The [core specification](README.md) and [algorithm checks](algorithms.md) also document current defaults and give examples for testing them. A supported option need not be enabled by default. Cases 26–35 list the algorithms. The [test requirements](README.md#routine-tests) apply across cases. See the [plan](../../PLAN.md) for commands.
 
 ## Use cases
 
@@ -116,7 +116,7 @@ The [use cases](#use-cases) give each user goal a stable number. Use the checkbo
 | 05, 21, 22, 23 | Start with an MLP or Atari CNN, then substitute a custom model. | Run the model independently. Support separate or shared actor/critic encoders. Interpret multiple predictions separately from memory. | [Networks](README.md#4-networks-actions-and-memory) |
 | 05, 20, 24 | Swap the model while retaining every other call. | For each of the 25 algorithms, omitting `history_len` must match setting it to 1. Support networks that accept one observation at a time. Check state and reset per stream. With an explicit longer window, check gradients through earlier inputs of the same episode. | [State and gradients](README.md#4-networks-actions-and-memory) |
 | 25 | Infer, learn and change device with the same model. | Preserve category IDs, including multidimensional byte arrays. Normalize byte images once in the image encoder. Keep model parameters, running statistics and optimizer state usable after migration. | [Devices](README.md#4-networks-actions-and-memory) |
-| 13, 14 | Choose legal discrete and bounded continuous actions. | Respect masks in random, exploratory and greedy decisions. Even a very negative sole legal score must win. Check the log density after squashing and the action sent after scaling to the environment bounds. | [Actions](README.md#4-networks-actions-and-memory) |
+| 13, 14 | Choose legal discrete and bounded continuous actions. | Respect masks in random, exploratory and greedy decisions. Even a very negative sole legal score must win. Check the log density after squashing and the action sent after scaling to the environment bounds. Equivalent floating-point lists and `float32` or `float64` action arrays must produce matching losses and gradients without altering replay. | [Actions](README.md#4-networks-actions-and-memory) |
 
 ### Algorithms and rewards
 
@@ -134,7 +134,7 @@ The [use cases](#use-cases) give each user goal a stable number. Use the checkbo
 
 | Cases | Requirement | Minimum check | Specification |
 | --- | --- | --- | --- |
-| 39 | Select shared, independent or frozen policies per player. | Assign one policy to two positions in the list. Reorder players and environments. Check action, reward, memory and priority feedback by player ID. Count a simultaneous move once per environment. Preserve frozen parameters and keep global state separate from player memory. | [Multi-agent](README.md#7-extensions-and-composition) |
+| 39 | Select shared, independent or frozen policies per player. | Assign one policy to two positions in the list. Reorder players and environments. Check action, reward, memory and priority feedback by player ID. Count a simultaneous move once per environment. With `int64` player IDs and `int32` environment IDs, send the correct `int32` environment ID with each action. Preserve frozen parameters and keep global state separate from player memory. | [Multi-agent](README.md#7-extensions-and-composition) |
 | 40 | Compare candidate actions with an external model. | Only the chosen action reaches the environment. More candidate evaluations cannot advance the environment or live memory. | [Planning](README.md#7-extensions-and-composition) |
 | 41 | Learn from real observations and short simulated continuations. | Trace temporal relationships, weights and priority writes separately for each source. Distinguish model-predicted termination from an exhausted simulation budget. | [Rollouts](README.md#7-extensions-and-composition) |
 

@@ -139,6 +139,7 @@ class PGPolicy(BasePolicy):
             gae_lambda = 1.0
         else:
             tail = self.value(features(batch["obs_next"], device), state)
+            value = value.to(tail)
             gae_lambda = self.gae_lambda
         if self.reward_normalization:
             scale = self.return_var.clamp_min(1e-8).sqrt()
@@ -174,7 +175,7 @@ class PGPolicy(BasePolicy):
         end[-1] = True
         batch["end"] = end
         extra = self.prepare(batch, x)
-        batch["act"] = torch.as_tensor(batch["act"], device=device)
+        batch["act"] = features(batch["act"], device)
         with torch.no_grad():
             old = v = state = None
             saved = self.save_behavior and "logp" in batch and "value_old" in batch
@@ -472,7 +473,7 @@ class GAILPolicy(PPOPolicy):
         self.disc_optim = optim(disc_net.parameters())
 
     def score(self, batch: Batch | Columns, x: Input) -> Tensor:
-        a = torch.as_tensor(batch["act"], device=self.device)
+        a = features(batch["act"], self.device)
         if not self.continuous:
             a = F.one_hot(a.long(), self.actions).float()
         return _forward(self.disc_net, x, action=a)[0].flatten()
