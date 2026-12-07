@@ -77,7 +77,9 @@ y, next_state = net(obs, state=None)
 
 `Batch(data)` 默认共享各列的值。`Batch(batch_dict=data, copy=True)` 会深拷贝所有列，包括用关键字传入的列和嵌套的可变对象。如果列名叫 `copy` 或 `batch_dict`，把它放进字典再传入，例如 `Batch({"copy": flags})`。
 
-`for row in b` 按顺序逐行取出 `b[i]`。用 `b.keys()` 取列名，用 `b.items()` 取列名和对应的整列。`dict(b)` 保留各列的值。一个三行两列的批次，`list(b)` 有三项，`list(b.keys())` 有两项。遍历空批次得到零行。
+逐行取值的列用 NumPy 数组或 PyTorch 张量，首维是行数。`for row in b` 按顺序逐行取出 `b[i]`。用 `b.keys()` 取列名，用 `b.items()` 取列名和对应的整列。`dict(b)` 保留各列的值。一个三行两列的批次，`list(b)` 有三项，`list(b.keys())` 有两项。遍历空批次得到零行。
+
+`buffer.sample(2)` 返回一个 `Batch`。沿用 0.4.x 的写法 `batch, ids = buffer.sample(2)`，第一行会赋给 `batch`，第二行会赋给 `ids`，不会报错。请写 `batch = buffer.sample(2)`，再用 `batch.buffer_indices` 取索引。
 
 **跨模块反例。** 某步时间截断，当前只允许动作 0，末观测只允许动作 1。若奖励为 1、折扣为 0.5、末状态 Q 值为 `[2, 10]`，目标应为 6。回放没有下一行也要算对，还应能读回环境在末状态给出的额外信息。用初态或当前掩码代替末状态都会出错。
 
