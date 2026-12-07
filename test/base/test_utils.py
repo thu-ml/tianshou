@@ -181,11 +181,11 @@ def test_continuous_actor_probabilistic_passes_on_recurrent_state() -> None:
         conditioned_sigma=True,
     )
     obs = torch.rand(5, 4, 3)  # batch size 5, sequence length 4
-    (mu_seq, sigma_seq), _ = actor(obs)
+    expected, _ = actor(obs)
     state = None
-    for t in range(obs.shape[1]):
-        (mu, sigma), state = actor(obs[:, t], state=state)
-    torch.testing.assert_close((mu, sigma), (mu_seq, sigma_seq))
+    for frame in obs.unbind(1):
+        actual, state = actor(frame, state=state)
+    torch.testing.assert_close(actual, expected)
 
 
 @pytest.mark.parametrize("common_hidden_sizes", [None, []])

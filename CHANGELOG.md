@@ -17,6 +17,9 @@
   like `ContinuousActorDeterministic`. It used to return the state it was given, so a
   recurrent preprocess network such as `Recurrent` started from a zero state at every
   collection step, and no hidden state was stored in the buffer.
+* `Collector` and `AsyncCollector` now reset hidden states stored as a `torch.Tensor` when an
+  episode ends. The next episode used to continue from the previous episode's last state.
+  States in a `Batch`, as returned by `Recurrent`, or in a NumPy array were already reset.
 * `QRDQN`, `IQN`, `FQF` and `DiscreteCQL` skip bootstrapping when no next action is legal.
   This also prevents NaN returns when all terminal quantiles are `-inf`.
   `IQN` and `FQF` now prefer legal actions even when their scores tie the mask's fill value.

@@ -4,6 +4,7 @@ from typing import Any, cast
 import gymnasium as gym
 import numpy as np
 import pytest
+import torch
 import tqdm
 
 import tianshou.data.collector as collector_module
@@ -982,6 +983,40 @@ def test_async_collector_with_vector_env() -> None:
     assert np.array_equal(np.array([1, 1, 1, 1, 1, 1, 1, 1, 8, 1, 9]), c1r.lens)
     c2r = c1.collect(n_step=20)
     assert np.array_equal(np.array([1, 10, 1, 1, 1, 1]), c2r.lens)
+
+
+class TensorStateCounterPolicy(Policy):
+    """Moves right and returns the incoming hidden state plus one as a tensor (starting from zero)."""
+
+    def __init__(self) -> None:
+        super().__init__(action_space=gym.spaces.Box(-1, 1, (1,)))
+
+    def forward(
+        self,
+        batch: ObsBatchProtocol,
+        state: dict | BatchProtocol | np.ndarray | torch.Tensor | None = None,
+        **kwargs: Any,
+    ) -> Batch:
+        if state is None:
+            state = torch.zeros(len(batch.obs), 1)
+        assert isinstance(state, torch.Tensor)
+        return Batch(act=np.ones(len(batch.obs)), state=state + 1)
+
+
+def test_collector_resets_tensor_hidden_state_of_finished_envs() -> None:
+    """Only finished envs start from a zero state, and the buffer keeps their final state."""
+    env = DummyVectorEnv(
+        [lambda: MoveToRightEnv(size=2, sleep=0), lambda: MoveToRightEnv(size=5, sleep=0)]
+    )
+    buffer = VectorReplayBuffer(total_size=20, buffer_num=2)
+    collector = Collector[CollectStats](TensorStateCounterPolicy(), env, buffer)
+    collector.reset()
+    collector.collect(n_step=6)
+    # The first env finishes after two steps, so its third step starts from a zero state again.
+    # The second env doesn't finish. Each env has 10 slots in the buffer.
+    hidden_state = buffer.policy.hidden_state.flatten()
+    assert hidden_state[[0, 1, 2]].tolist() == [1, 2, 1]
+    assert hidden_state[[10, 11, 12]].tolist() == [1, 2, 3]
 
 
 class StepHookAddFieldToBatch(StepHook):
