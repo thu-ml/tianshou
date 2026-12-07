@@ -8,11 +8,12 @@ import numpy as np
 import torch
 from torch import nn
 
+from examples.recurrent import Recurrent
 from tianshou.data import Collector, ReplayBuffer
 from tianshou.env import SubprocVectorEnv
 from tianshou.policy import A2CPolicy, NPGPolicy, PGPolicy, PPOPolicy, TRPOPolicy
 from tianshou.trainer import OnpolicyTrainer
-from tianshou.utils.net import MLP, Recurrent
+from tianshou.utils.net import MLP
 
 if __name__ == "__main__":
     np.random.seed(7)

@@ -200,20 +200,25 @@ class Collector:
         n_step: int | None = None,
         n_episode: int | None = None,
         *,
+        exact: bool = False,
         random: bool = False,
         drain: bool = False,
         overwrite: bool = True,
     ) -> CollectStats:
-        """Keep whole training batches. Without replay, score exactly n_episode episodes.
+        """Collect whole batches until the step or episode budget is reached.
 
-        Evaluation assigns episodes to environments before any results arrive.
-        Step counts include all actual transitions, even for full-batch backends.
+        With exact=True, assign the requested episodes to environments in advance
+        and report only their returns and lengths. All completed steps still count
+        and go to replay when a buffer is attached.
+
         Random warm-up finishes all outstanding actions before returning.
         Use drain=True and overwrite=False for an on-policy rollout.
         """
         check_budget(n_step, n_episode)
         remaining = None
-        if self.buffer is None and n_episode is not None:
+        if exact:
+            if n_episode is None:
+                raise ValueError("exact requires n_episode")
             per_env, extra = divmod(n_episode, len(self.env))
             remaining = per_env + (np.arange(len(self.env)) < extra)
         stats = CollectStats()

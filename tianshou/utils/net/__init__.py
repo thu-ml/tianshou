@@ -1,6 +1,6 @@
 """PyTorch networks and output heads."""
 
-from .common import MLP, Recurrent
+from .common import MLP
 from .discrete import (
     Atari,
     Dueling,
@@ -16,5 +16,4 @@ __all__ = [
     "MLP",
     "NoisyLinear",
     "QuantileHead",
-    "Recurrent",
 ]

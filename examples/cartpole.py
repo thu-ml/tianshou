@@ -9,11 +9,12 @@ import numpy as np
 import torch
 from torch import nn
 
+from examples.recurrent import Recurrent
 from tianshou.data import Collector, ReplayBuffer
 from tianshou.env import SubprocVectorEnv
 from tianshou.policy import DQNPolicy
 from tianshou.trainer import OffpolicyTrainer
-from tianshou.utils.net import MLP, Recurrent
+from tianshou.utils.net import MLP
 
 
 def train(model: nn.Module, rounds: int) -> None:
@@ -36,7 +37,7 @@ def train(model: nn.Module, rounds: int) -> None:
 
     with closing(SubprocVectorEnv([cartpole] * 2, seed=42)) as test_env:
         policy.eval()
-        result = Collector(policy, test_env).collect(n_episode=10)
+        result = Collector(policy, test_env).collect(n_episode=10, exact=True)
         print(
             f"Mean return over {result.n_collected_episodes} episodes = {np.mean(result.returns):.1f}"
         )

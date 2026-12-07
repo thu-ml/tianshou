@@ -14,7 +14,7 @@ type Index = Array | slice | Sequence[int] | int | np.integer[Any] | Tensor
 
 
 class Batch:
-    """Top-level fields with a common batch axis. A single row keeps that axis."""
+    """Index aligned columns together. Use b[0] for a row or b[:1] for a batch."""
 
     __slots__ = ("_data",)
     _data: Columns
@@ -23,7 +23,7 @@ class Batch:
         object.__setattr__(self, "_data", fields if data is None else dict(data, **fields))
 
     def __len__(self) -> int:
-        return next((len(x) for x in tree_leaves(self._data) if getattr(x, "ndim", 0)), 0)
+        return min((len(x) for x in tree_leaves(self._data) if hasattr(x, "ndim")), default=0)
 
     def __getattr__(self, name: str) -> Any:
         try:
@@ -56,8 +56,11 @@ class Batch:
             key = key.numpy(force=True)
         if isinstance(key, slice) and key.step is not None and key.step < 0:
             key = np.arange(*key.indices(len(self)))
-        elif not isinstance(key, (slice, list)):
-            key = np.ascontiguousarray(key)
+        elif not isinstance(key, (slice, list, int, np.integer)):
+            key = np.asarray(key)
+            # Even a contiguous one-element view can have a negative stride, which torch rejects.
+            if min(key.strides, default=0) < 0:
+                key = key.copy()
         return Batch(**take(self._data, key))
 
     def __iter__(self) -> Iterator[str]:

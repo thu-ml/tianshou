@@ -20,7 +20,7 @@ The [use cases](#use-cases) give each user goal a stable number. The [requiremen
 
 - [ ] **08** Collect a full EnvPool batch or receive the environments that finish first. Keep the collector and training loop unchanged.
 - [ ] **09** Run custom Python environments in parallel with `SubprocVectorEnv` and see the cause of worker errors.
-- [ ] **10** Collect across calls by steps or completed episodes. Inspect actual counts, episode lengths and returns.
+- [ ] **10** Collect at least the requested steps or episodes across calls. Inspect actual counts, episode lengths and returns. Saving transitions must leave the counting rule unchanged.
 - [ ] **11** Optionally prefill replay with random legal actions before off-policy learning to avoid repeatedly sampling the first few transitions. Skip this with sufficient data.
 - [ ] **12** Use nested dictionary observations and recover regular strings, tuples, structured records and mutable objects from `info` as they were when collected.
 - [ ] **13** Change the legal discrete actions at every step. Apply the right mask to random choices, exploration, greedy selection and target estimates.
@@ -79,7 +79,7 @@ The [use cases](#use-cases) give each user goal a stable number. The [requiremen
 | Cases | Requirement | Minimum check | Specification |
 | --- | --- | --- | --- |
 | 01, 02 | Act, collect, sample and update independently. | Match a direct decision and memory with a collector call given the same inputs and random choices. Given identical samples in the same order, compare `update(64, buffer)`, `learn(batch, buffer=buffer)` and a trainer step. Check one draw and one priority write for a TD update. Direct learning must not resample. | [Usage](README.md#1-scope-and-usage) · [Actions](README.md#4-networks-actions-and-memory) |
-| 10, 11 | Collect by step or episode and optionally prefill replay. | Use `random=True` on the same collector, then resume the bound policy. Warm-up steps generate data and no update credit. Count actual steps across batches, resets and players. With replay, keep all twelve completions when ten are requested from four simultaneous one-step environments. Carry unfinished episodes between calls. | [Collection](README.md#2-environments-collection-and-batches) |
+| 10, 11 | Collect by step or episode and optionally prefill replay. | Use `random=True` on the same collector, then resume the bound policy. Warm-up steps generate data and no update credit. Count actual steps across batches, resets and players. With or without replay, `collect(n_episode=10)` reports all twelve completions from four simultaneous one-step environments. Carry unfinished episodes between calls. | [Collection](README.md#2-environments-collection-and-batches) |
 | 03 | Reuse data in `OffpolicyTrainer`. | Resample for each update and carry fractional credit across rounds. Exactly 100,000 eligible steps at rate 0.29 schedule 29,000 updates under any partition. | [Off-policy scheduling](README.md#6-three-training-loops) |
 | 04 | Use each policy version's data in a separate `OnpolicyTrainer` round. | Drain outstanding actions for five environments with two results per receive. Prevent silent overwrites when short of capacity. A learning failure must leave the round unconsumed. | [On-policy scheduling](README.md#6-three-training-loops) |
 | 05 | Use GAE and multiple PPO epochs. | Compute advantages within trajectories and stop at gaps in a selected rollout. In a full epoch, use each anchor once including a partial last batch. Keep old probabilities, actions, advantages and value targets aligned. | [GAE](README.md#returns-and-advantages) · [PPO](algorithms.md#policy-gradients) |
@@ -89,7 +89,7 @@ The [use cases](#use-cases) give each user goal a stable number. The [requiremen
 | Cases | Requirement | Minimum check | Specification |
 | --- | --- | --- | --- |
 | 08, 09 | Use one collector for EnvPool and Python `SubprocVectorEnv`. | Check full Python batches and full or reordered partial EnvPool results. Pair actions and results per environment. Surface worker exceptions and stop collection after close. | [Environments](README.md#2-environments-collection-and-batches) |
-| 12 | Preserve nested observations and regular, copyable metadata. | `batch[ids]` must align strings, structured records and objects with `batch.obs` and sample indices. `len(batch)` counts rows. Check repeats, a single integer and an empty mask. Reuse environment buffers without corrupting history. Convert only numerical inputs required by the model. | [Batches](README.md#2-environments-collection-and-batches) · [Inputs](README.md#4-networks-actions-and-memory) |
+| 12 | Preserve nested observations and regular, copyable metadata. | `batch[ids]` must align strings, structured records and objects with `batch.obs` and sample indices. `len(batch)` counts rows. An integer selects one row and removes the batch axis. A one-element list or slice keeps it. Check repeated indices and empty masks. Reuse environment buffers without corrupting history. Convert only numerical inputs required by the model. | [Batches](README.md#2-environments-collection-and-batches) · [Inputs](README.md#4-networks-actions-and-memory) |
 | 15 | Distinguish termination, external time limits and reset. | Use different current and final action masks. Suppress terminal estimates, bootstrap at time limits and never substitute a reset observation. | [Counterexample](README.md#2-environments-collection-and-batches) · [Boundaries](README.md#returns-and-advantages) |
 
 ### Replay and multi-step learning
@@ -142,7 +142,7 @@ The [use cases](#use-cases) give each user goal a stable number. The [requiremen
 
 | Cases | Requirement | Minimum check | Specification |
 | --- | --- | --- | --- |
-| 07, 42, 43 | Evaluate independently, log metrics and normalize inputs. | Without replay, `collect(n_episode=10)` scores exactly ten episodes. Verify fixed per-environment quotas with different episode lengths and reordered partial batches. Freeze training statistics and preserve unfinished episodes. Separate steps, episodes, updates and optimizer steps. | [Evaluation](README.md#6-three-training-loops) · [Tools](README.md#7-extensions-and-composition) |
+| 07, 42, 43 | Evaluate independently, log metrics and normalize inputs. | `collect(n_episode=10, exact=True)` scores exactly ten episodes with or without replay. A separate evaluation buffer can record every transition. Verify fixed per-environment quotas with different episode lengths and reordered partial batches. Freeze training statistics and preserve unfinished episodes. Separate steps, episodes, updates and optimizer steps. | [Evaluation](README.md#6-three-training-loops) · [Tools](README.md#7-extensions-and-composition) |
 | 44, 45 | Export, reload, save and resume. | Preserve boundaries, stacks, metadata and priorities across a round trip. With restorable environments, match the next uninterrupted update. Otherwise start a new segment without pairing old actions with fresh observations. | [Tools](README.md#7-extensions-and-composition) |
 
 ## Scope and trade-offs

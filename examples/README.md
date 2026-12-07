@@ -9,13 +9,13 @@ python -m pip install numpy optree torch 'typing-extensions>=4.10' 'gymnasium>=1
 python -m examples.cartpole
 ```
 
-[CartPole](cartpole.py) first performs two manual updates, then runs the trainer for 100 rounds and evaluates 10 episodes in fresh environments. Use `--rounds 2` for a quick check.
+[CartPole](cartpole.py) first performs two manual updates, then runs the trainer for 100 rounds and scores 10 episodes in fresh environments with `collect(n_episode=10, exact=True)`. Use `--rounds 2` for a quick check.
 
-[CartPole](cartpole.py) 先手动更新两次，再交给 Trainer 训练 100 轮，最后用独立环境评估 10 局。加上 `--rounds 2` 可以快速检查调用流程。
+[CartPole](cartpole.py) 先手动更新两次，再交给 Trainer 训练 100 轮，最后在独立环境用 `collect(n_episode=10, exact=True)` 评估 10 局。加上 `--rounds 2` 可以快速检查调用流程。
 
 | Command · 运行命令 | What to look for | 观察重点 |
 | --- | --- | --- |
-| [`python -m examples.cartpole --model gru --rounds 2`](cartpole.py) | Swap `gru` for `lstm` or `mlp` with the same policy, replay and trainer. | 把 `gru` 换成 `lstm` 或 `mlp`，策略、采样和训练的代码保持不变。 |
+| [`python -m examples.cartpole --model gru --rounds 2`](cartpole.py) | Use an MLP, [GRU or LSTM](recurrent.py) with the same policy, replay and trainer. | 在 MLP、[GRU 和 LSTM](recurrent.py) 之间切换，策略、采样和训练的代码保持不变。 |
 | [`python -m examples.discrete`](discrete.py) | Double and dueling DQN, C51, Rainbow, QR-DQN, IQN, FQF, discrete SAC, planning and short model rollouts. | 同一采集循环可以换用多种离散策略。模型生成的经验单独存放。 |
 | [`python -m examples.onpolicy`](onpolicy.py) | PG, A2C, PPO, NPG and TRPO. PPO also runs with a shared LSTM. | 每轮采集三局完整轨迹。PPO 的策略和价值网络可以共享 LSTM。 |
 | [`python -m examples.pendulum`](pendulum.py) | DDPG, TD3, SAC and REDQ. Watch the actor delay, temperature and update count. | 先随机采集 256 步。REDQ 每步更新 20 次，两轮共更新 40 次。 |
