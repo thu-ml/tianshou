@@ -13,6 +13,10 @@
 * `BranchingNet` passes flattened observations to its heads when `common_hidden_sizes`
   is omitted or empty. It defaults to one branch and rejects nonpositive values of
   `num_branches` and `action_per_branch` at construction.
+* `ContinuousActorProbabilistic` now returns the hidden state of its preprocess network,
+  like `ContinuousActorDeterministic`. It used to return the state it was given, so a
+  recurrent preprocess network such as `Recurrent` started from a zero state at every
+  collection step, and no hidden state was stored in the buffer.
 * `QRDQN`, `IQN`, `FQF` and `DiscreteCQL` skip bootstrapping when no next action is legal.
   This also prevents NaN returns when all terminal quantiles are `-inf`.
   `IQN` and `FQF` now prefer legal actions even when their scores tie the mask's fill value.
