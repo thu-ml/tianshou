@@ -29,7 +29,7 @@ The [use cases](#use-cases) give each user goal a stable number. The [requiremen
 
 ### Replay and history
 
-- [ ] **16** Interleave experience from multiple environments in bounded replay. Draw random rows or inspect all remaining data in trajectory order. After more writes, reuse rows whose sampled history is still available.
+- [ ] **16** Interleave experience from multiple environments in bounded replay. Draw random rows or inspect all remaining data in trajectory order.
 - [ ] **17** Switch between one-step and multi-step returns or change the discount on existing data. Use only valid steps if a trajectory ends early.
 - [ ] **18** Choose uniform replay or PER. Update the correct anchors after duplication, shuffling or grouping by player.
 - [ ] **19** Train Atari agents under a memory budget. Store single-frame increments and reconstruct complete current and next stacks.
@@ -96,7 +96,7 @@ The [use cases](#use-cases) give each user goal a stable number. The [requiremen
 
 | Cases | Requirement | Minimum check | Specification |
 | --- | --- | --- | --- |
-| 16 | Write interleaved trajectories and learn from earlier samples. | A full read covers each row once. Random draws may repeat rows. Append data and verify that unaffected selections keep their original trajectory boundaries. Reject a selection before learning if a row or part of its sampled history was evicted. Reject samples from another buffer or from before a reset. | [Replay](README.md#3-replay-history-and-sampling) |
+| 16 | Learn from interleaved trajectories in bounded replay. | A full read covers each live row once. Random draws may repeat rows. Finish learning and priority feedback on the source buffer before adding or resetting. After wraparound or reset and refill, draw again and check the remaining trajectories. | [Replay](README.md#3-replay-history-and-sampling) |
 | 19, 20 | Store stacked observations incrementally. | After boundary frames, each additional step costs about one frame. Reconstruct both stacks pixel by pixel across life loss, wraparound and capacity below the stack depth. | [Frames](README.md#3-replay-history-and-sampling) |
 | 17, 20 | Vary stack depth, training history and return horizon independently. | Sampling chooses the history length. The policy chooses how many rewards to accumulate. At fixed anchors a window change preserves raw frames, rewards and weights. | [History](README.md#3-replay-history-and-sampling) · [Returns](README.md#returns-and-advantages) |
 | 18, 20 | Choose uniform sampling or PER. | Check probabilities, importance weights and updated priorities. Combine duplicate signals by the specified rule. Update the anchor even when the return ends elsewhere. | [Priorities](README.md#3-replay-history-and-sampling) · [Feedback](README.md#5-policy-updates) |

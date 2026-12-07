@@ -174,9 +174,6 @@ class BasePolicy(nn.Module):
         goal: Array | None = None,
     ) -> tuple[Input, State]:
         """Turn sampled row indices into model inputs, after any goal substitution."""
-        if buffer is not None:
-            buffer.check(batch)
-
         device = self.device
         current = features(batch["obs"], device) if tail is None else tail
         state = batch.get("state")

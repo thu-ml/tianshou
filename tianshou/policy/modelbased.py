@@ -60,8 +60,6 @@ class Planner(BasePolicy):
     def learn(
         self, batch: Batch | Columns, *, buffer: ReplayBuffer | None = None
     ) -> dict[str, float]:
-        if buffer is not None:
-            buffer.check(batch)
         return self.model.fit(batch)
 
 
@@ -105,7 +103,8 @@ class ShortRollout(BasePolicy):
                 break
 
     def learn(self, batch: Batch | Columns, *, buffer: ReplayBuffer) -> Metrics:
-        buffer.check(batch)
+        if buffer is self.model_buffer:
+            raise ValueError("model rollouts need a separate replay buffer")
         fit = self.model.fit(batch)
         self.imagine(features(batch["obs"], self.device))
         real = self.policy.learn(batch, buffer=buffer)
