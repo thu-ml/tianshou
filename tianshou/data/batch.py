@@ -14,7 +14,7 @@ type Index = Array | slice | Sequence[int] | int | np.integer[Any] | Tensor
 
 
 class Batch:
-    """Index aligned columns together. Use b[0] for a row or b[:1] for a batch."""
+    """Iterate over rows. Use b.keys() for names, b[0] for a row and b[:1] for a batch."""
 
     __slots__ = ("_data",)
     _data: Columns
@@ -69,8 +69,8 @@ class Batch:
                 key = key.copy()
         return Batch(take(self._data, key))
 
-    def __iter__(self) -> Iterator[str]:
-        return iter(self._data)
+    def __iter__(self) -> Iterator["Batch"]:
+        return (self[i] for i in range(len(self)))
 
     def __contains__(self, name: object) -> bool:
         return name in self._data

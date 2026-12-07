@@ -75,7 +75,9 @@ Unmasked, equally weighted BC needs only `obs` and `act`, even with a recurrent 
 
 Use a consistent column structure, trailing shapes and dtypes across writes. Store variable content in appropriately sized or object arrays. Replay snapshots data on write. The current implementation also deep-copies object arrays on read. This costs time proportional to the contents and requires Python objects that support `deepcopy`. Ordinary array slices in a `Batch` can be views.
 
-`Batch(data)` shares the column values. `Batch(batch_dict=data, copy=True)` deep-copies the values, including keyword fields and nested mutable objects. To store a column named `copy` or `batch_dict`, put it in the input dictionary, e.g. `Batch({"copy": flags})`. Currently, iterating over a batch yields column names. Use `b.keys()` for names and `b[i]` for row `i`.
+`Batch(data)` shares the column values. `Batch(batch_dict=data, copy=True)` deep-copies the values, including keyword fields and nested mutable objects. To store a column named `copy` or `batch_dict`, put it in the input dictionary, e.g. `Batch({"copy": flags})`.
+
+`for row in b` yields `b[i]` in order. Use `b.keys()` for column names and `b.items()` for names and whole columns. `dict(b)` keeps the column values. With three rows and two columns, `list(b)` has three entries and `list(b.keys())` has two. An empty batch yields no rows.
 
 **Cross-module check.** At a time limit, only action 0 is legal at the current state and only action 1 at the final state. With reward 1, discount 0.5 and final Q values `[2, 10]`, the target is 6 even at the end of replay. Using the reset observation or the earlier mask would change it.
 
