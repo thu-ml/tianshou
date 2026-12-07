@@ -95,7 +95,7 @@ class NStepPolicy(BasePolicy):
         self, buffer: ReplayBuffer, batch: Batch | Columns
     ) -> tuple[NStepReturn, dict[str, float]]:
         buffer.check(batch)
-        ids = batch["indices"]
+        ids = batch["buffer_indices"]
         chain = [ids]
         for _ in range(1, self.n_step):
             chain.append(buffer.next(chain[-1]))

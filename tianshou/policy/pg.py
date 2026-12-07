@@ -159,13 +159,13 @@ class PGPolicy(BasePolicy):
         self.return_mean.add_(delta * fraction)
 
     def learn(self, batch: Batch | Columns, *, buffer: ReplayBuffer) -> dict[str, float]:
-        if "end" not in batch or not len(batch["indices"]):
+        if "end" not in batch or not len(batch["buffer_indices"]):
             raise ValueError("on-policy learning needs a rollout from buffer.sample()")
         device = self.device
         batch = dict(batch)
         x = self.inputs(buffer, batch)
         # A row selection can remove a successor or put a different stream next.
-        ids = batch["indices"]
+        ids = batch["buffer_indices"]
         end = batch["end"].copy()
         end[:-1] |= buffer.next(ids[:-1]) != ids[1:]
         end[-1] = True

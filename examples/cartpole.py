@@ -26,7 +26,7 @@ def train(model: nn.Module, rounds: int) -> None:
         collector.collect(n_step=128)
         print("Fresh sample", policy.update(32, buffer))
 
-        # Slicing the batch also selects the sample indices and PER weights.
+        # Slicing keeps batch.buffer_indices and batch.weight aligned with batch.obs.
         batch = buffer.sample(64, history_len=8)
         print("Selected rows", policy.learn(batch[:32], buffer=buffer))
 

@@ -101,6 +101,8 @@ class ReplayBuffer:
 
     def add(self, batch: Batch | Columns, *, overwrite: bool = True) -> None:
         """Copy one batch. Rows from each stream must be in chronological order."""
+        if "buffer_indices" in batch or "version" in batch:
+            raise ValueError("buffer_indices and version are reserved for replay samples")
         if isinstance(batch, Batch):
             batch = dict(batch)
         n = len(batch["act"])
@@ -230,7 +232,7 @@ class ReplayBuffer:
             if batch_size is None:
                 batch["end"] = self.succ[ids] < 0
             batch["history_len"] = length
-        batch["indices"] = ids
+        batch["buffer_indices"] = ids
         batch["version"] = self._version
         return batch
 
@@ -245,6 +247,7 @@ class ReplayBuffer:
             if isinstance(new_weight, Tensor):
                 new_weight = new_weight.detach().cpu().numpy()
             new_weight = np.asarray(new_weight)
-            if new_weight.shape != batch["indices"].shape or not np.isfinite(new_weight).all():
+            ids = batch["buffer_indices"]
+            if new_weight.shape != ids.shape or not np.isfinite(new_weight).all():
                 raise ValueError("expected one finite error per sampled row")
-            self.priorities.set(batch["indices"], new_weight)
+            self.priorities.set(ids, new_weight)
