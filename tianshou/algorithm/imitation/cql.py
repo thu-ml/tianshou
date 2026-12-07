@@ -3,6 +3,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from typing import cast
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 from overrides import override
@@ -268,6 +269,15 @@ class CQL(OfflineAlgorithm[SACPolicy], LaggedNetworkPolyakUpdateAlgorithmMixin):
             )
         return buffer
 
+    def _preprocess_batch(
+        self,
+        batch: RolloutBatchProtocol,
+        buffer: ReplayBuffer,
+        indices: np.ndarray,
+    ) -> RolloutBatchProtocol:
+        batch.bootstrap_mask = self.bootstrap_mask(buffer, indices)
+        return batch
+
     def _update_with_batch(self, batch: RolloutBatchProtocol) -> CQLTrainingStats:
         device = torch_device(self.policy)
         data: Batch = to_torch(batch, dtype=torch.float, device=device)
@@ -289,9 +299,7 @@ class CQL(OfflineAlgorithm[SACPolicy], LaggedNetworkPolyakUpdateAlgorithmMixin):
 
             target_Q = torch.min(target_Q1, target_Q2) - self.alpha.value * new_log_pi
 
-            # only termination cuts the bootstrap; a time limit (truncation) still
-            # bootstraps from the final observation
-            target_Q = rew + torch.logical_not(data.terminated) * self.gamma * target_Q.flatten()
+            target_Q = rew + data.bootstrap_mask * self.gamma * target_Q.flatten()
             target_Q = target_Q.float()
             # shape: (batch_size)
 

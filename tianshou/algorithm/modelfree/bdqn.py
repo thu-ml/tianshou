@@ -72,10 +72,7 @@ class BDQN(QLearningOffPolicyAlgorithm[BDQNPolicy]):
         indices: np.ndarray,
     ) -> BatchWithReturnsProtocol:
         """Compute one shared 1-step target per sample by averaging over branches."""
-        value_mask = self.value_mask(buffer, indices)
-        if buffer.options["ignore_obs_next"]:
-            # At episode and buffer boundaries, next(i) points back to i.
-            value_mask &= buffer.next(indices) != indices
+        value_mask = self.bootstrap_mask(buffer, indices)
         with torch.no_grad():
             next_q = self._target_q(buffer, indices).mean(dim=-1)
         next_q.masked_fill_(torch.as_tensor(~value_mask, device=next_q.device), 0.0)

@@ -655,6 +655,28 @@ class Algorithm(torch.nn.Module, Generic[TPolicy, TTrainerParams], ABC):
         return ~buffer.terminated[indices]
 
     @staticmethod
+    def bootstrap_mask(buffer: ReplayBuffer, indices: np.ndarray) -> np.ndarray:
+        """Determine which transitions of buffer[indices] may bootstrap from their obs_next.
+
+        Only termination cuts the bootstrap. A truncated transition (e.g. at a time limit)
+        still bootstraps, so its "obs_next" must be the actual final observation recorded
+        in the buffer. If the buffer was created with ``ignore_obs_next=True``, that final
+        observation is not stored: "obs_next" is read from :meth:`ReplayBuffer.next`, which
+        points back to the transition itself at episode and buffer boundaries (including
+        the newest, still unfinished transition). These transitions cannot bootstrap.
+
+        :param buffer: the corresponding replay buffer.
+        :param indices: indices of replay buffer whose "obs_next" will be judged.
+
+        :return: A bool type numpy.ndarray in the same shape with indices. "True" means
+            the target of that buffer[indices] may bootstrap from its "obs_next".
+        """
+        mask = Algorithm.value_mask(buffer, indices)
+        if buffer.options["ignore_obs_next"]:
+            mask &= buffer.next(indices) != indices
+        return mask
+
+    @staticmethod
     def compute_episodic_return(
         batch: RolloutBatchProtocol,
         buffer: ReplayBuffer,
