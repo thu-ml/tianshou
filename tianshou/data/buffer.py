@@ -101,8 +101,8 @@ class ReplayBuffer:
 
     def add(self, batch: Batch | Columns, *, overwrite: bool = True) -> None:
         """Copy one batch. Rows from each stream must be in chronological order."""
-        if "buffer_indices" in batch or "version" in batch:
-            raise ValueError("buffer_indices and version are reserved for replay samples")
+        if "buffer_indices" in batch or "buffer_version" in batch:
+            raise ValueError("buffer_indices and buffer_version are reserved for replay samples")
         if isinstance(batch, Batch):
             batch = dict(batch)
         n = len(batch["act"])
@@ -233,11 +233,12 @@ class ReplayBuffer:
                 batch["end"] = self.succ[ids] < 0
             batch["history_len"] = length
         batch["buffer_indices"] = ids
-        batch["version"] = self._version
+        batch["buffer_version"] = self._version
         return batch
 
     def check(self, batch: Batch | Columns) -> None:
-        if batch["version"] is not self._version:
+        """Require a sample from this buffer since its last add or reset."""
+        if batch["buffer_version"] is not self._version:
             raise ValueError("the sample is stale or belongs to another buffer")
 
     def update_weight(self, batch: Batch | Columns, new_weight: ArrayLike | Tensor | None) -> None:
