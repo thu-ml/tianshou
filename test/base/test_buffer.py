@@ -1731,3 +1731,37 @@ def test_prioritized_float16_weights(
     # Squaring 256 in float16 would overflow and give the second transition zero weight.
     buffer.update_weight(indices, td_error)
     assert buffer.get_weight(1) == pytest.approx(0.5)
+
+
+@pytest.mark.parametrize("vector", [False, True])
+@pytest.mark.parametrize(
+    "missing",
+    [("obs",), ("act",), ("rew",), ("terminated",), ("truncated",), ("terminated", "truncated")],
+)
+def test_add_missing_required_keys(vector: bool, missing: tuple[str, ...]) -> None:
+    buffer = VectorReplayBuffer(2, 1) if vector else ReplayBuffer(2)
+    batch = Batch(obs={"grid": [[1, 2]]}, act=[1], rew=[3], terminated=[False], truncated=[True])
+    batch.done = [False]
+    removed = {key: batch.pop(key) for key in missing}
+    with pytest.raises(ValueError) as exc_info:
+        buffer.add(batch, buffer_ids=[0])
+    assert str(list(missing)) in str(exc_info.value)
+    assert len(buffer) == 0
+
+    batch.update(removed)
+    batch.pop("done")
+    indices, returns, lengths, _ = buffer.add(batch, buffer_ids=[0])
+    assert (indices.item(), returns.item(), lengths.item()) == (0, 3, 1)
+    stored = buffer[0]
+    assert stored.done and "done" not in batch
+    assert isinstance(stored.obs, Batch)
+    np.testing.assert_array_equal(stored.obs.grid, [1, 2])
+
+
+def test_add_last_frame_requires_obs_next_only_when_stored() -> None:
+    batch = Batch(obs=[[1, 2]], act=[0], rew=[0], terminated=[False], truncated=[False])
+    with pytest.raises(ValueError, match="obs_next"):
+        ReplayBuffer(2, save_only_last_obs=True).add(batch, buffer_ids=[0])
+    buffer = ReplayBuffer(2, save_only_last_obs=True, ignore_obs_next=True)
+    buffer.add(batch, buffer_ids=[0])
+    assert buffer[0].obs == 2

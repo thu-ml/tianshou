@@ -1,4 +1,4 @@
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from typing import Any, ClassVar, Self, TypeVar, cast
 
 import h5py
@@ -65,7 +65,6 @@ class ReplayBuffer:
         "rew",
         "terminated",
         "truncated",
-        "done",
     }
 
     def __init__(
@@ -417,6 +416,20 @@ class ReplayBuffer:
             )
         return result
 
+    def _prepare_batch_for_add(self, batch: RolloutBatchProtocol, keys: Collection[str]) -> Batch:
+        missing = self._required_keys_for_add.difference(keys)
+        if self._save_only_last_obs and self._save_obs_next and "obs_next" not in keys:
+            missing.add("obs_next")
+        if missing:
+            raise ValueError(f"Input batch is missing required keys: {sorted(missing)}")
+
+        # Copy the selected fields so deriving done and slicing observations leave the input intact.
+        result = Batch()
+        for key in keys:
+            result.__dict__[key] = batch[key]
+        result.__dict__["done"] = np.logical_or(result.terminated, result.truncated)
+        return result
+
     def add(
         self,
         batch: RolloutBatchProtocol,
@@ -425,7 +438,10 @@ class ReplayBuffer:
         """Add a batch of data into replay buffer.
 
         :param batch: the input data batch. "obs", "act", "rew",
-            "terminated", "truncated" are required keys.
+            "terminated", "truncated" are required keys. If saving only the last
+            frame and storing next observations, "obs_next" is also required.
+            Missing keys raise a `ValueError`. The buffer derives "done" from
+            "terminated" and "truncated".
         :param buffer_ids: id's of subbuffers, allowed here to be consistent with classes similar to
             :class:`~tianshou.data.buffer.vecbuf.VectorReplayBuffer`. Since the `ReplayBuffer`
             has a single subbuffer, if this is not None, it must be a single element with value 0.
@@ -436,21 +452,7 @@ class ReplayBuffer:
         the episode is not finished, the return value of episode_length and
         episode_reward is 0.
         """
-        # preprocess and copy batch into a new Batch object to avoid mutating the input
-        # TODO: can't we just copy? Why do we need to rely on setting inside __dict__?
-        new_batch = Batch()
-        for key in batch.get_keys():
-            new_batch.__dict__[key] = batch[key]
-        batch = new_batch
-        batch.__dict__["done"] = np.logical_or(batch.terminated, batch.truncated)
-
-        # has to be done after preprocess batch
-        if not self._required_keys_for_add.issubset(
-            batch.get_keys(),
-        ):
-            raise ValueError(
-                f"Input batch must have the following keys: {self._required_keys_for_add}",
-            )
+        batch = self._prepare_batch_for_add(batch, batch.get_keys())
 
         batch_is_stacked = False
         """True when instead of passing a batch of shape (len(data)), a batch of shape (1, len(data)) is passed."""
