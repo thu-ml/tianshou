@@ -1,16 +1,15 @@
-from typing import Any
-
 import gymnasium as gym
 import numpy as np
 import pytest
 import torch
 
 from tianshou.algorithm import BCQ
-from tianshou.algorithm.imitation.bcq import BCQPolicy
+from tianshou.algorithm.imitation.bcq import BCQPolicy, BCQTrainingStats
 from tianshou.algorithm.optim import AdamOptimizerFactory
-from tianshou.data import Batch
-from tianshou.utils.net.common import MLP
+from tianshou.data import Batch, ReplayBuffer
+from tianshou.utils.net.common import MLP, Net
 from tianshou.utils.net.continuous import VAE, Perturbation
+from tianshou.utils.torch_utils import policy_within_training_step
 
 
 class _ActionSumCritic(torch.nn.Module):
@@ -32,14 +31,16 @@ def _zero_decoder() -> torch.nn.Linear:
     return decoder
 
 
-def _state_sign_mlp() -> MLP:
-    # A real MLP returning a plain tensor: logit = 20 * state, ignoring the action.
-    mlp = MLP(input_dim=2, output_dim=1)
-    linear = next(m for m in mlp.modules() if isinstance(m, torch.nn.Linear))
+def _state_sign_net(tuple_output: bool = False) -> torch.nn.Module:
+    # logit = 20 * state, ignoring the action. Net returns (logits, state), MLP a plain tensor.
+    net: torch.nn.Module = (
+        Net(state_shape=2, action_shape=1) if tuple_output else MLP(input_dim=2, output_dim=1)
+    )
+    linear = next(m for m in net.modules() if isinstance(m, torch.nn.Linear))
     with torch.no_grad():
         linear.weight.copy_(torch.tensor([[20.0, 0.0]]))
         linear.bias.zero_()
-    return mlp
+    return net
 
 
 def test_bcq_target_uses_lagged_per_state_perturbation() -> None:
@@ -52,7 +53,7 @@ def test_bcq_target_uses_lagged_per_state_perturbation() -> None:
         max_action=1.0,
     )
     policy = BCQPolicy(
-        actor_perturbation=Perturbation(preprocess_net=_state_sign_mlp(), max_action=1.0, phi=phi),
+        actor_perturbation=Perturbation(preprocess_net=_state_sign_net(), max_action=1.0, phi=phi),
         critic=_ActionSumCritic(),
         vae=vae,
         action_space=gym.spaces.Box(-1.0, 1.0, (1,)),
@@ -73,44 +74,37 @@ def test_bcq_target_uses_lagged_per_state_perturbation() -> None:
             param.neg_()
 
     # Next states +1 and -1 get target offsets +phi and -phi on the zero VAE proposals.
+    # Unequal rewards keep a swap of the two offsets visible in the mean loss.
     rew = np.array([1.0, 2.0])
-    batch = Batch(
-        obs=np.zeros((2, 1), dtype=np.float32),
-        act=np.full((2, 1), 0.5, dtype=np.float32),
-        rew=rew,
-        terminated=np.array([False, False]),
-        truncated=np.array([False, False]),
-        done=np.array([False, False]),
-        obs_next=np.array([[1.0], [-1.0]], dtype=np.float32),
-    )
+    obs_next = np.array([[1.0], [-1.0]], dtype=np.float32)
+    # Go through update() so that replay preprocessing runs as in training.
+    buffer = ReplayBuffer(size=2)
+    for i in range(2):
+        buffer.add(
+            Batch(
+                obs=np.zeros(1, dtype=np.float32),
+                act=np.full(1, 0.5, dtype=np.float32),
+                rew=rew[i],
+                terminated=False,
+                truncated=False,
+                obs_next=obs_next[i],
+                info={},
+            )
+        )
     expected_target = rew + gamma * np.array([phi, -phi])
     expected_loss = float(np.mean((0.5 - expected_target) ** 2))
-    # Skipping the perturbation gives 1.25, the online network 1.525625 and
-    # broadcasting the first state's offset 1.750625.
-    assert expected_loss == pytest.approx(1.075625)
-    stats = algorithm._update_with_batch(batch)
+    with policy_within_training_step(algorithm.policy):
+        stats = algorithm.update(buffer, sample_size=0)  # both rows, in order
+    assert isinstance(stats, BCQTrainingStats)
     assert stats.critic1_loss == pytest.approx(expected_loss, abs=1e-6)
     assert stats.critic2_loss == pytest.approx(expected_loss, abs=1e-6)
 
 
-class _TupleNet(torch.nn.Module):
-    """Wraps a network to return (logits, state) like tianshou's Net."""
-
-    def __init__(self, net: torch.nn.Module) -> None:
-        super().__init__()
-        self.net = net
-
-    def forward(self, obs_act: torch.Tensor) -> tuple[torch.Tensor, Any]:
-        return self.net(obs_act), None
-
-
 @pytest.mark.parametrize("tuple_output", [False, True])
 def test_perturbation_is_per_row(tuple_output: bool) -> None:
-    mlp = _state_sign_mlp()
-    net: torch.nn.Module = _TupleNet(mlp) if tuple_output else mlp
-    perturbation = Perturbation(preprocess_net=net, max_action=1.0, phi=0.25)
+    perturbation = Perturbation(
+        preprocess_net=_state_sign_net(tuple_output), max_action=1.0, phi=0.25
+    )
     state = torch.tensor([[1.0], [-1.0], [1.0]])
-    action = torch.zeros(3, 1)
-    out = perturbation(state, action)
-    expected = 0.25 * torch.tanh(torch.tensor([[20.0], [-20.0], [20.0]]))
-    torch.testing.assert_close(out, expected)
+    out = perturbation(state, torch.zeros(3, 1))
+    torch.testing.assert_close(out, 0.25 * state)
