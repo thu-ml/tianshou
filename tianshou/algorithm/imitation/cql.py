@@ -289,7 +289,9 @@ class CQL(OfflineAlgorithm[SACPolicy], LaggedNetworkPolyakUpdateAlgorithmMixin):
 
             target_Q = torch.min(target_Q1, target_Q2) - self.alpha.value * new_log_pi
 
-            target_Q = rew + torch.logical_not(data.done) * self.gamma * target_Q.flatten()
+            # only termination cuts the bootstrap; a time limit (truncation) still
+            # bootstraps from the final observation
+            target_Q = rew + torch.logical_not(data.terminated) * self.gamma * target_Q.flatten()
             target_Q = target_Q.float()
             # shape: (batch_size)
 

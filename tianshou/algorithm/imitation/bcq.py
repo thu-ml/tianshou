@@ -230,9 +230,11 @@ class BCQ(
             target_Q = target_Q.reshape(batch_size, -1).max(dim=1)[0].reshape(-1, 1)
             # now target_Q: (batch_size, 1)
 
+            # only termination cuts the bootstrap; a time limit (truncation) still
+            # bootstraps from the final observation
             target_Q = (
                 batch.rew.reshape(-1, 1)
-                + torch.logical_not(batch.done).reshape(-1, 1) * self.gamma * target_Q
+                + torch.logical_not(batch.terminated).reshape(-1, 1) * self.gamma * target_Q
             )
             target_Q = target_Q.float()
 

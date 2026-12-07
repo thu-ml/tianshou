@@ -22,6 +22,10 @@
   fields. Update handlers that caught `AttributeError` or `AssertionError` for these errors.
   Pass both `terminated` and `truncated`. The buffer derives `done` from them
   ([#1219](https://github.com/thu-ml/tianshou/issues/1219)).
+* `BCQ`, `CQL` and `DiscreteCRR` now bootstrap critic targets through truncated transitions
+  and stop only at `terminated`, like the n-step targets of the online algorithms. They used
+  `done` and treated time limits as terminal states, e.g. at every episode end of Pendulum
+  datasets collected with `Collector`.
 
 ## Documentation
 

@@ -129,7 +129,8 @@ class DiscreteCRR(
             q_t_target = self.critic_old(batch.obs_next)
             rew = to_torch_as(batch.rew, q_t_target)
             expected_target_q = (q_t_target * target_m.probs).sum(-1, keepdim=True)
-            expected_target_q[batch.done > 0] = 0.0
+            # only termination cuts the bootstrap; truncated transitions keep it
+            expected_target_q[batch.terminated > 0] = 0.0
             target = rew.unsqueeze(1) + self.discounted_return_computation.gamma * expected_target_q
         critic_loss = 0.5 * F.mse_loss(qa_t, target)
         # Actor loss
