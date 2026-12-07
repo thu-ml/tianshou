@@ -29,6 +29,12 @@
   nonzero `rew_mean_prior` or `epsilon=0` could make it NaN, which made value iteration
   loop forever. The reward prior and statistics are now float64, so float16 priors no
   longer overflow, and integer priors work.
+* `BCQ` now perturbs the VAE's candidate next actions with the target perturbation model
+  when computing critic targets, as in the paper. It used to bootstrap from the
+  unperturbed VAE samples and never used `actor_perturbation_target`.
+* `Perturbation` now perturbs each candidate action with its own output when the
+  preprocess network returns a plain tensor (such as `MLP`). It used to take the first
+  row and apply that one perturbation to every candidate.
 * `BCQ`, `CQL` and `DiscreteCRR` now bootstrap critic targets through truncated transitions
   and stop only at `terminated`, like the n-step targets of the online algorithms. They used
   `done` and treated time limits as terminal states, e.g. at every episode end of Pendulum
