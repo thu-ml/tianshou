@@ -9,7 +9,7 @@ from torch.utils.tensorboard import SummaryWriter
 
 from tianshou.algorithm import PSRL
 from tianshou.algorithm.modelbased.psrl import PSRLModel, PSRLPolicy
-from tianshou.data import Collector, CollectStats, ReplayBuffer, VectorReplayBuffer
+from tianshou.data import Batch, Collector, CollectStats, ReplayBuffer, VectorReplayBuffer
 from tianshou.trainer import OnPolicyTrainerParams
 from tianshou.utils import LazyLogger, TensorboardLogger, WandbLogger
 from tianshou.utils.torch_utils import policy_within_training_step
@@ -208,9 +208,11 @@ def test_psrl_update_squares_rewards_in_float64(rewards: np.ndarray, mean: float
     assert policy.model.rew_std.item() == pytest.approx(1 / np.sqrt(3))
 
 
-@pytest.mark.parametrize(("terminated", "truncated"), [(True, False), (False, True)])
+@pytest.mark.parametrize(
+    ("terminated", "truncated"), [(False, False), (False, True), (True, False), (True, True)]
+)
 def test_psrl_done_loop_only_on_termination(terminated: bool, truncated: bool) -> None:
-    """`add_done_loop` adds a self-loop after a termination, but not after a truncation."""
+    """`add_done_loop` adds a self-loop only when the episode terminates."""
     policy = PSRLPolicy(
         trans_count_prior=np.ones((2, 2, 2)),
         rew_mean_prior=np.zeros((2, 2)),
@@ -218,16 +220,9 @@ def test_psrl_done_loop_only_on_termination(terminated: bool, truncated: bool) -
         action_space=gym.spaces.Discrete(2),
     )
     algorithm = PSRL(policy=policy, add_done_loop=True)
-    # One transition from state 0 to state 1, where the episode ends.
-    buffer = ReplayBuffer.from_data(
-        obs=np.array([0]),
-        act=np.array([0]),
-        rew=np.array([1.0]),
-        terminated=np.array([terminated]),
-        truncated=np.array([truncated]),
-        done=np.array([True]),
-        obs_next=np.array([1]),
-    )
+    # One transition from state 0 to state 1. `add` derives `done` from the two flags.
+    buffer = ReplayBuffer(1)
+    buffer.add(Batch(obs=0, act=0, rew=1.0, obs_next=1, terminated=terminated, truncated=truncated))
     with policy_within_training_step(policy):
         algorithm.update(buffer, batch_size=None, repeat=1)
     # Each action at state 1 gets one self-loop and one zero reward only on termination.
