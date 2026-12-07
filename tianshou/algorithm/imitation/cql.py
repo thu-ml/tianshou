@@ -268,10 +268,29 @@ class CQL(OfflineAlgorithm[SACPolicy], LaggedNetworkPolyakUpdateAlgorithmMixin):
             )
         return buffer
 
+    @torch.no_grad()
+    def _compute_target_q(self, data: Batch) -> torch.Tensor:
+        """Compute the critic target for a batch that was converted to tensors.
+
+        The bootstrap is dropped only for terminal transitions. After a time-limit truncation,
+        ``obs_next`` is a valid observation and its value is kept.
+
+        :return: the target Q values, shape (batch_size,).
+        """
+        act_next, new_log_pi = self._policy_pred(data.obs_next)
+
+        target_Q1 = self.critic_old(data.obs_next, act_next)
+        target_Q2 = self.critic2_old(data.obs_next, act_next)
+
+        target_Q = torch.min(target_Q1, target_Q2) - self.alpha.value * new_log_pi
+
+        target_Q = data.rew + torch.logical_not(data.terminated) * self.gamma * target_Q.flatten()
+        return target_Q.float()
+
     def _update_with_batch(self, batch: RolloutBatchProtocol) -> CQLTrainingStats:
         device = torch_device(self.policy)
         data: Batch = to_torch(batch, dtype=torch.float, device=device)
-        obs, act, rew, obs_next = data.obs, data.act, data.rew, data.obs_next
+        obs, act, obs_next = data.obs, data.act, data.obs_next
 
         # compute actor loss and update actor
         actor_loss, log_pi = self._calc_policy_loss(obs)
@@ -281,17 +300,8 @@ class CQL(OfflineAlgorithm[SACPolicy], LaggedNetworkPolyakUpdateAlgorithmMixin):
         alpha_loss = self.alpha.update(entropy)
 
         # compute target_Q
-        with torch.no_grad():
-            act_next, new_log_pi = self._policy_pred(obs_next)
-
-            target_Q1 = self.critic_old(obs_next, act_next)
-            target_Q2 = self.critic2_old(obs_next, act_next)
-
-            target_Q = torch.min(target_Q1, target_Q2) - self.alpha.value * new_log_pi
-
-            target_Q = rew + torch.logical_not(data.done) * self.gamma * target_Q.flatten()
-            target_Q = target_Q.float()
-            # shape: (batch_size)
+        target_Q = self._compute_target_q(data)
+        # shape: (batch_size)
 
         # compute critic loss
         current_Q1 = self.critic(obs, act).flatten()

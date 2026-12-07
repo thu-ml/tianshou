@@ -22,7 +22,8 @@ using the d4rl dataset.
 D4RL is no longer maintained, and its datasets are now distributed through
 [Minari](https://minari.farama.org), which works with current Gymnasium environments. `load_buffer_minari` in
 `utils.py` loads a Minari dataset (by id, or an already loaded `MinariDataset`) into a `ReplayBuffer`, keeping the
-`terminated`/`truncated` flags and the episode boundaries of the dataset. All continuous control examples accept
+`terminated`/`truncated` flags and the episode boundaries of the dataset (an episode that ends with neither flag set
+is marked as truncated). Tuple observation or action spaces are not supported. All continuous control examples accept
 `--minari_dataset` in place of `--expert_data_task`; set `--task` to the environment the dataset was recorded with:
 
 ```bash
@@ -34,6 +35,11 @@ The [D4RL datasets on Minari](https://minari.farama.org/datasets/D4RL/) also cov
 (Adroit hand `D4RL/door/human-v2`, Franka kitchen) and navigation (`D4RL/pointmaze/umaze-v2`). Datasets with dict
 observations are loaded as nested batches, so they need a network that handles dict inputs or a flattened copy of
 the observations.
+
+D4RL and Minari store the actions that were sent to the environment. The examples train their networks on actions in
+[-1, 1]: `map_actions_to_policy_range` converts the stored actions, and the policy scales its output back to the
+environment's action space once, when acting. For action spaces that already are [-1, 1] (e.g. MuJoCo locomotion) this
+changes nothing.
 
 ## Results
 

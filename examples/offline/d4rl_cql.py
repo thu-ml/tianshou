@@ -10,7 +10,11 @@ import numpy as np
 import torch
 from torch.utils.tensorboard import SummaryWriter
 
-from examples.offline.utils import load_buffer_d4rl, load_buffer_minari
+from examples.offline.utils import (
+    load_buffer_d4rl,
+    load_buffer_minari,
+    map_actions_to_policy_range,
+)
 from tianshou.algorithm import CQL
 from tianshou.algorithm.algorithm_base import Algorithm
 from tianshou.algorithm.modelfree.sac import AutoAlpha, SACPolicy
@@ -353,9 +357,8 @@ def test_cql() -> None:
             replay_buffer = load_buffer_minari(args.minari_dataset)
         else:
             replay_buffer = load_buffer_d4rl(args.expert_data_task)
-        # D4RL and Minari store environment actions. The SAC policy and CQL critic use [-1, 1].
-        if np.any(env.action_space.low != -1) or np.any(env.action_space.high != 1):
-            replay_buffer.set_array_at_key(policy.map_action_inverse(replay_buffer.act), "act")
+        # D4RL and Minari store environment actions; the networks work in [-1, 1]
+        replay_buffer = map_actions_to_policy_range(replay_buffer, policy)
         # train
         result = algorithm.run_training(
             OfflineTrainerParams(

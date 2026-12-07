@@ -10,7 +10,11 @@ import numpy as np
 import torch
 from torch.utils.tensorboard import SummaryWriter
 
-from examples.offline.utils import load_buffer_d4rl, load_buffer_minari
+from examples.offline.utils import (
+    load_buffer_d4rl,
+    load_buffer_minari,
+    map_actions_to_policy_range,
+)
 from tianshou.algorithm import BCQ
 from tianshou.algorithm.algorithm_base import Algorithm
 from tianshou.algorithm.imitation.bcq import BCQPolicy
@@ -111,9 +115,9 @@ def test_bcq() -> None:
         output_dim=args.action_dim,
         hidden_sizes=args.hidden_sizes,
     )
-    actor = Perturbation(preprocess_net=net_a, max_action=args.max_action, phi=args.phi).to(
-        args.device,
-    )
+    # the perturbation network and the VAE work in [-1, 1], the policy scales actions to the
+    # action space
+    actor = Perturbation(preprocess_net=net_a, max_action=1.0, phi=args.phi).to(args.device)
     actor_optim = AdamOptimizerFactory(lr=args.actor_lr)
 
     net_c1 = Net(
@@ -151,7 +155,7 @@ def test_bcq() -> None:
         decoder=vae_decoder,
         hidden_dim=args.vae_hidden_sizes[-1],
         latent_dim=args.latent_dim,
-        max_action=args.max_action,
+        max_action=1.0,
     ).to(args.device)
     vae_optim = AdamOptimizerFactory()
 
@@ -160,6 +164,7 @@ def test_bcq() -> None:
         action_space=env.action_space,
         critic=critic1,
         vae=vae,
+        action_scaling=True,
     )
     algorithm: BCQ = BCQ(
         policy=policy,
@@ -219,6 +224,8 @@ def test_bcq() -> None:
             replay_buffer = load_buffer_minari(args.minari_dataset)
         else:
             replay_buffer = load_buffer_d4rl(args.expert_data_task)
+        # D4RL and Minari store environment actions; the networks work in [-1, 1]
+        replay_buffer = map_actions_to_policy_range(replay_buffer, policy)
         # train
         result = algorithm.run_training(
             OfflineTrainerParams(

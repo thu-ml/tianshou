@@ -13,7 +13,7 @@ from test.offline.gather_pendulum_data import expert_file_name, gather_data
 from tianshou.algorithm import BCQ, Algorithm
 from tianshou.algorithm.imitation.bcq import BCQPolicy
 from tianshou.algorithm.optim import AdamOptimizerFactory
-from tianshou.data import Collector, CollectStats, VectorReplayBuffer
+from tianshou.data import Batch, Collector, CollectStats, VectorReplayBuffer, to_torch
 from tianshou.env import DummyVectorEnv
 from tianshou.trainer import OfflineTrainerParams
 from tianshou.utils import TensorboardLogger
@@ -212,3 +212,57 @@ def test_bcq(args: argparse.Namespace = get_args(), enable_assertions: bool = Tr
 def test_bcq_determinism() -> None:
     main_fn = lambda args: test_bcq(args, enable_assertions=False)
     AlgorithmDeterminismTest("offline_bcq", main_fn, get_args(), is_offline=True).run()
+
+
+class _ConstantCritic(torch.nn.Module):
+    def __init__(self, value: float) -> None:
+        super().__init__()
+        self.value = torch.nn.Parameter(torch.tensor(value))
+
+    def forward(self, obs: torch.Tensor, act: torch.Tensor) -> torch.Tensor:
+        return self.value.expand(obs.shape[0], 1)
+
+
+def test_bcq_target_keeps_the_bootstrap_after_a_time_limit() -> None:
+    state_dim, action_dim, latent_dim = 3, 1, 2
+    vae = VAE(
+        encoder=MLP(input_dim=state_dim + action_dim, hidden_sizes=[8]),
+        decoder=MLP(input_dim=state_dim + latent_dim, output_dim=action_dim, hidden_sizes=[8]),
+        hidden_dim=8,
+        latent_dim=latent_dim,
+        max_action=1.0,
+    )
+    actor = Perturbation(
+        preprocess_net=MLP(input_dim=state_dim + action_dim, output_dim=action_dim),
+        max_action=1.0,
+    )
+    policy = BCQPolicy(
+        actor_perturbation=actor,
+        action_space=gym.spaces.Box(-1.0, 1.0, (action_dim,)),
+        critic=_ConstantCritic(4.0),
+        vae=vae,
+    )
+    algorithm = BCQ(
+        policy=policy,
+        actor_perturbation_optim=AdamOptimizerFactory(),
+        critic_optim=AdamOptimizerFactory(),
+        vae_optim=AdamOptimizerFactory(),
+        gamma=0.5,
+    )
+    # a terminal, an ordinary and a time-limit transition, all with reward 1 and next value 4
+    batch = to_torch(
+        Batch(
+            obs=np.zeros((3, state_dim)),
+            act=np.zeros((3, action_dim)),
+            rew=np.ones(3),
+            terminated=np.array([True, False, False]),
+            truncated=np.array([False, False, True]),
+            done=np.array([True, False, True]),
+            obs_next=np.zeros((3, state_dim)),
+        ),
+        dtype=torch.float,
+    )
+
+    target = algorithm._compute_target_q(batch)
+
+    np.testing.assert_allclose(target.numpy().flatten(), [1.0, 3.0, 3.0])

@@ -6,9 +6,24 @@ from typing import Any
 import gymnasium as gym
 import numpy as np
 import pytest
+import torch
 
-from examples.offline.utils import load_buffer_minari
-from tianshou.data import Batch
+from examples.offline.utils import load_buffer_minari, map_actions_to_policy_range
+from tianshou.algorithm import Algorithm
+from tianshou.algorithm.algorithm_base import Policy
+from tianshou.algorithm.imitation.bcq import BCQPolicy
+from tianshou.algorithm.imitation.imitation_base import ImitationPolicy
+from tianshou.algorithm.modelfree.ddpg import ContinuousDeterministicPolicy
+from tianshou.algorithm.modelfree.sac import SACPolicy
+from tianshou.data import Batch, ReplayBuffer
+from tianshou.utils.net.common import MLP, Net
+from tianshou.utils.net.continuous import (
+    VAE,
+    ContinuousActorDeterministic,
+    ContinuousActorProbabilistic,
+    ContinuousCritic,
+    Perturbation,
+)
 
 
 @dataclass
@@ -21,8 +36,10 @@ class _Episode:
 
 
 class _Dataset:
-    def __init__(self, episodes: list[_Episode]) -> None:
+    def __init__(self, episodes: list[_Episode], **spaces: gym.Space) -> None:
         self.episodes = episodes
+        for name, space in spaces.items():
+            setattr(self, name, space)
 
     def iterate_episodes(self) -> Iterator[_Episode]:
         return iter(self.episodes)
@@ -104,37 +121,233 @@ def test_load_buffer_minari_empty_dataset() -> None:
         load_buffer_minari(_Dataset([]))
 
 
+def test_load_buffer_minari_marks_an_unflagged_episode_end_as_truncated() -> None:
+    first = _episode(np.array([[0.0], [1.0], [2.0]]), 2, terminated=False)
+    first.truncations = np.zeros(2, dtype=bool)
+    dataset = _Dataset([first, _episode(np.array([[10.0], [11.0]]), 1, terminated=True)])
+
+    buffer = load_buffer_minari(dataset)
+
+    np.testing.assert_array_equal(buffer.truncated, [False, True, False])
+    np.testing.assert_array_equal(buffer.done, [False, True, True])
+    np.testing.assert_array_equal(buffer.next(np.arange(3)), [1, 1, 2])
+    np.testing.assert_array_equal(buffer.prev(np.arange(3)), [0, 0, 2])
+    # the dataset itself is left as it was
+    assert not first.truncations.any()
+
+
+@pytest.mark.parametrize(
+    "spaces",
+    [
+        {"action_space": gym.spaces.Tuple((gym.spaces.Discrete(2), gym.spaces.Discrete(3)))},
+        {
+            "observation_space": gym.spaces.Dict(
+                {"pos": gym.spaces.Tuple((gym.spaces.Discrete(2), gym.spaces.Discrete(3)))},
+            ),
+        },
+    ],
+)
+def test_load_buffer_minari_rejects_tuple_spaces(spaces: dict[str, gym.Space]) -> None:
+    dataset = _Dataset([_episode(np.zeros((2, 1)), 1, terminated=True)], **spaces)
+
+    with pytest.raises(ValueError, match="Tuple space"):
+        load_buffer_minari(dataset)
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_load_buffer_minari_rejects_tuple_values(nested: bool) -> None:
+    obs = (np.zeros((2, 1)), np.ones((2, 1)))
+    dataset = _Dataset([_episode({"pos": obs} if nested else obs, 1, terminated=True)])
+
+    with pytest.raises(ValueError, match="observation_space contains a Tuple space"):
+        load_buffer_minari(dataset)
+
+
+def _create_minari_dataset(
+    minari: Any,
+    dataset_id: str,
+    episodes: list[tuple[list[float], Any, list[float], list[bool], list[bool]]],
+    action_space: gym.Space,
+) -> None:
+    """Write episodes of (observations, actions, rewards, terminations, truncations) to HDF5."""
+    from minari.data_collector.episode_buffer import EpisodeBuffer
+
+    buffers = [
+        EpisodeBuffer(
+            id=i,
+            observations=[np.array([o], dtype=np.float32) for o in obs],
+            actions=act,
+            rewards=rew,
+            terminations=terminated,
+            truncations=truncated,
+        )
+        for i, (obs, act, rew, terminated, truncated) in enumerate(episodes)
+    ]
+    minari.create_dataset_from_buffers(
+        dataset_id=dataset_id,
+        buffer=buffers,
+        algorithm_name="fixed",
+        observation_space=gym.spaces.Box(-100.0, 100.0, (1,), np.float32),
+        action_space=action_space,
+    )
+
+
 def test_load_buffer_minari_from_dataset_id(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     minari = pytest.importorskip("minari")
     monkeypatch.setenv("MINARI_DATASETS_PATH", str(tmp_path))
+    box = gym.spaces.Box(-2.0, 2.0, (1,), np.float32)
+    act = [np.array([a], dtype=np.float32) for a in [1.5, -0.5, 0.5, -2.0, 2.0]]
+    # the first episode ends with neither flag set, then one terminates and one is truncated
+    _create_minari_dataset(
+        minari,
+        "fixed/episodes-v0",
+        [
+            ([0.0, 1.0, 2.0], act[:2], [1.0, 2.0], [False, False], [False, False]),
+            ([10.0, 11.0], act[2:3], [100.0], [True], [False]),
+            ([20.0, 21.0, 22.0], act[3:], [3.0, 4.0], [False, False], [False, True]),
+        ],
+        box,
+    )
 
-    env = minari.DataCollector(gym.make("CartPole-v1"))
-    env.action_space.seed(0)
-    transitions = []
-    for seed in range(3):
-        obs, _ = env.reset(seed=seed)
-        done = False
-        while not done:
-            act = env.action_space.sample()
-            obs_next, rew, terminated, truncated, _ = env.step(act)
-            transitions.append((obs, act, rew, terminated, truncated, obs_next))
-            obs = obs_next
-            done = terminated or truncated
-    env.create_dataset(dataset_id="cartpole/random-v0", algorithm_name="random")
-    env.close()
+    buffer = load_buffer_minari("fixed/episodes-v0", download=False)
 
-    buffer = load_buffer_minari("cartpole/random-v0", download=False)
+    assert len(buffer) == 5
+    np.testing.assert_array_equal(buffer.obs[:, 0], [0, 1, 10, 20, 21])
+    np.testing.assert_array_equal(buffer.obs_next[:, 0], [1, 2, 11, 21, 22])
+    np.testing.assert_array_equal(buffer.act[:, 0], [1.5, -0.5, 0.5, -2.0, 2.0])
+    np.testing.assert_array_equal(buffer.rew, [1, 2, 100, 3, 4])
+    np.testing.assert_array_equal(buffer.terminated, [False, False, True, False, False])
+    np.testing.assert_array_equal(buffer.truncated, [False, True, False, False, True])
+    np.testing.assert_array_equal(buffer.next(np.arange(5)), [1, 1, 2, 4, 4])
+    np.testing.assert_array_equal(buffer.prev(np.arange(5)), [0, 0, 2, 3, 3])
+    # the two-step return from the reward 2 step stays in its episode (it was 52 before)
+    indices = np.arange(5)
+    returns = Algorithm.compute_nstep_return(
+        batch=buffer[indices],
+        buffer=buffer,
+        indices=indices,
+        target_q_fn=lambda _buffer, idx: torch.zeros(len(idx)),
+        gamma=0.5,
+        n_step=2,
+    ).returns
+    np.testing.assert_allclose(returns.flatten(), [2.0, 2.0, 100.0, 5.0, 4.0])
 
-    assert len(buffer) == len(transitions)
-    obs, act, rew, terminated, truncated, obs_next = map(np.array, zip(*transitions, strict=True))
-    np.testing.assert_allclose(buffer.obs, obs)
-    np.testing.assert_array_equal(buffer.act, act)
-    np.testing.assert_allclose(buffer.rew, rew)
-    np.testing.assert_array_equal(buffer.terminated, terminated)
-    np.testing.assert_array_equal(buffer.truncated, truncated)
-    np.testing.assert_array_equal(buffer.done, terminated | truncated)
-    np.testing.assert_allclose(buffer.obs_next, obs_next)
-    assert buffer.done.sum() == 3
+
+def test_load_buffer_minari_rejects_a_stored_tuple_action_space(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    minari = pytest.importorskip("minari")
+    monkeypatch.setenv("MINARI_DATASETS_PATH", str(tmp_path))
+    component = gym.spaces.Box(-100.0, 100.0, (1,), np.float32)
+    components = (
+        [np.array([1.0], np.float32), np.array([2.0], np.float32)],
+        [np.array([10.0], np.float32), np.array([20.0], np.float32)],
+    )
+    _create_minari_dataset(
+        minari,
+        "fixed/tuple-v0",
+        [([0.0, 1.0, 2.0], components, [1.0, 2.0], [False, True], [False, False])],
+        gym.spaces.Tuple((component, component)),
+    )
+
+    with pytest.raises(ValueError, match="action_space contains a Tuple space"):
+        load_buffer_minari("fixed/tuple-v0", download=False)
+
+
+def _policies_of_the_examples(action_space: gym.spaces.Box) -> dict[str, Policy]:
+    """The policies of the d4rl_* examples, configured as there."""
+    state_shape, action_shape = (3,), action_space.shape
+    vae = VAE(
+        encoder=MLP(input_dim=4, hidden_sizes=[8]),
+        decoder=MLP(input_dim=5, output_dim=1, hidden_sizes=[8]),
+        hidden_dim=8,
+        latent_dim=2,
+        max_action=1.0,
+    )
+    return {
+        "bcq": BCQPolicy(
+            actor_perturbation=Perturbation(
+                preprocess_net=MLP(input_dim=4, output_dim=1),
+                max_action=1.0,
+            ),
+            action_space=action_space,
+            critic=ContinuousCritic(
+                preprocess_net=Net(state_shape=state_shape, action_shape=action_shape, concat=True),
+            ),
+            vae=vae,
+            action_scaling=True,
+        ),
+        "cql": SACPolicy(
+            actor=ContinuousActorProbabilistic(
+                preprocess_net=Net(state_shape=state_shape),
+                action_shape=action_shape,
+                unbounded=True,
+            ),
+            action_space=action_space,
+        ),
+        "il": ImitationPolicy(
+            actor=ContinuousActorDeterministic(
+                preprocess_net=Net(state_shape=state_shape),
+                action_shape=action_shape,
+            ),
+            action_space=action_space,
+            action_scaling=True,
+            action_bound_method="clip",
+        ),
+        "td3_bc": ContinuousDeterministicPolicy(
+            actor=ContinuousActorDeterministic(
+                preprocess_net=Net(state_shape=state_shape),
+                action_shape=action_shape,
+            ),
+            action_space=action_space,
+        ),
+    }
+
+
+def _buffer_with_actions(act: np.ndarray) -> ReplayBuffer:
+    size = len(act)
+    return ReplayBuffer.from_data(
+        obs=np.zeros((size, 3)),
+        act=act,
+        rew=np.zeros(size),
+        terminated=np.zeros(size, dtype=bool),
+        truncated=np.zeros(size, dtype=bool),
+        done=np.zeros(size, dtype=bool),
+        obs_next=np.zeros((size, 3)),
+    )
+
+
+@pytest.mark.parametrize("example", ["bcq", "cql", "il", "td3_bc"])
+def test_map_actions_to_policy_range_round_trip(example: str) -> None:
+    space = gym.spaces.Box(-2.0, 2.0, (1,), np.float32)
+    env_act = np.array([[1.5], [-0.5], [0.5], [-2.0], [2.0]])
+    policy = _policies_of_the_examples(space)[example]
+
+    buffer = map_actions_to_policy_range(_buffer_with_actions(env_act.copy()), policy)
+
+    # the networks are trained on [-1, 1], and the policy sends the stored actions back unchanged
+    np.testing.assert_allclose(buffer.act, env_act / 2)
+    np.testing.assert_allclose(policy.map_action(buffer.act), env_act, rtol=1e-6)
+
+
+def test_map_actions_to_policy_range_keeps_unit_actions() -> None:
+    space = gym.spaces.Box(-1.0, 1.0, (1,), np.float32)
+    env_act = np.array([[0.5], [-1.0]])
+    policy = _policies_of_the_examples(space)["td3_bc"]
+
+    buffer = map_actions_to_policy_range(_buffer_with_actions(env_act.copy()), policy)
+
+    np.testing.assert_array_equal(buffer.act, env_act)
+
+
+def test_map_actions_to_policy_range_needs_action_scaling() -> None:
+    space = gym.spaces.Box(-2.0, 2.0, (1,), np.float32)
+    policy = _policies_of_the_examples(space)["il"]
+    policy.action_scaling = False
+
+    with pytest.raises(ValueError, match="action_scaling=True"):
+        map_actions_to_policy_range(_buffer_with_actions(np.array([[1.5]])), policy)
