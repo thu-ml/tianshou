@@ -35,6 +35,20 @@
 * `Perturbation` now perturbs each candidate action with its own output when the
   preprocess network returns a plain tensor (such as `MLP`). It used to take the first
   row and apply that one perturbation to every candidate.
+* `BCQ`, `CQL` and `DiscreteCRR` now bootstrap critic targets through truncated transitions
+  and stop only at `terminated`, like the n-step targets of the online algorithms. They used
+  `done` and treated time limits as terminal states, e.g. at every episode end of Pendulum
+  datasets collected with `Collector`. Bootstrapping through a time limit needs the actual
+  final `obs_next` recorded in the dataset. When building a dataset by hand, store it for
+  truncated transitions: a transition added without `obs_next` to a buffer that has this key
+  gets a zero-filled observation, which is used as if it were real. Buffers created with
+  `ignore_obs_next=True` do not keep the final observation, so these targets, like that of
+  the newest unfinished transition, use only the reward. Next-state values that are not
+  bootstrapped are zeroed rather than multiplied by zero, so a non-finite value such as
+  `-inf` no longer turns the target into NaN.
+* `Algorithm.value_mask` negates `terminated` logically instead of bitwise. Numeric 0/1
+  flags, e.g. `uint8` or `float32` HDF5 datasets loaded with `ReplayBuffer.from_data`,
+  used to give integer masks such as 254 for terminal transitions or raise `TypeError`.
 
 ## Documentation
 

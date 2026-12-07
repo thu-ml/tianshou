@@ -14,7 +14,7 @@ from tianshou.algorithm.algorithm_base import (
     TrainingStats,
 )
 from tianshou.algorithm.optim import OptimizerFactory
-from tianshou.data import Batch, to_torch
+from tianshou.data import Batch, ReplayBuffer, to_torch
 from tianshou.data.batch import BatchProtocol
 from tianshou.data.types import ActBatchProtocol, ObsBatchProtocol, RolloutBatchProtocol
 from tianshou.utils.net.continuous import VAE
@@ -185,6 +185,15 @@ class BCQ(
         self.lmbda = lmbda
         self.num_sampled_action = num_sampled_action
 
+    def _preprocess_batch(
+        self,
+        batch: RolloutBatchProtocol,
+        buffer: ReplayBuffer,
+        indices: np.ndarray,
+    ) -> RolloutBatchProtocol:
+        batch.bootstrap_mask = self.bootstrap_mask(buffer, indices)
+        return batch
+
     def _update_with_batch(
         self,
         batch: RolloutBatchProtocol,
@@ -231,10 +240,9 @@ class BCQ(
             target_Q = target_Q.reshape(batch_size, -1).max(dim=1)[0].reshape(-1, 1)
             # now target_Q: (batch_size, 1)
 
-            target_Q = (
-                batch.rew.reshape(-1, 1)
-                + torch.logical_not(batch.done).reshape(-1, 1) * self.gamma * target_Q
-            )
+            # zero instead of multiplying, so that a non-finite value is dropped, too
+            target_Q = target_Q.masked_fill(~batch.bootstrap_mask.bool().reshape(-1, 1), 0.0)
+            target_Q = batch.rew.reshape(-1, 1) + self.gamma * target_Q
             target_Q = target_Q.float()
 
         current_Q1 = self.policy.critic(obs, act)
