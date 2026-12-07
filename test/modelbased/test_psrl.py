@@ -1,6 +1,7 @@
 import argparse
 import os
 
+import gymnasium as gym
 import numpy as np
 import pytest
 import torch
@@ -8,9 +9,10 @@ from torch.utils.tensorboard import SummaryWriter
 
 from tianshou.algorithm import PSRL
 from tianshou.algorithm.modelbased.psrl import PSRLPolicy
-from tianshou.data import Collector, CollectStats, VectorReplayBuffer
+from tianshou.data import Collector, CollectStats, ReplayBuffer, VectorReplayBuffer
 from tianshou.trainer import OnPolicyTrainerParams
 from tianshou.utils import LazyLogger, TensorboardLogger, WandbLogger
+from tianshou.utils.torch_utils import policy_within_training_step
 
 try:
     import envpool
@@ -131,3 +133,31 @@ def test_psrl(args: argparse.Namespace = get_args()) -> None:
         )
     )
     assert result.best_reward >= args.reward_threshold
+
+
+def test_psrl_update_with_float16_rewards() -> None:
+    """A float16 reward gives the same posterior as the same reward in float64."""
+    posteriors = []
+    for dtype in (np.float64, np.float16):
+        policy = PSRLPolicy(
+            trans_count_prior=np.ones((1, 1, 1)),
+            rew_mean_prior=np.zeros((1, 1)),
+            rew_std_prior=np.ones((1, 1)),
+            action_space=gym.spaces.Discrete(1),
+        )
+        algorithm = PSRL(policy=policy)
+        # `from_data` keeps the reward dtype, unlike `add`. 256**2 overflows float16.
+        buffer = ReplayBuffer.from_data(
+            obs=np.zeros(1, dtype=int),
+            act=np.zeros(1, dtype=int),
+            rew=np.array([256.0], dtype=dtype),
+            terminated=np.array([False]),
+            truncated=np.array([False]),
+            done=np.array([False]),
+            obs_next=np.zeros(1, dtype=int),
+        )
+        with policy_within_training_step(policy):
+            algorithm.update(buffer, batch_size=None, repeat=1)
+        posteriors.append((policy.model.rew_mean, policy.model.rew_std))
+    float64_posterior, float16_posterior = posteriors
+    np.testing.assert_array_equal(float64_posterior, float16_posterior)

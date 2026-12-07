@@ -262,7 +262,8 @@ class PSRL(OnPolicyAlgorithm[PSRLPolicy]):
             obs = cast(np.ndarray, obs)
             trans_count[obs, act, obs_next] += 1
             rew_sum[obs, act] += minibatch.rew
-            rew_square_sum[obs, act] += minibatch.rew**2
+            # Square in float64: rewards may be float16, where 256**2 overflows.
+            rew_square_sum[obs, act] += np.square(minibatch.rew, dtype=np.float64)
             rew_count[obs, act] += 1
             if self._add_done_loop and minibatch.done:
                 # special operation for terminal states: add a self-loop
