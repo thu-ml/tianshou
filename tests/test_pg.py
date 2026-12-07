@@ -4,10 +4,9 @@ import numpy as np
 import pytest
 import torch
 
-from tianshou.data import Batch
 from tianshou.policy import GAILPolicy, NPGPolicy, PGPolicy, PPOPolicy, TRPOPolicy
 
-from .helpers import constant, lake, pendulum, replay
+from .helpers import constant, lake, pendulum, replay, transitions
 
 
 def test_pg_uses_previous_return_moments():
@@ -26,99 +25,65 @@ def test_pg_uses_previous_return_moments():
     )
 
 
-def test_ppo_clips_against_behavior_probabilities():
+@pytest.mark.parametrize(
+    ("options", "adv", "positive_error", "value_grad"),
+    [
+        ({}, (1, -1), 2, 1.0),
+        ({"advantage_normalization": False}, (4, -2), 2, 1.0),
+        ({"value_clip": True}, (1, -1), 3.8, 2.0),
+    ],
+)
+def test_ppo_clips_against_behavior_probabilities(options, adv, positive_error, value_grad):
+    rows = transitions(act=[0, 1, 2, 3], rew=[4, -2, -2, 4], terminated=[1] * 4)
+    rows.logp = np.log([1 / 12, 1 / 2, 1 / 12, 1 / 3])
+    rows.value_old = [0.0] * 4  # float64 behavior values, float32 critic
+    actor, critic = constant(0, 0, 0, 0), constant(2)
+    p = PPOPolicy(actor, critic, repeat=1, dual_clip=2, ent_coef=0, **options)
+    # Ratios [3, .5, 3, .75]. Only the last action has an unclipped gradient.
+    pos, neg = adv
+    gain = np.mean([1.2 * pos, 0.8 * neg, 2 * neg, 0.75 * pos])
+    # Value clipping changes the error on reward 4 from 4 - 2 to 4 - 0.2.
+    mse = (positive_error**2 + 4**2) / 2
+    assert p.update(None, replay(rows))["policy"] == pytest.approx(0.5 * mse - gain)
+    grad = 0.75 * pos / 4 * (0.25 - torch.tensor([0, 0, 0, 1]))
+    torch.testing.assert_close(actor.get_parameter("0.bias").grad, grad)
+    torch.testing.assert_close(critic.get_parameter("0.bias").grad, torch.tensor([value_grad]))
+
+
+def test_ppo_recomputes_gapped_rollout_and_keeps_last_minibatch():
     buf = replay(lake())
-    batch = buf[:]
-    batch.logp = np.full(5, -np.log(4))
-    batch.value_old = (2 * batch.obs[:, 1]).tolist()
-    prob = torch.tensor([0.3125, 0.125, 0.375, 0.1875])
-    actor, critic = constant(*prob.log().tolist(), dim=4), constant(0, dim=4)
-    with torch.no_grad():
-        critic.get_parameter("0.weight")[0, 1] = 2
+    critic = constant(2, dim=4)
+    critic.get_parameter("0.weight").requires_grad_(False)
     p = PPOPolicy(
-        actor,
+        constant(0, 0, 0, 0, dim=4).requires_grad_(False),
         critic,
         discount_factor=0.5,
-        gae_lambda=1,
-        repeat=1,
-        vf_coef=0,
-        ent_coef=0,
-        advantage_normalization=False,
-    )
-    # Advantages [0.5,-1,0.25,-1.5,1]. Only row 3 has an unclipped gradient.
-    gains = [0.6, -0.8, 0.3, -1.875, 1.2]
-    assert p.learn(batch, buffer=buf)["policy"] == pytest.approx(-np.mean(gains), abs=1e-6)
-    expected = 1.875 / 5 * (torch.tensor([1, 0, 0, 0]) - prob)
-    torch.testing.assert_close(actor.get_parameter("0.bias").grad, expected)
-    torch.testing.assert_close(critic.get_parameter("0.bias").grad, torch.zeros(1))
-
-
-def test_ppo_gap_and_repeated_minibatches():
-    buf = replay(Batch(pendulum(), rew=[1, 2, 4, 8]))
-    p = PPOPolicy(
-        constant(0, 0, dim=3),
-        constant(0, dim=3),
-        continuous=True,
-        discount_factor=0.5,
-        gae_lambda=1,
-        batch_size=2,
-        recompute_advantage=True,
-        value_clip=True,
-        dual_clip=2,
-        reward_normalization=True,
-        max_grad_norm=0.1,
-    )
-    # Normalized advantages [-1, 1], ratios [3, 3]. Gains floor at -2 and cap at 1.2.
-    refs = {
-        "adv": torch.tensor([2.0, 6.0]),
-        "logp": torch.zeros(2),
-        "value_old": torch.zeros(2),
-        "returns": torch.ones(2),
-    }
-    assert p.loss(refs, torch.full((2,), np.log(3))).item() == pytest.approx(0.4)
-    assert p.value_loss(refs, torch.ones(2)).item() == pytest.approx(0.8**2)
-    with pytest.raises(ValueError):
-        p.learn(buf.sample(3), buffer=buf)
-    p.learn(buf[[0, 1, 3]], buffer=buf)
-    # Initial raw returns [2, 2, 8], counted just once, including the last partial minibatch.
-    assert (p.return_count, p.return_mean, p.return_var) == (3, 4, 8)
-    assert torch.nn.utils.clip_grad_norm_(p.parameters(), float("inf")) <= 0.100001
-
-
-def test_ppo_recomputes_before_each_epoch_and_keeps_last_row():
-    rows = Batch(obs=[[0]] * 3, act=[0] * 3, rew=[1] * 3, obs_next=[[0]] * 3, terminated=[0] * 3)
-    rows.update(value_old=np.zeros(3), logp=np.full(3, -np.log(2)))
-    critic = constant(0)
-    p = PPOPolicy(
-        constant(0, 0),
-        critic,
-        discount_factor=0.5,
-        vf_coef=0.5,
         batch_size=2,
         repeat=2,
         recompute_advantage=True,
+        reward_normalization=True,
+        max_grad_norm=0.8,
         optim=partial(torch.optim.SGD, lr=0.5),
     )
-    p.update(None, replay(rows))
-    # Each step moves V halfway to the target. Epoch 1 ends at .75, so epoch 2 targets 1.375.
-    assert critic.get_parameter("0.bias").item() == pytest.approx(1.21875)
+    with pytest.raises(ValueError):
+        p.learn(buf.sample(3), buffer=buf)
+    # Three nonconsecutive moves with zero reward. Each bootstraps at V / 2.
+    p.learn(buf[[0, 2, 4]], buffer=buf)
+    assert (p.return_count, p.return_mean, p.return_var) == (3, 1, 0)
+    # Only the bias learns. Target 1 gives 2 → 1.6 (clipped) → 1.3.
+    # The next target is .65. Both minibatches contribute, giving .975 → .8125.
+    assert critic.get_parameter("0.bias").item() == pytest.approx(0.8125)
 
 
 def test_natural_gradient_and_trpo_backtracking():
-    buf = replay(
-        Batch(obs=[[0]] * 2, act=[0, 1], obs_next=[[0]] * 2, rew=[2, -2], terminated=[1, 1])
-    )
+    buf = replay(transitions(act=[0, 1], rew=[2, -2], terminated=[1, 1]))
+    actor = constant(0, 0)
     p = NPGPolicy(
-        constant(0, 0),
-        constant(0),
-        actor_step_size=0.15,
-        damping=0.25,
-        cg_iters=2,
-        advantage_normalization=True,
+        actor, constant(0), actor_step_size=0.15, damping=0.25, advantage_normalization=True
     )
     p.update(None, buf)
     # Gradient [.5,-.5] lies along the Fisher eigenvector with eigenvalue .5 before damping.
-    torch.testing.assert_close(p.actor.get_parameter("0.bias"), torch.tensor([0.1, -0.1]))
+    torch.testing.assert_close(actor.get_parameter("0.bias"), torch.tensor([0.1, -0.1]))
     for tries in (0, 10):
         critic = constant(0)
         p = TRPOPolicy(constant(-5, 0), critic, max_kl=0.01, damping=1e-6, max_backtracks=tries)

@@ -38,6 +38,12 @@ def pendulum():
     )
 
 
+def transitions(act, rew, terminated):
+    """Independent transitions at observation zero for hand-calculated updates."""
+    obs = np.zeros((len(act), 1), np.float32)
+    return Batch(obs=obs, obs_next=obs, act=act, rew=rew, terminated=terminated)
+
+
 def replay(rows, **kwargs):
     buf = ReplayBuffer(len(rows), **kwargs)
     buf.add(rows)

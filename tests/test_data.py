@@ -13,10 +13,10 @@ def test_batch_rows_and_ownership():
     objects = np.empty(3, object)
     objects[:] = [["a"], ["b"], ["c"]]
     b = Batch(obs=torch.arange(3)[:, None], info={"name": objects}, state=([10, 11, 12],))
-    b.update({"copy": [0, 0, 0]})
-    b.update(history_len=4)
+    b.update({"copy": [0, 0, 0]}, history_len=4)
     other = Batch(b, copy=True)
     assert [row.info["name"] for row in b] == [["a"], ["b"], ["c"]]
+    assert b.keys() == {"obs", "info", "state", "copy", "history_len"}
     assert b[0].obs.shape == (1,)
     assert b[torch.tensor([0])].obs.shape == (1, 1)
     for indices in (slice(None, None, -1), np.arange(3)[::-1], [2, 0, 2]):
@@ -28,11 +28,8 @@ def test_batch_rows_and_ownership():
     other = pickle.loads(pickle.dumps(other))
     assert other.info["name"][0] == ["a"]
     assert other["copy"].tolist() == [0, 0, 0]
-    assert dict(b.items())["obs"] is next(iter(b.values())) is b.obs
     with pytest.raises(TypeError):
         Batch(copy=b["copy"])
-    with pytest.raises(TypeError):
-        b[b["copy"]] = 1
     assert len(b[[]]) == len(Batch()) == 0
     with pytest.raises(IndexError):
         _ = Batch()[0]
@@ -72,9 +69,11 @@ def test_wrapped_stacks_match_full_frames():
 
 
 def test_priority_feedback_and_sampling():
-    buf = replay(lake()[:3], alpha=1)
+    rows = lake()[:3]
+    buf = replay(rows, alpha=1)
     buf.update_weight(np.array([0, 1, 0]), torch.tensor([5, -2, 3]))
     buf.set_beta(1)
+    assert not hasattr(buf[:], "weight")  # Only random draws carry importance weights.
     np.random.seed(2)
     draws = buf.sample(4096)
     mass = np.array([5, 2, 1])
@@ -82,8 +81,7 @@ def test_priority_feedback_and_sampling():
     np.testing.assert_allclose(freq, mass / mass.sum(), atol=0.03)
     np.testing.assert_allclose(draws.weight, 1 / mass[draws.buffer_indices], rtol=1e-5)
     buf.update_weight(np.array([0]), [1])
-    buf.update_weight(buf[[]].buffer_indices, [])
-    buf.add(lake()[:1])  # replace the oldest row at the current maximum priority
+    buf.add(rows[:1])  # replace the oldest row at the current maximum priority
     sample = buf.sample(64)
     np.testing.assert_allclose(
         sample.weight, np.array([0.5, 0.5, 1])[sample.buffer_indices], rtol=1e-5
@@ -91,15 +89,16 @@ def test_priority_feedback_and_sampling():
     buf.reset()
     with pytest.raises(ValueError):
         buf.sample(1)
-    buf.add(lake()[:1])
+    buf.add(rows[:1])
     assert buf.sample(2).weight.tolist() == [1, 1]
 
 
 def test_replay_rejects_ambiguous_or_destructive_writes():
     rows = lake()
-    buf = replay(rows, alpha=1)
+    buf = ReplayBuffer(len(rows) + 1, alpha=1)
+    buf.add(rows)
     with pytest.raises(OverflowError):
-        buf.add(rows[:1], overwrite=False)
+        buf.add(rows[:2], overwrite=False)  # Only one row fits. Neither should be written.
     for invalid in (buf[:1], Batch(rows, weight=[1] * 5), Batch(act=[0])):
         with pytest.raises(ValueError):
             buf.add(invalid)

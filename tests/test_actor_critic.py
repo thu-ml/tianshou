@@ -5,21 +5,11 @@ import numpy as np
 import pytest
 import torch
 
+from tianshou import policy
 from tianshou.data import Batch
-from tianshou.policy import (
-    BCQPolicy,
-    CQLPolicy,
-    DDPGPolicy,
-    DiscreteCRRPolicy,
-    DiscreteSACPolicy,
-    REDQPolicy,
-    SACPolicy,
-    TD3BCPolicy,
-    TD3Policy,
-)
 from tianshou.utils.net import MLP
 
-from .helpers import constant, pendulum, replay
+from .helpers import constant, pendulum, replay, transitions
 
 
 def critic(value, slope=0):
@@ -33,7 +23,7 @@ def test_ddpg_target_and_action_gradient():
     rows = pendulum()
     actor = constant(np.arctanh(0.5), dim=3)
     q = critic(2, 1)
-    p = DDPGPolicy(actor, [q], gamma=0.5, critic_optim=partial(torch.optim.SGD, lr=0))
+    p = policy.DDPGPolicy(actor, [q], gamma=0.5, critic_optim=partial(torch.optim.SGD, lr=0))
     with torch.no_grad():
         actor.get_parameter("0.bias").zero_()
         q.get_parameter("0.weight")[0, -1] = 2
@@ -45,20 +35,17 @@ def test_ddpg_target_and_action_gradient():
     torch.testing.assert_close(actor.get_parameter("0.bias").grad, torch.tensor([-2.0]))
 
 
-def test_td3_noise_delay_and_bc():
+@pytest.mark.parametrize(("noise", "targets"), [(0, [2.9]), (100, [2.65, 3.0])])
+def test_td3_noise_and_delay(noise, targets):
     rows = pendulum()
     buf = replay(rows)
-    p = TD3Policy(
-        constant(np.arctanh(0.9), dim=3),
-        [critic(2, 1), critic(7)],
-        policy_noise=100,
-        noise_clip=0.25,
-        tau=1,
-    )
+    actor = constant(np.arctanh(0.9), dim=3)
+    critics = [critic(2, 1), critic(7)]
+    p = policy.TD3Policy(actor, critics, policy_noise=noise, noise_clip=0.25, tau=1)
     torch.manual_seed(7)
     values = p.target_q(torch.from_numpy(rows.obs), None)
-    # Negative noise hits -.25. Positive noise saturates the action at 1.
-    torch.testing.assert_close(values.unique(), torch.tensor([2.65, 3.0]))
+    # Q = 2 + a. Large noise hits the noise limit (-.25) or the action limit (1).
+    torch.testing.assert_close(values.unique(), torch.tensor(targets))
     assert p.actor_old is not None
     delayed = (p.actor, p.actor_old, p.critics_old)
     before = deepcopy([m.state_dict() for m in delayed])
@@ -69,22 +56,23 @@ def test_td3_noise_delay_and_bc():
     torch.testing.assert_close(p.actor_old.state_dict(), p.actor.state_dict())
     assert p.actor.get_parameter("0.bias").item() > np.arctanh(0.9)
 
-    bc = TD3BCPolicy(
-        constant(np.arctanh(0.5), dim=3),
-        [critic(2), critic(7)],
-        alpha=2,
-        policy_noise=0,
-        update_actor_freq=1,
+
+def test_td3bc_integer_action():
+    actor = constant(np.arctanh(0.5), dim=3)
+    critics = [critic(1, 2), critic(7)]
+    bc = policy.TD3BCPolicy(
+        actor, critics, alpha=2, update_actor_freq=1, critic_optim=partial(torch.optim.SGD, lr=0)
     )
     # The final Pendulum action was zero, stored here as an integer.
-    demo = replay(Batch(rows[-1:], act=[[0]]))
+    demo = replay(Batch(pendulum()[-1:], act=[[0]]))
     assert bc.update(None, demo)["actor"] == pytest.approx(0.5**2 - 2)
-    torch.testing.assert_close(bc.actor.get_parameter("0.bias").grad, torch.tensor([0.75]))
+    # Q = 1 + 2a. Hold alpha / |Q| = 1 fixed when differentiating through tanh.
+    torch.testing.assert_close(actor.get_parameter("0.bias").grad, torch.tensor([-0.75]))
 
 
 def test_sac_squashed_density():
     rows = pendulum()
-    p = SACPolicy(constant(0, 0, dim=3), [critic(1), critic(2)])
+    p = policy.SACPolicy(constant(0, 0, dim=3), [critic(1), critic(2)])
     torch.manual_seed(3)
     action, logp, _ = p.draw(torch.from_numpy(rows.obs))
     a = action.detach().numpy().ravel()
@@ -105,17 +93,20 @@ def test_action_lists_match_float32_and_zero_cql_recovers_sac():
         np.testing.assert_array_equal(buf[:].act, np.asarray(actions), strict=True)
         return metrics, [v.grad for v in p.parameters() if v.requires_grad]
 
-    reference = step(SACPolicy, rows.act)
-    torch.testing.assert_close(step(SACPolicy, rows.act.tolist()), reference)
-    torch.testing.assert_close(step(CQLPolicy, rows.act.tolist(), cql_weight=0), reference)
-    torch.testing.assert_close(step(CQLPolicy, rows.act.tolist()), step(CQLPolicy, rows.act))
+    actions = rows.act.tolist()
+    reference = step(policy.SACPolicy, rows.act)
+    torch.testing.assert_close(step(policy.SACPolicy, actions), reference)
+    torch.testing.assert_close(step(policy.CQLPolicy, actions, cql_weight=0), reference)
+    torch.testing.assert_close(step(policy.CQLPolicy, actions), step(policy.CQLPolicy, rows.act))
 
 
 @pytest.mark.parametrize("threshold", [0, 20])
 def test_cql_multiplier_moves_toward_target_gap(threshold):
     torch.manual_seed(7)
     buf = replay(pendulum())
-    p = CQLPolicy(constant(0, 0, dim=3), [critic(0), critic(0)], lagrange_threshold=threshold)
+    p = policy.CQLPolicy(
+        constant(0, 0, dim=3), [critic(0), critic(0)], lagrange_threshold=threshold
+    )
     first, second = [p.learn(buf[:], buffer=buf)["cql_alpha"] for _ in range(2)]
     assert second > first if threshold == 0 else second < first
 
@@ -124,14 +115,9 @@ def test_cql_multiplier_moves_toward_target_gap(threshold):
 def test_redq_samples_distinct_targets_and_updates_all_critics(mode, possible):
     rows = pendulum()
     buf = replay(rows)
-    p = REDQPolicy(
-        constant(0, 0, dim=3),
-        [critic(v) for v in (1, 3, 7)],
-        alpha=0,
-        target_mode=mode,
-        actor_delay=2,
-        tau=1,
-    )
+    actor = constant(0, 0, dim=3)
+    critics = [critic(v) for v in (1, 3, 7)]
+    p = policy.REDQPolicy(actor, critics, alpha=0, target_mode=mode, actor_delay=2, tau=1)
     x = torch.from_numpy(rows.obs)
     np.random.seed(7)
     assert {p.target_q(x, None)[0].item() for _ in range(32)} == possible
@@ -146,7 +132,9 @@ def test_redq_samples_distinct_targets_and_updates_all_critics(mode, possible):
 
 def test_bcq_perturbs_and_ranks_decoded_candidates():
     rows = pendulum()
-    p = BCQPolicy(3, 1, net=partial(MLP, hidden_sizes=()), latent_dim=1, latent_clip=0.1, phi=0.2)
+    p = policy.BCQPolicy(
+        3, 1, net=partial(MLP, hidden_sizes=()), latent_dim=1, latent_clip=0.1, phi=0.2
+    )
     assert p.actor_old is not None
     p.decoder.requires_grad_(False)  # Keep the candidate range fixed during the VAE update.
     with torch.no_grad():
@@ -170,35 +158,36 @@ def test_bcq_perturbs_and_ranks_decoded_candidates():
 
 @pytest.mark.parametrize("entropy", [0.1, 0.8])
 def test_discrete_sac_legal_entropy_and_temperature(entropy):
-    valid = {"action_mask": [[1, 1, 0]]}
-    buf = replay(
-        Batch(
-            obs=[[0]], obs_next=[[0]], act=[1], rew=[1], terminated=[0], info=valid, info_next=valid
-        )
-    )
-    p = DiscreteSACPolicy(
-        constant(0, 0, 90),
-        [constant(0, 2, 90), constant(0, 2, 90)],
-        target_entropy=entropy,
-        gamma=1,
-    )
-    assert p(buf[:]).act.item() in (0, 1)
+    rows = transitions(act=[1], rew=[1], terminated=[0])
+    rows.info = rows.info_next = {"action_mask": [[1, 1, 0]]}
+    actor = constant(0, 0, 90)
+    critics = [constant(0, 3, 90), constant(1, 2, 90)]
+    p = policy.DiscreteSACPolicy(actor, critics, target_entropy=entropy, gamma=1)
+    assert p(rows).act.item() in (0, 1)
     old = float(p.alpha)
-    result = p.update(None, buf)
-    assert result["critic"] == pytest.approx((old * np.log(2)) ** 2, abs=1e-6)
+    result = p.update(None, replay(rows))
+    # The legal actions have minimum Q values 0 and 2, hence a mean of 1.
+    target = 2 + old * np.log(2)
+    assert result["critic"] == pytest.approx(((3 - target) ** 2 + (2 - target) ** 2) / 2)
     assert (float(p.alpha) - old) * (entropy - np.log(2)) > 0
-    grad = p.actor.get_parameter("0.bias").grad
+    grad = actor.get_parameter("0.bias").grad
     assert grad is not None and grad[2] == 0
 
 
+@pytest.mark.parametrize("masked", [False, True])
 @pytest.mark.parametrize(
     ("mode", "weight"), [("binary", 0.5), ("exp", (np.exp(-1) + 2) / 2), ("all", 1)]
 )
-def test_crr_weights_both_signs_of_advantage(mode, weight):
-    p = DiscreteCRRPolicy(
-        constant(0, 0), [constant(0, 2)], policy_improvement_mode=mode, ratio_upper_bound=2
-    )
-    mask = torch.ones(2, 2, dtype=torch.bool) if mode == "exp" else None
-    torch.testing.assert_close(p.target_q(torch.zeros(2, 1), mask), torch.ones(2))
-    loss = p.actor_loss(torch.zeros(2, 1), torch.tensor([0, 1]), mask)
+def test_crr_weights_both_signs_of_advantage(mode, weight, masked):
+    # Adding an illegal action must preserve the target and loss even if its Q is NaN.
+    if masked:
+        actor, q = constant(0, 0, 90), constant(0, 2, np.nan)
+        mask = torch.tensor([[True, True, False]] * 2)
+    else:
+        actor, q = constant(0, 0), constant(0, 2)
+        mask = None
+    p = policy.DiscreteCRRPolicy(actor, [q], policy_improvement_mode=mode, ratio_upper_bound=2)
+    obs = torch.zeros(2, 1)
+    torch.testing.assert_close(p.target_q(obs, mask), torch.ones(2))
+    loss = p.actor_loss(obs, torch.tensor([0, 1]), mask)
     assert loss.item() == pytest.approx(weight * np.log(2))

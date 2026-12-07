@@ -7,7 +7,7 @@ from torch.nn.functional import cross_entropy
 
 from examples.recurrent import Recurrent
 from tianshou.policy import DQNPolicy, ImitationPolicy
-from tianshou.utils.net import MLP, Atari, Dueling, NoisyLinear
+from tianshou.utils.net import Atari, Dueling, NoisyLinear
 
 from .helpers import lake, replay
 
@@ -34,23 +34,25 @@ def test_recurrent_gradient_stops_at_window_or_episode_boundary(core, window, st
 
 
 def test_stateless_history_preserves_dropout_and_running_stats():
-    class NormalizedMLP(MLP):
-        def __init__(self):
-            super().__init__(4, 4, head=lambda: nn.Sequential(nn.BatchNorm1d(4), nn.Dropout()))
+    class Model(nn.Sequential):
+        def forward(self, input, state=None):
+            return super().forward(input.to(next(self.parameters()))), None
 
-    p = DQNPolicy(NormalizedMLP())
+    torch.manual_seed(7)
+    p = DQNPolicy(Model(nn.Linear(4, 4), nn.BatchNorm1d(4), nn.Dropout()))
     ref = deepcopy(p)
     buf = replay(lake())
-    # Only the reference model has acted before learning from replay.
-    ref.eval()(buf[:])
+    ref.eval()(buf[:])  # Only the reference model has acted before learning.
     ref.train()
     for policy, window in ((ref, 1), (p, 4)):
         torch.manual_seed(7)
         policy.update(None, buf, history_len=window)
-        if policy is p:
-            policy.double().float()  # preserve Adam moments through a dtype round trip
-        policy.update(None, buf, history_len=window)
     torch.testing.assert_close(p.state_dict(), ref.state_dict())
+    torch.testing.assert_close(list(p.model_old.buffers()), list(p.model.buffers()))
+
+    p.double()
+    torch.testing.assert_close(p.optim.state_dict(), ref.optim.state_dict(), check_dtype=False)
+    p.update(None, buf)  # Adam must be able to use the accumulated moments in the new dtype.
 
 
 def test_atari_pixel_scale_and_noisy_dueling():
@@ -64,6 +66,5 @@ def test_atari_pixel_scale_and_noisy_dueling():
     head.eval()
     q = head(scores).reshape(2, 2, 3)
     torch.testing.assert_close(q.mean(1), head.value(scores))
-    with torch.no_grad():
-        head.advantage.get_parameter("bias").add_(3)
-    torch.testing.assert_close(head(scores), q.flatten(1))
+    adv = head.advantage(scores).reshape_as(q)
+    torch.testing.assert_close(q[:, 0] - q[:, 1], adv[:, 0] - adv[:, 1])

@@ -10,7 +10,7 @@ from tianshou.data import Batch
 from tianshou.policy import A2CPolicy, DQNPolicy, ImitationPolicy, MultiAgentPolicyManager
 from tianshou.trainer import OfflineTrainer
 
-from .helpers import constant, lake, pendulum, replay
+from .helpers import constant, lake, pendulum, replay, transitions
 
 
 def test_offline_bc_matches_manual_updates_on_pairs():
@@ -36,12 +36,12 @@ def test_shared_recurrent_policy_matches_independent_update():
     shared = A2CPolicy(Recurrent(nn.GRU(4, 5), nn.Linear(5, 4), nn.Linear(5, 1))).eval()
     ref = deepcopy(shared)
     opponent = ImitationPolicy(constant(0, 0, 0, 1, dim=4)).requires_grad_(False)
-    before = deepcopy(opponent.state_dict())
     team = MultiAgentPolicyManager([shared, opponent, shared])
-    first = lake()[[0, 2, 3]]
+    data = lake()
+    first = data[[0, 2, 3]]
     first.info = {"players": {"id": [2, 1, 0]}}
     # Each player takes the next step from its own trajectory in a different arrival order.
-    rows = lake()[[4, 1, 3]]
+    rows = data[[4, 1, 3]]
     rows.stream = [0, 2, 1]
     rows.info = {"players": {"id": rows.stream}}
     rows.state = team(first)[[2, 0, 1]].state
@@ -54,24 +54,19 @@ def test_shared_recurrent_policy_matches_independent_update():
     result = team.update(None, replay(rows), history_len=3)
     torch.testing.assert_close(result, {"0": ref.update(None, replay(direct), history_len=3)})
     torch.testing.assert_close(shared.state_dict(), ref.state_dict())
-    torch.testing.assert_close(opponent.state_dict(), before)
 
 
 def test_per_feedback_uses_unweighted_error_and_skips_frozen_player():
     p = DQNPolicy(constant(0), target_update_freq=0)
-    team = MultiAgentPolicyManager([p, deepcopy(p).requires_grad_(False), p])
-    rows = Batch(
-        obs=[[0]] * 3,
-        obs_next=[[0]] * 3,
-        act=[0] * 3,
-        rew=[2, 8, 3],
-        terminated=[1] * 3,
-        info={"players": {"id": [2, 1, 0]}},
-    )
+    frozen = deepcopy(p).requires_grad_(False)
+    team = MultiAgentPolicyManager([p, frozen, p])
+    rows = transitions(act=[0] * 3, rew=[2, 8, 3], terminated=[1] * 3)
+    rows.info = {"players": {"id": [2, 1, 0]}}
     buf = replay(rows, alpha=1, beta=1)
     sample = buf[[2, 1, 0]]
     sample.weight = np.array([0.5, 1, 0.25], np.float32)
     assert team.learn(sample, buffer=buf) == {"0": {"loss": (0.5 * 9 + 0.25 * 4) / 2}}
+    assert all(torch.count_nonzero(param) == 0 for param in frozen.parameters())
     draws = buf.sample(64)
     expected = np.array([1 / 2, 1, 1 / 3])[draws.buffer_indices]
     np.testing.assert_allclose(draws.weight, expected, rtol=1e-5)

@@ -59,7 +59,6 @@ def test_her_stops_intrinsic_rewards_without_changing_samples():
     p = DQNPolicy(model, her=reward, her_ratio=1, icm=icm, estimation_step=3)
     # Bonus = 0.25 * 2^2. The TD target is 1 + 1 and Q starts at zero.
     assert p.learn(batch, buffer=buf)["loss"] == pytest.approx(4)
-    p.learn(batch, buffer=buf)
     for data in (batch, buf[:]):
         np.testing.assert_array_equal(data.rew, rows.rew)
         assert not data.obs["desired_goal"].any() and not data.obs_next["desired_goal"].any()

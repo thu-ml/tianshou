@@ -71,6 +71,7 @@ def test_random_warmup_uses_taxi_masks():
     p = DQNPolicy(constant(0, 0, 0, 0, 9, 9, dim=500))
     with closing(SubprocVectorEnv([taxi], seed=7, context="spawn")) as env:
         c = Collector(p, env, buf)
+        np.random.seed(7)
         c.collect(n_step=8, random=True)
         c.collect(n_step=4)
     assert len(buf) == 12 and all(row.info["action_mask"][row.act] for row in buf[:])
@@ -79,20 +80,24 @@ def test_random_warmup_uses_taxi_masks():
 class Intersection:
     """Assign player IDs by seat and flatten each car's observation."""
 
-    def __init__(self, pool, seats=(0, 1)):
-        self.pool = pool
+    def __init__(self, *, seats=(0, 1), **options):
+        pool = envpool.make("IntersectionMultiAgent-v0", env_type="gym", seed=7, **options)
         self.seats = np.asarray(seats, dtype=np.int64)
+        self.pool = pool
         self.config = pool.config
         self.action_space = pool.action_space
-
-    def __len__(self):
-        return len(self.pool)
 
     def async_reset(self):
         self.pool.async_reset()
 
     def send(self, action, env_id):
         self.pool.send(action, env_id)
+
+    def close(self):
+        self.pool.close()
+
+    def __len__(self):
+        return len(self.pool)
 
     def recv(self):
         obs, rew, term, trunc, info = self.pool.recv()
@@ -104,19 +109,8 @@ def test_envpool_partial_batches_with_int64_players():
     policies = [ImitationPolicy(constant(1 - i, i, 0, dim=25)) for i in range(2)]
     team = MultiAgentPolicyManager(policies)
     buf = ReplayBuffer(64)
-    with closing(
-        envpool.make(
-            "IntersectionMultiAgent-v0",
-            env_type="gym",
-            num_envs=3,
-            batch_size=2,
-            seed=7,
-            duration=3,
-        )
-    ) as pool:
-        stats = Collector(team, Intersection(pool, seats=(1, 0)), buf).collect(
-            n_step=17, drain=True
-        )
+    with closing(Intersection(num_envs=3, batch_size=2, duration=3, seats=(1, 0))) as env:
+        stats = Collector(team, env, buf).collect(n_step=17, drain=True)
     data = buf[:]
     assert stats.n_collected_steps >= 17
     assert len(data) == 2 * stats.n_collected_steps
@@ -129,8 +123,7 @@ def test_envpool_partial_batches_with_int64_players():
 
 @pytest.mark.parametrize(("seats", "width"), [((0, 0), 2), ((0, 1), 3)])
 def test_duplicate_or_missing_players_never_enter_replay(seats, width):
-    with closing(envpool.make("IntersectionMultiAgent-v0", env_type="gym", num_envs=1)) as pool:
-        env = Intersection(pool, seats)
+    with closing(Intersection(num_envs=1, seats=seats)) as env:
         env.config = dict(env.config, max_num_players=width)
         buf = ReplayBuffer(4)
         c = Collector(ImitationPolicy(constant(1, 0, 0, dim=25)), env, buf)
@@ -143,11 +136,9 @@ def test_scheduling_counts_env_steps_and_player_rows_separately():
     # Frozen players let the trainers sample and retire replay without any optimization.
     p = ImitationPolicy(constant(0, 1, 0, dim=25)).requires_grad_(False)
     team = MultiAgentPolicyManager([p, p])
-    with closing(
-        envpool.make("IntersectionMultiAgent-v0", env_type="gym", num_envs=2, duration=1, seed=7)
-    ) as pool:
+    with closing(Intersection(num_envs=2, duration=1)) as env:
         buf = ReplayBuffer(12)
-        c = Collector(team, Intersection(pool), buf)
+        c = Collector(team, env, buf)
         with pytest.raises(ValueError):
             OffpolicyTrainer(c, batch_size=2, step_per_collect=2, update_per_step=-1)
         c.collect(n_step=1, random=True)
