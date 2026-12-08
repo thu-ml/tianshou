@@ -29,15 +29,22 @@ class _SequenceInfo(Batch):
 
     def __init__(self, frames: np.ndarray, columns: Batch | None = None) -> None:
         object.__setattr__(self, "_frames", frames)
+        super().__init__(columns)
         if columns is not None:
-            super().__init__(columns)
             return
-        # Stack time first, so even variable-length values keep both batch axes.
-        super().__init__(frames if frames.ndim == 1 else [Batch(row) for row in frames])
-        for key, value in self.items():
-            if isinstance(value, Batch):
-                nested = np.fromiter((f.get(key, Batch()) for f in frames.flat), dtype=object)
+        # Collate nested and variable-length fields before Batch tries to stack them.
+        rows = [frame.to_dict(recursive=False) for frame in frames.flat]
+        for key in dict.fromkeys(k for row in rows for k in row):
+            values = [row[key] for row in rows if key in row]
+            if all(isinstance(v, Batch) for v in values):
+                nested = np.fromiter((row.pop(key, Batch()) for row in rows), dtype=object)
                 self[key] = _SequenceInfo(nested.reshape(frames.shape))
+            elif len({v.shape for v in values if isinstance(v, torch.Tensor)}) > 1:
+                tensors = np.fromiter((row.pop(key, None) for row in rows), dtype=object)
+                self[key] = tensors.reshape(frames.shape)
+        # Let Batch handle missing values, then restore the batch and time axes.
+        for key, value in Batch(rows).items():
+            self[key] = value.reshape(*frames.shape, *value.shape[1:])
 
     def __getitem__(self, index: Any) -> Any:
         if isinstance(index, str):
@@ -132,6 +139,8 @@ class PPO(A2C):
 
     When keys vary within a sequence, use ``info.get(key, default)`` for a
     per-frame fallback or ``info[:, t]`` to access the keys at time ``t``.
+    Variable-length tensors are kept as individual objects, so ``info[:, t]``
+    can recover the original tensor shape at each step.
     With ``save_only_last_obs=True``, the reconstructed stack represents one
     decision, so the actor uses that decision's incoming state.
     Clearing the buffer mid-episode discards earlier frames. Store full observations

@@ -213,14 +213,20 @@ def test_ppo_backpropagates_through_the_first_replay_frame() -> None:
     assert actor.fc1.weight.grad is not None and actor.fc1.weight.grad.norm() > 0
 
 
-@pytest.mark.parametrize(("collector_class", "stack_num"), [(Collector, 1), (AsyncCollector, 2)])
+@pytest.mark.parametrize(
+    ("collector_class", "stack_num"), [(Collector, 1), (Collector, 2), (AsyncCollector, 2)]
+)
 def test_ppo_replays_initial_state_and_optional_info(
     collector_class: type[Collector], stack_num: int
 ) -> None:
     class ResetInfoEnv(MoveToRightEnv):
         def reset(self, *args: Any, **kwargs: Any) -> tuple[Any, dict]:
             obs, info = super().reset(*args, **kwargs)
-            return obs, dict(info, scenario="easy", bias=np.float32(0))
+            return obs, dict(info, scenario="easy", bias=np.float32(0), ids=torch.arange(1))
+
+        def step(self, action: np.ndarray | int) -> tuple:
+            obs, rew, terminated, truncated, info = super().step(action)
+            return obs, rew, terminated, truncated, dict(info, ids=torch.arange(2))
 
     class Actor(ActionReprNet[Batch]):
         def __init__(self) -> None:
@@ -234,7 +240,11 @@ def test_ppo_replays_initial_state_and_optional_info(
             h = self.initial.expand(len(obs)) if state is None else state.h
             # Only reset supplies a bias. Its real zero differs from the actor's default.
             bias = torch.as_tensor(info.get("bias", 1.0))
-            h = h + (bias.sum(dim=1) if bias.ndim == 2 else bias)
+            if bias.ndim == 2:
+                for t in range(bias.shape[1]):
+                    torch.testing.assert_close(info["ids"][0, t], torch.arange(t + 1))
+                bias = bias.sum(dim=1)
+            h = h + bias
             return torch.stack((h, torch.zeros_like(h)), dim=1), Batch(h=h.detach())
 
     actor = Actor()
