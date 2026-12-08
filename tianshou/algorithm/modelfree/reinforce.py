@@ -2,6 +2,7 @@ import logging
 import warnings
 from collections.abc import Callable
 from dataclasses import dataclass
+from functools import cached_property
 from typing import Literal, TypeVar, cast
 
 import gymnasium as gym
@@ -65,12 +66,29 @@ class SimpleLossTrainingStats(TrainingStats):
     loss: float
 
 
+def _info_layout(info: Batch) -> tuple:
+    """Only batch decisions whose info fields can be stacked without padding."""
+    return tuple(
+        (key, _info_layout(value) if isinstance(value, Batch) else (value.shape[1:], value.dtype))
+        for key, value in info.items()
+    )
+
+
 @dataclass
 class _ActorInfo:
     """A row of the actor's input, kept together so replay cannot pad missing fields."""
 
     batch: Batch
     row: int
+
+    # Only PPO replay needs batched info. compute_action() can pass unbatched info.
+    @cached_property
+    def data(self) -> Batch:
+        return self.batch[self.row] if self.batch.get_keys() else self.batch
+
+    @cached_property
+    def layout(self) -> tuple:
+        return _info_layout(self.batch)
 
 
 class ProbabilisticActorPolicy(Policy):
@@ -183,12 +201,10 @@ class ProbabilisticActorPolicy(Policy):
         Returns a new object representing the processed batch data
         (contrary to other methods that modify the input batch inplace).
 
-        During collection, recurrent policies record the state and info used to
-        select the action. An absent state lets the actor initialize itself and
-        is distinct from a zero state. The returned ``state`` is for the next decision.
+        Recurrent policies record the sampled action's log probability and the
+        inputs used to choose it. An absent state lets the actor initialize itself.
+        The returned ``state`` is for the next decision.
         """
-        # PPO also calls forward to evaluate recorded actions. Those batches
-        # already have a snapshot, so don't copy it again on every update.
         collecting = batch.get("act") is None
         if collecting and state is not None:
             # Advanced indexing copies even nested states before the actor can mutate
@@ -215,6 +231,7 @@ class ProbabilisticActorPolicy(Policy):
             if state is None:
                 # Replay needs a fixed shape even for rows where the actor initialized itself.
                 policy_data = Batch(hidden_state_in=create_value(hidden_BH, n, stack=False))
+            policy_data.logp_old = dist.log_prob(act_B).detach()
             policy_data.state_is_none = np.full(n, state is None)
             # The transition's info comes from env.step, after this decision. Keep
             # the original keys, including the distinction between missing and zero.

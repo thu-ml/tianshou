@@ -1,4 +1,3 @@
-from dataclasses import dataclass
 from typing import Any, cast
 
 import numpy as np
@@ -14,137 +13,60 @@ from tianshou.utils.net.continuous import ContinuousCritic
 from tianshou.utils.net.discrete import DiscreteCritic
 
 
-def _info_layout(info: Batch) -> tuple:
-    """Only batch decisions whose info fields can be stacked without padding."""
-    return tuple(
-        (key, _info_layout(value) if isinstance(value, Batch) else (value.shape[1:], value.dtype))
-        for key, value in info.items()
-    )
+class _WindowInfo(Batch):
+    """Keep the original info at each step of a single batched actor call."""
 
+    __slots__ = ("_steps",)
 
-class _SequenceInfo(Batch):
-    """Keep the actor's per-frame get() defaults without splitting the recurrent unroll."""
-
-    __slots__ = ("_frames",)
-
-    def __init__(self, frames: np.ndarray, columns: Batch | None = None) -> None:
-        object.__setattr__(self, "_frames", frames)
-        super().__init__(columns)
-        if columns is not None:
-            return
-        # Collate nested and variable-length fields before Batch tries to stack them.
-        rows = [frame.to_dict(recursive=False) for frame in frames.flat]
-        for key in dict.fromkeys(k for row in rows for k in row):
-            values = [row[key] for row in rows if key in row]
+    def __init__(self, steps: list[Batch]) -> None:
+        object.__setattr__(self, "_steps", steps)
+        for key in dict.fromkeys(k for step in steps for k in step.get_keys()):
+            values = [step[key] for step in steps if key in step]
             if all(isinstance(v, Batch) for v in values):
-                nested = np.fromiter((row.pop(key, Batch()) for row in rows), dtype=object)
-                self[key] = _SequenceInfo(nested.reshape(frames.shape))
-            elif len({v.shape for v in values if isinstance(v, torch.Tensor)}) > 1:
-                tensors = np.fromiter((row.pop(key, None) for row in rows), dtype=object)
-                self[key] = tensors.reshape(frames.shape)
-        # Let Batch handle missing values, then restore the batch and time axes.
-        for key, value in Batch(rows).items():
-            self[key] = value.reshape(*frames.shape, *value.shape[1:])
+                self[key] = _WindowInfo([step.get(key, Batch()) for step in steps])
+            elif any(isinstance(v, Batch) for v in values) or len({v.shape for v in values}) > 1:
+                self[key] = self._objects(key)
+            else:
+                # Batch fills absent rows. Put time after the minibatch dimension.
+                column = Batch([{"v": s[key]} if key in s else {} for s in steps])
+                self[key] = column.v.swapaxes(0, 1)
+
+    def _objects(self, key: str) -> np.ndarray:
+        n = next(len(s[key]) for s in self._steps if key in s)
+        cells = (x for step in self._steps for x in step.get(key, [None] * n))
+        return np.fromiter(cells, dtype=object).reshape(len(self._steps), n).T
 
     def __getitem__(self, index: Any) -> Any:
-        if isinstance(index, str):
-            return super().__getitem__(index)
-        frames = self._frames[index]
-        if not isinstance(frames, np.ndarray):
-            return frames
-        # Minibatches select whole windows. A time slice can have different keys.
-        columns = (
-            super().__getitem__(index)
-            if frames.ndim == 2 and not isinstance(index, tuple)
-            else None
-        )
-        return _SequenceInfo(frames, columns)
+        if isinstance(index, tuple) and len(index) == 2 and isinstance(index[1], int | np.integer):
+            step = self._steps[index[1]]
+            return step[index[0]] if step.get_keys() else step
+        return super().__getitem__(index)
 
     def get(self, key: str, default: Any = None) -> Any:
-        if key not in self or isinstance(self[key], Batch):
-            return super().get(key, default)
-        value = self[key]
-        present = np.fromiter((key in frame for frame in self._frames.flat), dtype=bool)
-        if present.all():
+        value = super().get(key, default)
+        if key not in self or isinstance(value, Batch) or all(key in s for s in self._steps):
             return value
         if default is None:
-            return np.fromiter((f.get(key) for f in self._frames.flat), dtype=object).reshape(
-                self._frames.shape
-            )
-        mask = present.reshape(self._frames.shape + (1,) * (value.ndim - self._frames.ndim))
+            return self._objects(key)
+        present = np.array([key in step for step in self._steps])
+        mask = present.reshape(present.shape + (1,) * (value.ndim - 2))
         if isinstance(value, torch.Tensor):
             return torch.where(torch.as_tensor(mask, device=value.device), value, default)
         return np.where(mask, value, default)
 
 
-@dataclass(eq=False)
-class _RecurrentGroup:
-    """Rows that can share one actor call, even after minibatch shuffling."""
-
-    padding: int
-    initial: bool
-    info: Batch
-
-
-def _prepare_recurrent_groups(
-    batch: RolloutBatchProtocol, buffer: ReplayBuffer, indices: np.ndarray
-) -> None:
-    """Collate the recorded inputs once for both PPO passes and all training epochs."""
-    policy = batch.policy
-    padding = np.zeros(len(indices), dtype=int)
-    if buffer.stack_num > 1:
-        env_stack = buffer.options["save_only_last_obs"]
-        # Replay pads by repeating the oldest row, including its incoming state.
-        start = -1 if env_stack else 0
-        policy.hidden_state_in = policy.hidden_state_in[:, start]
-        policy.state_is_none = policy.state_is_none[:, start]
-        if env_stack:
-            policy.info_in = policy.info_in[:, -1]
-        elif not buffer.options["sample_avail"]:
-            for _ in range(buffer.stack_num - 1):
-                prev = buffer.prev(indices)
-                padding += prev == indices
-                indices = prev
-
-    info = policy.info_in
-    groups: dict[tuple, list[int]] = {}
-    for i, (pad, initial) in enumerate(zip(padding, policy.state_is_none, strict=True)):
-        entries = info[i, pad:] if info.ndim == 2 else (info[i],)
-        layouts = tuple(_info_layout(entry.batch) for entry in entries)
-        groups.setdefault((pad, initial, layouts), []).append(i)
-
-    batch.ppo_group = np.empty(len(batch), dtype=object)
-    batch.ppo_row = np.empty(len(batch), dtype=int)
-    for (pad, initial, layouts), rows in groups.items():
-        entries = info[rows, pad:] if info.ndim == 2 else info[rows]
-        frames = np.fromiter(
-            (e.batch[e.row] if e.batch.get_keys() else e.batch for e in entries.flat), dtype=object
-        ).reshape(entries.shape)
-        if info.ndim == 1:
-            actor_info = Batch(frames)
-        elif len(set(layouts)) == 1:
-            actor_info = Batch.stack([Batch(step) for step in frames.T], axis=1)
-        else:
-            actor_info = _SequenceInfo(frames)
-        batch.ppo_group[rows] = _RecurrentGroup(pad, initial, actor_info)
-        batch.ppo_row[rows] = np.arange(len(rows))
-
-
 class PPO(A2C):
     """Implementation of Proximal Policy Optimization. arXiv:1707.06347.
 
-    For recurrent actors, PPO replays each sequence from the state that entered
-    its first valid frame. Gradients flow through the sequence, excluding replay
-    padding. The critic keeps the full stack.
+    For recurrent policies, PPO records the action's log probability during
+    collection. It evaluates the current policy from the state entering the
+    first real decision in each window. The actor sees the entire window in
+    one call, so gradients can flow back to its first frame.
 
-    When keys vary within a sequence, use ``info.get(key, default)`` for a
-    per-frame fallback or ``info[:, t]`` to access the keys at time ``t``.
-    Variable-length tensors are kept as individual objects, so ``info[:, t]``
-    can recover the original tensor shape at each step.
-    With ``save_only_last_obs=True``, the reconstructed stack represents one
-    decision, so the actor uses that decision's incoming state.
-    Clearing the buffer mid-episode discards earlier frames. Store full observations
-    or set ``sample_avail=True`` to exclude incomplete stacks in that case.
+    Use ``info[:, t]`` for the original fields at time ``t``. A stack reconstructed
+    with ``save_only_last_obs=True`` is one observation. If the buffer is cleared
+    mid-episode, keep full observations or use ``sample_avail=True`` to exclude
+    incomplete stacks.
     """
 
     def __init__(
@@ -274,31 +196,36 @@ class PPO(A2C):
         self.advantage_normalization = advantage_normalization
         self.recompute_adv = recompute_advantage
 
-    def _log_prob_and_dists(
-        self, batch: RolloutBatchProtocol
-    ) -> tuple[torch.Tensor, list[torch.distributions.Distribution]]:
-        if "ppo_group" not in batch.get_keys():
+    def _evaluate_actions(self, batch: LogpOldProtocol) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return the current action log probabilities and mean entropy."""
+        if "replay_start" not in batch.get_keys():
             dist = self.policy(batch).dist
-            return dist.log_prob(batch.act), [dist]
+            return dist.log_prob(batch.act), dist.entropy().mean()
 
-        groups: dict[_RecurrentGroup, list[int]] = {}
-        for i, group in enumerate(batch.ppo_group):
-            groups.setdefault(group, []).append(i)
+        policy = batch.policy
+        stacked = policy.info_in.ndim == 2
+        steps = policy.info_in if stacked else policy.info_in[:, None]
+        # Batch compatible windows together. An absent key can trigger an actor
+        # default, so it must not be padded with a value from a different window.
+        groups: dict[tuple, list[int]] = {}
+        for row, start in enumerate(batch.replay_start):
+            layouts = tuple(step.layout for step in steps[row, start:])
+            groups.setdefault((start, policy.state_is_none[row], layouts), []).append(row)
 
-        log_probs, dists = [], []
-        for group, rows in groups.items():
-            part = batch[rows] if len(groups) > 1 else batch
-            state = None if group.initial else part.policy.hidden_state_in
-            obs = part.obs[:, group.padding :] if group.padding else part.obs
-            info = group.info[part.ppo_row] if group.info.get_keys() else Batch()
+        logp = torch.empty_like(batch.logp_old)
+        entropies = []
+        for (start, initial, layouts), rows in groups.items():
+            part = batch if len(groups) == 1 else batch[rows]
+            state = None if initial else part.policy.hidden_state_in
+            obs = part.obs[:, start:] if stacked else part.obs
+            infos = [Batch([s.data for s in step]) for step in steps[rows, start:].T]
+            info = infos[0]
+            if stacked:
+                info = Batch.stack(infos, axis=1) if len(set(layouts)) == 1 else _WindowInfo(infos)
             dist = self.policy(Batch(part, obs=obs, info=info), state).dist
-            log_probs.append(dist.log_prob(part.act))
-            dists.append(dist)
-        if len(groups) == 1:
-            return log_probs[0], dists
-        # Align the probabilities with actions and advantages in the shuffled minibatch.
-        order = np.argsort(np.concatenate(list(groups.values())))
-        return torch.cat(log_probs)[order.tolist()], dists
+            logp[rows] = dist.log_prob(part.act)
+            entropies.append(dist.entropy())
+        return logp, torch.cat(entropies).mean()
 
     def _preprocess_batch(
         self,
@@ -311,14 +238,32 @@ class PPO(A2C):
             self._buffer, self._indices = buffer, indices
         batch = self._add_returns_and_advantages(batch, buffer, indices)
         batch.act = to_torch_as(batch.act, batch.v_s)
-        if hasattr(batch.get("policy"), "hidden_state_in"):
-            _prepare_recurrent_groups(batch, buffer, indices)
-        logp_old = []
-        with torch.no_grad():
-            for minibatch in batch.split(self.max_batchsize, shuffle=False, merge_last=True):
-                logp, _ = self._log_prob_and_dists(minibatch)
-                logp_old.append(logp)
-            batch.logp_old = torch.cat(logp_old, dim=0).flatten()
+        if not hasattr(batch.get("policy"), "hidden_state_in"):
+            logp_old = []
+            with torch.no_grad():
+                for minibatch in batch.split(self.max_batchsize, shuffle=False, merge_last=True):
+                    logp_old.append(self.policy(minibatch).dist.log_prob(minibatch.act))
+                batch.logp_old = torch.cat(logp_old, dim=0).flatten()
+            return cast(LogpOldProtocol, batch)
+
+        policy = batch.policy
+        batch.replay_start = np.zeros(len(indices), dtype=int)
+        batch.logp_old = policy.logp_old
+        if buffer.stack_num > 1:
+            # The action belongs to the last decision. Use the state entering
+            # the first one, even when replay has repeated it as left padding.
+            env_stack = buffer.options["save_only_last_obs"]
+            first = -1 if env_stack else 0
+            batch.logp_old = policy.logp_old[:, -1]
+            policy.hidden_state_in = policy.hidden_state_in[:, first]
+            policy.state_is_none = policy.state_is_none[:, first]
+            if env_stack:
+                policy.info_in = policy.info_in[:, -1]
+            elif not buffer.options["sample_avail"]:
+                for _ in range(buffer.stack_num - 1):
+                    prev = buffer.prev(indices)
+                    batch.replay_start += prev == indices
+                    indices = prev
         return cast(LogpOldProtocol, batch)
 
     def _update_with_batch(  # type: ignore[override]
@@ -340,7 +285,7 @@ class PPO(A2C):
                 gradient_steps += 1
                 # calculate loss for actor
                 advantages = minibatch.adv
-                logp, dists = self._log_prob_and_dists(minibatch)
+                logp, ent_loss = self._evaluate_actions(minibatch)
                 if self.advantage_normalization:
                     mean, std = advantages.mean(), advantages.std()
                     advantages = (advantages - mean) / (std + self._eps)  # per-batch norm
@@ -367,8 +312,6 @@ class PPO(A2C):
                 else:
                     vf_loss = (minibatch.returns - value).pow(2).mean()
                 # calculate regularization and overall loss
-                entropies = [dist.entropy() for dist in dists]
-                ent_loss = (entropies[0] if len(entropies) == 1 else torch.cat(entropies)).mean()
                 loss = clip_loss + self.vf_coef * vf_loss - self.ent_coef * ent_loss
                 self.optim.step(loss)
                 clip_losses.append(clip_loss.item())

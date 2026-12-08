@@ -1,5 +1,5 @@
 from collections.abc import Callable
-from typing import Any
+from typing import Any, cast
 from unittest.mock import Mock
 
 import gymnasium as gym
@@ -24,7 +24,8 @@ from tianshou.algorithm.multiagent.marl import (
 )
 from tianshou.algorithm.optim import AdamOptimizerFactory, LRSchedulerFactoryLinear
 from tianshou.data import AsyncCollector, Batch, Collector, ReplayBuffer, VectorReplayBuffer
-from tianshou.data.types import DistBatchProtocol, RolloutBatchProtocol, TObs
+from tianshou.data.collector import CollectActionBatchProtocol
+from tianshou.data.types import LogpOldProtocol, RolloutBatchProtocol, TObs
 from tianshou.env import DummyVectorEnv
 from tianshou.env.atari.atari_wrapper import FrameStack
 from tianshou.utils.net.common import ActionReprNet, Net, Recurrent
@@ -131,28 +132,9 @@ def _recurrent_ppo(actor: ActionReprNet, critic_inputs: int = 1) -> PPO:
     return PPO(
         policy=DiscreteActorPolicy(actor=actor, action_space=gym.spaces.Discrete(2)),
         critic=DiscreteCritic(preprocess_net=Net(state_shape=critic_inputs, hidden_sizes=[4])),
-        optim=AdamOptimizerFactory(lr=0.0),  # Keep the rollout policy fixed across minibatches.
-        max_batchsize=2,
+        optim=AdamOptimizerFactory(),
         advantage_normalization=False,
     )
-
-
-def _track_rollout_logp(ppo: PPO) -> list[int]:
-    checked: list[int] = []
-
-    def check_logp(_: torch.nn.Module, args: tuple[Batch, ...], result: DistBatchProtocol) -> None:
-        batch = args[0]
-        if "act" not in batch:
-            logp = result.dist.log_prob(torch.as_tensor(result.act)).detach()
-            result.policy = Batch(result.get("policy"), logp=logp)
-        elif "logp_old" in batch:
-            expected = batch.policy.logp.reshape(len(batch), -1)[:, -1]
-            torch.testing.assert_close(batch.logp_old, expected)
-            torch.testing.assert_close(result.dist.log_prob(batch.act), expected)
-            checked.append(len(expected))
-
-    ppo.policy.register_forward_hook(check_logp)
-    return checked
 
 
 @pytest.mark.parametrize(
@@ -168,11 +150,16 @@ def _track_rollout_logp(ppo: PPO) -> list[int]:
 def test_ppo_reuses_recurrent_state_from_collection(
     stack_num: int, with_icm: bool, env_stack: bool, save_last: bool
 ) -> None:
-    ppo = _recurrent_ppo(
-        Recurrent(layer_num=1, state_shape=1, action_shape=2, hidden_layer_size=8),
-        stack_num**2 if env_stack and not save_last else stack_num,
-    )
-    checked = _track_rollout_logp(ppo)
+    actor = Recurrent(layer_num=1, state_shape=1, action_shape=2, hidden_layer_size=8)
+    ppo = _recurrent_ppo(actor, stack_num**2 if env_stack and not save_last else stack_num)
+
+    def record_logp(
+        action_batch: CollectActionBatchProtocol, rollout_batch: RolloutBatchProtocol
+    ) -> None:
+        assert action_batch.dist is not None
+        rollout_batch.policy.actual = action_batch.dist.log_prob(
+            torch.as_tensor(rollout_batch.act)
+        ).detach()
 
     def make_env() -> gym.Env:
         env = MoveToRightEnv(10)
@@ -183,16 +170,24 @@ def test_ppo_reuses_recurrent_state_from_collection(
     buffer = VectorReplayBuffer(
         8, len(env), stack_num=stack_num, save_only_last_obs=save_last, sample_avail=save_last
     )
-    collector: Collector = Collector(algorithm, env, buffer)
+    collector: Collector = Collector(algorithm, env, buffer, on_step_hook=record_logp)
     collector.collect(n_step=2, reset_before_collect=True)
     # Both episodes continue across a buffer reset, then only the first one ends.
     collector.reset_buffer(keep_statistics=True)
     collector.collect(n_step=6)
     collector.close()
 
-    with policy_within_training_step(ppo.policy):
-        algorithm.update(buffer, batch_size=2, repeat=2)
-    assert sum(checked) == 2 * len(buffer.sample_indices(0)) > 0
+    raw, indices = buffer.sample(0)
+    expected = buffer.policy.actual[indices]
+    # The denominator belongs to the sampling policy, even if the actor has changed.
+    with torch.no_grad():
+        original = actor.fc2.bias.clone()
+        actor.fc2.bias[0] += 1
+        batch = cast(LogpOldProtocol, algorithm._preprocess_batch(raw, buffer, indices))
+        torch.testing.assert_close(batch.logp_old, expected)
+        actor.fc2.bias.copy_(original)
+    logp, _ = ppo._evaluate_actions(batch)
+    torch.testing.assert_close(logp, expected)
 
 
 def test_ppo_backpropagates_through_the_first_replay_frame() -> None:
@@ -249,7 +244,6 @@ def test_ppo_replays_initial_state_and_optional_info(
 
     actor = Actor()
     ppo = _recurrent_ppo(actor, critic_inputs=stack_num)
-    checked = _track_rollout_logp(ppo)
     env = DummyVectorEnv(
         [lambda: gym.wrappers.TimeLimit(ResetInfoEnv(10), 2)] * 2,
         wait_num=1 if collector_class is AsyncCollector else 2,
@@ -258,9 +252,11 @@ def test_ppo_replays_initial_state_and_optional_info(
     collector = collector_class(ppo, env, buffer)
     collector.collect(n_step=6, reset_before_collect=True)
     collector.close()
-    with policy_within_training_step(ppo.policy):
-        ppo.update(buffer, batch_size=6, repeat=1)
-    assert sum(checked) == 6
+    raw, indices = buffer.sample(0)
+    batch = ppo._preprocess_batch(raw, buffer, indices)
+    logp, _ = ppo._evaluate_actions(batch)
+    torch.testing.assert_close(logp, batch.logp_old)
+    logp.sum().backward()
     assert actor.initial.grad is not None and actor.initial.grad.abs() > 0
 
 
