@@ -8,7 +8,11 @@ import numpy as np
 import pytest
 import torch
 
-from examples.offline.utils import load_buffer_minari, map_actions_to_policy_range
+from examples.offline.utils import (
+    load_buffer_minari,
+    load_training_buffer,
+    map_actions_to_policy_range,
+)
 from tianshou.algorithm import Algorithm
 from tianshou.algorithm.algorithm_base import Policy
 from tianshou.algorithm.imitation.bcq import BCQPolicy
@@ -236,6 +240,29 @@ def test_load_buffer_minari_from_dataset_id(
     np.testing.assert_allclose(returns.flatten(), [2.0, 2.0, 100.0, 5.0, 4.0])
 
 
+def test_load_training_buffer_converts_the_minari_actions_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    minari = pytest.importorskip("minari")
+    monkeypatch.setenv("MINARI_DATASETS_PATH", str(tmp_path))
+    box = gym.spaces.Box(-2.0, 2.0, (1,), np.float32)
+    act = [np.array([a], dtype=np.float32) for a in [1.5, -2.0, 2.0]]
+    _create_minari_dataset(
+        minari,
+        "fixed/actions-v0",
+        [([0.0, 1.0, 2.0, 3.0], act, [1.0, 1.0, 1.0], [False, False, True], [False, False, False])],
+        box,
+    )
+    policy = _policy_of_the_example("td3_bc", box)
+
+    # the D4RL task is not loaded when a Minari dataset is given
+    buffer = load_training_buffer(policy, "not-a-d4rl-task", "fixed/actions-v0")
+
+    np.testing.assert_allclose(buffer.act[:, 0], [0.75, -1.0, 1.0])
+    np.testing.assert_allclose(policy.map_action(buffer.act)[:, 0], [1.5, -2.0, 2.0], rtol=1e-6)
+
+
 def test_load_buffer_minari_rejects_a_stored_tuple_action_space(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -258,18 +285,11 @@ def test_load_buffer_minari_rejects_a_stored_tuple_action_space(
         load_buffer_minari("fixed/tuple-v0", download=False)
 
 
-def _policies_of_the_examples(action_space: gym.spaces.Box) -> dict[str, Policy]:
-    """The policies of the d4rl_* examples, configured as there."""
+def _policy_of_the_example(example: str, action_space: gym.spaces.Box) -> Policy:
+    """The policy of the d4rl_<example> example, configured as there."""
     state_shape, action_shape = (3,), action_space.shape
-    vae = VAE(
-        encoder=MLP(input_dim=4, hidden_sizes=[8]),
-        decoder=MLP(input_dim=5, output_dim=1, hidden_sizes=[8]),
-        hidden_dim=8,
-        latent_dim=2,
-        max_action=1.0,
-    )
-    return {
-        "bcq": BCQPolicy(
+    if example == "bcq":
+        return BCQPolicy(
             actor_perturbation=Perturbation(
                 preprocess_net=MLP(input_dim=4, output_dim=1),
                 max_action=1.0,
@@ -278,18 +298,26 @@ def _policies_of_the_examples(action_space: gym.spaces.Box) -> dict[str, Policy]
             critic=ContinuousCritic(
                 preprocess_net=Net(state_shape=state_shape, action_shape=action_shape, concat=True),
             ),
-            vae=vae,
+            vae=VAE(
+                encoder=MLP(input_dim=4, hidden_sizes=[8]),
+                decoder=MLP(input_dim=5, output_dim=1, hidden_sizes=[8]),
+                hidden_dim=8,
+                latent_dim=2,
+                max_action=1.0,
+            ),
             action_scaling=True,
-        ),
-        "cql": SACPolicy(
+        )
+    if example == "cql":
+        return SACPolicy(
             actor=ContinuousActorProbabilistic(
                 preprocess_net=Net(state_shape=state_shape),
                 action_shape=action_shape,
                 unbounded=True,
             ),
             action_space=action_space,
-        ),
-        "il": ImitationPolicy(
+        )
+    if example == "il":
+        return ImitationPolicy(
             actor=ContinuousActorDeterministic(
                 preprocess_net=Net(state_shape=state_shape),
                 action_shape=action_shape,
@@ -297,15 +325,15 @@ def _policies_of_the_examples(action_space: gym.spaces.Box) -> dict[str, Policy]
             action_space=action_space,
             action_scaling=True,
             action_bound_method="clip",
+        )
+    assert example == "td3_bc"
+    return ContinuousDeterministicPolicy(
+        actor=ContinuousActorDeterministic(
+            preprocess_net=Net(state_shape=state_shape),
+            action_shape=action_shape,
         ),
-        "td3_bc": ContinuousDeterministicPolicy(
-            actor=ContinuousActorDeterministic(
-                preprocess_net=Net(state_shape=state_shape),
-                action_shape=action_shape,
-            ),
-            action_space=action_space,
-        ),
-    }
+        action_space=action_space,
+    )
 
 
 def _buffer_with_actions(act: np.ndarray) -> ReplayBuffer:
@@ -325,7 +353,7 @@ def _buffer_with_actions(act: np.ndarray) -> ReplayBuffer:
 def test_map_actions_to_policy_range_round_trip(example: str) -> None:
     space = gym.spaces.Box(-2.0, 2.0, (1,), np.float32)
     env_act = np.array([[1.5], [-0.5], [0.5], [-2.0], [2.0]])
-    policy = _policies_of_the_examples(space)[example]
+    policy = _policy_of_the_example(example, space)
 
     buffer = map_actions_to_policy_range(_buffer_with_actions(env_act.copy()), policy)
 
@@ -337,7 +365,7 @@ def test_map_actions_to_policy_range_round_trip(example: str) -> None:
 def test_map_actions_to_policy_range_keeps_unit_actions() -> None:
     space = gym.spaces.Box(-1.0, 1.0, (1,), np.float32)
     env_act = np.array([[0.5], [-1.0]])
-    policy = _policies_of_the_examples(space)["td3_bc"]
+    policy = _policy_of_the_example("td3_bc", space)
 
     buffer = map_actions_to_policy_range(_buffer_with_actions(env_act.copy()), policy)
 
@@ -346,7 +374,7 @@ def test_map_actions_to_policy_range_keeps_unit_actions() -> None:
 
 def test_map_actions_to_policy_range_needs_action_scaling() -> None:
     space = gym.spaces.Box(-2.0, 2.0, (1,), np.float32)
-    policy = _policies_of_the_examples(space)["il"]
+    policy = _policy_of_the_example("il", space)
     policy.action_scaling = False
 
     with pytest.raises(ValueError, match="action_scaling=True"):

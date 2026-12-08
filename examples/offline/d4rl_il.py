@@ -10,11 +10,7 @@ import numpy as np
 import torch
 from torch.utils.tensorboard import SummaryWriter
 
-from examples.offline.utils import (
-    load_buffer_d4rl,
-    load_buffer_minari,
-    map_actions_to_policy_range,
-)
+from examples.offline.utils import load_training_buffer
 from tianshou.algorithm.algorithm_base import Algorithm
 from tianshou.algorithm.imitation.imitation_base import (
     ImitationPolicy,
@@ -163,12 +159,8 @@ def test_il() -> None:
         collector.collect(n_episode=1, render=1 / 35)
 
     if not args.watch:
-        if args.minari_dataset is not None:
-            replay_buffer = load_buffer_minari(args.minari_dataset)
-        else:
-            replay_buffer = load_buffer_d4rl(args.expert_data_task)
         # D4RL and Minari store environment actions; the networks work in [-1, 1]
-        replay_buffer = map_actions_to_policy_range(replay_buffer, policy)
+        replay_buffer = load_training_buffer(policy, args.expert_data_task, args.minari_dataset)
         # train
         result = algorithm.run_training(
             OfflineTrainerParams(

@@ -323,7 +323,7 @@ class ReplayBuffer:
         The index won't be modified if it is the beginning of an episode.
         """
         index = (index - 1) % self._size
-        end_flag = self.done[index] | (index == self.last_index[0])
+        end_flag = np.logical_or(self.done[index], index == self.last_index[0])
         return (index + end_flag) % self._size
 
     def next(self, index: int | np.ndarray) -> np.ndarray:
@@ -331,7 +331,7 @@ class ReplayBuffer:
 
         The index won't be modified if it is the end of an episode.
         """
-        end_flag = self.done[index] | (index == self.last_index[0])
+        end_flag = np.logical_or(self.done[index], index == self.last_index[0])
         return (index + (1 - end_flag)) % self._size
 
     def update(self, buffer: "ReplayBuffer") -> np.ndarray:

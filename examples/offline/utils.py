@@ -115,6 +115,30 @@ def map_actions_to_policy_range(buffer: ReplayBuffer, policy: Policy) -> ReplayB
     return buffer
 
 
+def load_training_buffer(
+    policy: Policy,
+    expert_data_task: str,
+    minari_dataset: str | None = None,
+) -> ReplayBuffer:
+    """Load the training data of an offline example, with its actions in the policy's range.
+
+    Loads the Minari dataset ``minari_dataset`` if one is given and the D4RL dataset
+    ``expert_data_task`` otherwise. Both store environment actions, which are converted here,
+    once, with :func:`map_actions_to_policy_range`. Use :func:`load_buffer_minari` or
+    :func:`load_buffer_d4rl` directly for the actions in environment units.
+
+    :param policy: the policy that will be trained on the buffer.
+    :param expert_data_task: the D4RL dataset, used when ``minari_dataset`` is None.
+    :param minari_dataset: the id of a Minari dataset to use instead of D4RL.
+    :return: the replay buffer.
+    """
+    if minari_dataset is not None:
+        buffer = load_buffer_minari(minari_dataset)
+    else:
+        buffer = load_buffer_d4rl(expert_data_task)
+    return map_actions_to_policy_range(buffer, policy)
+
+
 def _contains_tuple_space(space: gym.Space) -> bool:
     if isinstance(space, gym.spaces.Tuple):
         return True

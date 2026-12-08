@@ -37,9 +37,10 @@ observations are loaded as nested batches, so they need a network that handles d
 the observations.
 
 D4RL and Minari store the actions that were sent to the environment. The examples train their networks on actions in
-[-1, 1]: `map_actions_to_policy_range` converts the stored actions, and the policy scales its output back to the
-environment's action space once, when acting. For action spaces that already are [-1, 1] (e.g. MuJoCo locomotion) this
-changes nothing.
+[-1, 1]: `load_training_buffer` loads the Minari or D4RL dataset and converts the stored actions once with
+`map_actions_to_policy_range`, and the policy scales its output back to the environment's action space once, when
+acting. For action spaces that already are [-1, 1] (e.g. MuJoCo locomotion) this changes nothing. The two loaders
+themselves keep the actions in environment units.
 
 ## Results
 
