@@ -2,7 +2,6 @@ import logging
 import warnings
 from collections.abc import Callable
 from dataclasses import dataclass
-from functools import cached_property
 from typing import Literal, TypeVar, cast
 
 import gymnasium as gym
@@ -64,31 +63,6 @@ class LossSequenceTrainingStats(TrainingStats):
 @dataclass(kw_only=True)
 class SimpleLossTrainingStats(TrainingStats):
     loss: float
-
-
-def _info_layout(info: Batch) -> tuple:
-    """Only batch decisions whose info fields can be stacked without padding."""
-    return tuple(
-        (key, _info_layout(value) if isinstance(value, Batch) else (value.shape[1:], value.dtype))
-        for key, value in info.items()
-    )
-
-
-@dataclass
-class _ActorInfo:
-    """A row of the actor's input, kept together so replay cannot pad missing fields."""
-
-    batch: Batch
-    row: int
-
-    # Only PPO replay needs batched info. compute_action() can pass unbatched info.
-    @cached_property
-    def data(self) -> Batch:
-        return self.batch[self.row] if self.batch.get_keys() else self.batch
-
-    @cached_property
-    def layout(self) -> tuple:
-        return _info_layout(self.batch)
 
 
 class ProbabilisticActorPolicy(Policy):
@@ -210,7 +184,7 @@ class ProbabilisticActorPolicy(Policy):
             # Advanced indexing copies even nested states before the actor can mutate
             # them. Don't retain the rollout's computation graph in replay.
             with torch.no_grad():
-                policy_data = Batch(hidden_state_in=state)[np.arange(len(batch.obs))]
+                incoming = Batch(state=state)[np.arange(len(batch.obs))]
         action_dist_input_BD, hidden_BH = self.actor(batch.obs, state=state, info=batch.info)
         # in the case that self.action_type == "discrete", the dist should always be Categorical, and D=A
         # therefore action_dist_input_BD is equivalent to logits_BA
@@ -230,14 +204,11 @@ class ProbabilisticActorPolicy(Policy):
             n = len(batch.obs)
             if state is None:
                 # Replay needs a fixed shape even for rows where the actor initialized itself.
-                policy_data = Batch(hidden_state_in=create_value(hidden_BH, n, stack=False))
-            policy_data.logp_old = dist.log_prob(act_B).detach()
-            policy_data.state_is_none = np.full(n, state is None)
-            # The transition's info comes from env.step, after this decision. Keep
-            # the original keys, including the distinction between missing and zero.
-            info = batch.get("info")
-            policy_data.info_in = np.fromiter((_ActorInfo(info, i) for i in range(n)), object, n)
-            result.policy = policy_data
+                incoming = Batch(state=create_value(hidden_BH, n, stack=False))
+            incoming.initial = np.full(n, state is None)
+            # The transition's info comes from env.step, after the action was chosen.
+            incoming.info = batch.info
+            result.policy = Batch(recurrent=incoming, logp_old=dist.log_prob(act_B).detach())
         return cast(DistBatchProtocol, result)
 
 

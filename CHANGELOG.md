@@ -4,9 +4,9 @@
 
 * Recurrent `PPO` now saves the sampled action's log probability at collection
   time. During training it evaluates the current policy from the state entering
-  the first real frame, with the original pre-step `info`. Gradients flow through
-  the whole window without counting replay padding. `policy.hidden_state` still
-  holds the state for the next decision.
+  the first real frame. Pre-step `info` follows the usual `Batch` rules. Gradients
+  flow through the whole window without counting replay padding.
+  `policy.hidden_state` still holds the state for the next decision.
 * `PrioritizedReplayBuffer` and `PrioritizedVectorReplayBuffer` now respect `sample_avail=True`
   when stacking frames. Only transitions with a complete stack determine sampling
   probabilities and importance weights, even after circular overwrites. Requesting a

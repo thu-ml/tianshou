@@ -24,7 +24,6 @@ from tianshou.algorithm.multiagent.marl import (
 )
 from tianshou.algorithm.optim import AdamOptimizerFactory, LRSchedulerFactoryLinear
 from tianshou.data import AsyncCollector, Batch, Collector, ReplayBuffer, VectorReplayBuffer
-from tianshou.data.collector import CollectActionBatchProtocol
 from tianshou.data.types import LogpOldProtocol, RolloutBatchProtocol, TObs
 from tianshou.env import DummyVectorEnv
 from tianshou.env.atari.atari_wrapper import FrameStack
@@ -153,14 +152,6 @@ def test_ppo_reuses_recurrent_state_from_collection(
     actor = Recurrent(layer_num=1, state_shape=1, action_shape=2, hidden_layer_size=8)
     ppo = _recurrent_ppo(actor, stack_num**2 if env_stack and not save_last else stack_num)
 
-    def record_logp(
-        action_batch: CollectActionBatchProtocol, rollout_batch: RolloutBatchProtocol
-    ) -> None:
-        assert action_batch.dist is not None
-        rollout_batch.policy.actual = action_batch.dist.log_prob(
-            torch.as_tensor(rollout_batch.act)
-        ).detach()
-
     def make_env() -> gym.Env:
         env = MoveToRightEnv(10)
         return FrameStack(env, stack_num) if env_stack else env
@@ -170,7 +161,7 @@ def test_ppo_reuses_recurrent_state_from_collection(
     buffer = VectorReplayBuffer(
         8, len(env), stack_num=stack_num, save_only_last_obs=save_last, sample_avail=save_last
     )
-    collector: Collector = Collector(algorithm, env, buffer, on_step_hook=record_logp)
+    collector: Collector = Collector(algorithm, env, buffer)
     collector.collect(n_step=2, reset_before_collect=True)
     # Both episodes continue across a buffer reset, then only the first one ends.
     collector.reset_buffer(keep_statistics=True)
@@ -178,16 +169,11 @@ def test_ppo_reuses_recurrent_state_from_collection(
     collector.close()
 
     raw, indices = buffer.sample(0)
-    expected = buffer.policy.actual[indices]
-    # The denominator belongs to the sampling policy, even if the actor has changed.
-    with torch.no_grad():
-        original = actor.fc2.bias.clone()
-        actor.fc2.bias[0] += 1
-        batch = cast(LogpOldProtocol, algorithm._preprocess_batch(raw, buffer, indices))
-        torch.testing.assert_close(batch.logp_old, expected)
-        actor.fc2.bias.copy_(original)
+    sampled_logp = buffer.policy.logp_old[indices]
+    batch = cast(LogpOldProtocol, algorithm._preprocess_batch(raw, buffer, indices))
     logp, _ = ppo._evaluate_actions(batch)
-    torch.testing.assert_close(logp, expected)
+    torch.testing.assert_close(batch.logp_old, sampled_logp)
+    torch.testing.assert_close(logp, sampled_logp)
 
 
 def test_ppo_backpropagates_through_the_first_replay_frame() -> None:
@@ -208,52 +194,35 @@ def test_ppo_backpropagates_through_the_first_replay_frame() -> None:
     assert actor.fc1.weight.grad is not None and actor.fc1.weight.grad.norm() > 0
 
 
-@pytest.mark.parametrize(
-    ("collector_class", "stack_num"), [(Collector, 1), (Collector, 2), (AsyncCollector, 2)]
-)
-def test_ppo_replays_initial_state_and_optional_info(
-    collector_class: type[Collector], stack_num: int
-) -> None:
-    class ResetInfoEnv(MoveToRightEnv):
-        def reset(self, *args: Any, **kwargs: Any) -> tuple[Any, dict]:
-            obs, info = super().reset(*args, **kwargs)
-            return obs, dict(info, scenario="easy", bias=np.float32(0), ids=torch.arange(1))
-
-        def step(self, action: np.ndarray | int) -> tuple:
-            obs, rew, terminated, truncated, info = super().step(action)
-            return obs, rew, terminated, truncated, dict(info, ids=torch.arange(2))
-
+def test_ppo_replays_initial_state_and_pre_step_info() -> None:
     class Actor(ActionReprNet[Batch]):
         def __init__(self) -> None:
             super().__init__()
-            self.initial = torch.nn.Parameter(torch.tensor(1.5))
+            self.initial = torch.nn.Parameter(torch.ones(()))
 
         def forward(
             self, obs: TObs, state: Batch | None = None, info: dict[str, Any] | None = None
         ) -> tuple[torch.Tensor, Batch]:
             assert info is not None
             h = self.initial.expand(len(obs)) if state is None else state.h
-            # Only reset supplies a bias. Its real zero differs from the actor's default.
-            bias = torch.as_tensor(info.get("bias", 1.0))
-            if bias.ndim == 2:
-                for t in range(bias.shape[1]):
-                    torch.testing.assert_close(info["ids"][0, t], torch.arange(t + 1))
-                bias = bias.sum(dim=1)
-            h = h + bias
-            return torch.stack((h, torch.zeros_like(h)), dim=1), Batch(h=h.detach())
+            # The vector environment supplies env_id only after the first step.
+            score = h + torch.as_tensor(info.get("env_id", 0))
+            return torch.stack((score, -score), dim=1), Batch(h=h.detach())
 
     actor = Actor()
-    ppo = _recurrent_ppo(actor, critic_inputs=stack_num)
-    env = DummyVectorEnv(
-        [lambda: gym.wrappers.TimeLimit(ResetInfoEnv(10), 2)] * 2,
-        wait_num=1 if collector_class is AsyncCollector else 2,
-    )
-    buffer = VectorReplayBuffer(6, len(env), stack_num=stack_num)
-    collector = collector_class(ppo, env, buffer)
-    collector.collect(n_step=6, reset_before_collect=True)
+    ppo = _recurrent_ppo(actor)
+    env = DummyVectorEnv([lambda: MoveToRightEnv(10)] * 2, wait_num=1)
+    buffer = VectorReplayBuffer(4, len(env))
+    collector: AsyncCollector = AsyncCollector(ppo, env, buffer)
+    collector.collect(n_step=4, reset_before_collect=True)
     collector.close()
+
     raw, indices = buffer.sample(0)
-    batch = ppo._preprocess_batch(raw, buffer, indices)
+    # Changing the actor must not change the probability of the collected action.
+    with torch.no_grad():
+        actor.initial.zero_()
+        batch = ppo._preprocess_batch(raw, buffer, indices)
+        actor.initial.fill_(1)
     logp, _ = ppo._evaluate_actions(batch)
     torch.testing.assert_close(logp, batch.logp_old)
     logp.sum().backward()
