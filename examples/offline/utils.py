@@ -37,7 +37,8 @@ def load_buffer_minari(
     the final observation that Minari records for the episode, and ``terminated`` and
     ``truncated`` are taken from the dataset, so episode boundaries are preserved. An episode
     whose last step has neither flag set (Minari can store such episodes) is marked as
-    truncated there, so that the buffer never runs on into the next episode.
+    truncated there, so that the buffer never runs on into the next episode. The flags may be
+    stored with shape ``(T,)`` or ``(T, 1)``; more than one flag per step raises a ``ValueError``.
     Dict observation and action spaces are stored as nested batches. Tuple spaces (also inside
     a Dict) are not supported and raise a ``ValueError``.
 
@@ -64,8 +65,9 @@ def load_buffer_minari(
     for episode in dataset.iterate_episodes():
         _reject_tuples(episode.observations, "observation_space")
         _reject_tuples(episode.actions, "action_space")
-        episode_terminated = np.array(episode.terminations, dtype=bool)
-        episode_truncated = np.array(episode.truncations, dtype=bool)
+        num_steps = len(episode.rewards)
+        episode_terminated = _flags_per_step(episode.terminations, "terminations", num_steps)
+        episode_truncated = _flags_per_step(episode.truncations, "truncations", num_steps)
         if len(episode_terminated) > 0 and not (episode_terminated[-1] or episode_truncated[-1]):
             # the episode ends without a flag: mark the boundary, its final obs_next is valid
             episode_truncated[-1] = True
@@ -137,6 +139,24 @@ def load_training_buffer(
     else:
         buffer = load_buffer_d4rl(expert_data_task)
     return map_actions_to_policy_range(buffer, policy)
+
+
+def _flags_per_step(flags: Any, name: str, num_steps: int) -> np.ndarray:
+    """One boolean flag per step, from flags stored with shape ``(T,)`` or ``(T, 1)``.
+
+    Minari can store ``terminations`` and ``truncations`` with different shapes (e.g. ``(T, 1)``
+    and ``(T,)``); left as they are, combining them broadcasts to a ``(T, T)`` array.
+    """
+    stored_shape = np.shape(flags)
+    flags = np.array(flags, dtype=bool)  # a copy, so the dataset itself is not changed
+    if flags.ndim == 2 and flags.shape[1] == 1:
+        flags = flags[:, 0]  # keeps the time axis, also for a one-step episode
+    if flags.shape != (num_steps,):
+        raise ValueError(
+            f"Expected one {name} flag per step of the Minari episode, i.e. shape "
+            f"({num_steps},) or ({num_steps}, 1), but got shape {stored_shape}.",
+        )
+    return flags
 
 
 def _contains_tuple_space(space: gym.Space) -> bool:

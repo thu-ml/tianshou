@@ -140,6 +140,37 @@ def test_load_buffer_minari_marks_an_unflagged_episode_end_as_truncated() -> Non
     assert not first.truncations.any()
 
 
+def test_load_buffer_minari_accepts_column_flags() -> None:
+    # Minari can store the flags as (T, 1) columns, also mixed with (T,), and for one step
+    first = _episode(np.array([[0.0], [1.0], [2.0]]), 2, terminated=False)
+    first.truncations = first.truncations[:, None]
+    second = _episode(np.array([[10.0], [11.0]]), 1, terminated=True)
+    second.terminations = second.terminations[:, None]
+    second.truncations = second.truncations[:, None]
+
+    buffer = load_buffer_minari(_Dataset([first, second]))
+
+    assert buffer.done.shape == buffer.terminated.shape == buffer.truncated.shape == (3,)
+    np.testing.assert_array_equal(buffer.terminated, [False, False, True])
+    np.testing.assert_array_equal(buffer.truncated, [False, True, False])
+    np.testing.assert_array_equal(buffer.next(np.arange(3)), [1, 1, 2])
+    np.testing.assert_array_equal(buffer.prev(np.arange(3)), [0, 0, 2])
+
+
+@pytest.mark.parametrize(
+    "terminations",
+    [np.zeros((2, 2), dtype=bool), np.zeros(3, dtype=bool), np.zeros((2, 1, 1), dtype=bool)],
+)
+def test_load_buffer_minari_rejects_flags_that_are_not_one_per_step(
+    terminations: np.ndarray,
+) -> None:
+    episode = _episode(np.zeros((3, 1)), 2, terminated=False)
+    episode.terminations = terminations
+
+    with pytest.raises(ValueError, match="one terminations flag per step"):
+        load_buffer_minari(_Dataset([episode]))
+
+
 @pytest.mark.parametrize(
     "spaces",
     [
@@ -196,32 +227,59 @@ def _create_minari_dataset(
     )
 
 
-def test_load_buffer_minari_from_dataset_id(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    minari = pytest.importorskip("minari")
-    monkeypatch.setenv("MINARI_DATASETS_PATH", str(tmp_path))
-    box = gym.spaces.Box(-2.0, 2.0, (1,), np.float32)
-    act = [np.array([a], dtype=np.float32) for a in [1.5, -0.5, 0.5, -2.0, 2.0]]
-    # the first episode ends with neither flag set, then one terminates and one is truncated
+_EPISODE_ACTIONS = [1.5, -0.5, 0.5, -2.0, 2.0]
+
+
+def _create_episodes_dataset(minari: Any, flag_layout: tuple[str, str] = ("rows", "rows")) -> None:
+    """Write ``fixed/episodes-v0``: an episode that ends with neither flag set, then one that
+    terminates and one that is truncated, with actions in Box(-2, 2).
+
+    ``flag_layout`` gives the shape the terminations and truncations are stored with: ``"rows"``
+    for ``(T,)`` and ``"columns"`` for ``(T, 1)``.
+    """
+
+    def stored(flags: list[bool], layout: str) -> list[Any]:
+        if layout == "rows":
+            return list(flags)
+        return [np.array([flag]) for flag in flags]
+
+    act = [np.array([a], dtype=np.float32) for a in _EPISODE_ACTIONS]
+    episodes = [
+        ([0.0, 1.0, 2.0], act[:2], [1.0, 2.0], [False, False], [False, False]),
+        ([10.0, 11.0], act[2:3], [100.0], [True], [False]),
+        ([20.0, 21.0, 22.0], act[3:], [3.0, 4.0], [False, False], [False, True]),
+    ]
     _create_minari_dataset(
         minari,
         "fixed/episodes-v0",
         [
-            ([0.0, 1.0, 2.0], act[:2], [1.0, 2.0], [False, False], [False, False]),
-            ([10.0, 11.0], act[2:3], [100.0], [True], [False]),
-            ([20.0, 21.0, 22.0], act[3:], [3.0, 4.0], [False, False], [False, True]),
+            (obs, a, rew, stored(term, flag_layout[0]), stored(trunc, flag_layout[1]))
+            for obs, a, rew, term, trunc in episodes
         ],
-        box,
+        gym.spaces.Box(-2.0, 2.0, (1,), np.float32),
     )
+
+
+@pytest.mark.parametrize(
+    "flag_layout",
+    [("rows", "rows"), ("columns", "rows"), ("columns", "columns")],
+)
+def test_load_buffer_minari_from_dataset_id(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    flag_layout: tuple[str, str],
+) -> None:
+    minari = pytest.importorskip("minari")
+    monkeypatch.setenv("MINARI_DATASETS_PATH", str(tmp_path))
+    _create_episodes_dataset(minari, flag_layout)
 
     buffer = load_buffer_minari("fixed/episodes-v0", download=False)
 
     assert len(buffer) == 5
+    assert buffer.done.shape == buffer.terminated.shape == buffer.truncated.shape == (5,)
     np.testing.assert_array_equal(buffer.obs[:, 0], [0, 1, 10, 20, 21])
     np.testing.assert_array_equal(buffer.obs_next[:, 0], [1, 2, 11, 21, 22])
-    np.testing.assert_array_equal(buffer.act[:, 0], [1.5, -0.5, 0.5, -2.0, 2.0])
+    np.testing.assert_array_equal(buffer.act[:, 0], _EPISODE_ACTIONS)
     np.testing.assert_array_equal(buffer.rew, [1, 2, 100, 3, 4])
     np.testing.assert_array_equal(buffer.terminated, [False, False, True, False, False])
     np.testing.assert_array_equal(buffer.truncated, [False, True, False, False, True])
@@ -246,21 +304,14 @@ def test_load_training_buffer_converts_the_minari_actions_once(
 ) -> None:
     minari = pytest.importorskip("minari")
     monkeypatch.setenv("MINARI_DATASETS_PATH", str(tmp_path))
-    box = gym.spaces.Box(-2.0, 2.0, (1,), np.float32)
-    act = [np.array([a], dtype=np.float32) for a in [1.5, -2.0, 2.0]]
-    _create_minari_dataset(
-        minari,
-        "fixed/actions-v0",
-        [([0.0, 1.0, 2.0, 3.0], act, [1.0, 1.0, 1.0], [False, False, True], [False, False, False])],
-        box,
-    )
-    policy = _policy_of_the_example("td3_bc", box)
+    _create_episodes_dataset(minari)
+    policy = _policy_of_the_example("td3_bc", gym.spaces.Box(-2.0, 2.0, (1,), np.float32))
 
     # the D4RL task is not loaded when a Minari dataset is given
-    buffer = load_training_buffer(policy, "not-a-d4rl-task", "fixed/actions-v0")
+    buffer = load_training_buffer(policy, "not-a-d4rl-task", "fixed/episodes-v0")
 
-    np.testing.assert_allclose(buffer.act[:, 0], [0.75, -1.0, 1.0])
-    np.testing.assert_allclose(policy.map_action(buffer.act)[:, 0], [1.5, -2.0, 2.0], rtol=1e-6)
+    np.testing.assert_allclose(buffer.act[:, 0], [0.75, -0.25, 0.25, -1.0, 1.0])
+    np.testing.assert_allclose(policy.map_action(buffer.act)[:, 0], _EPISODE_ACTIONS, rtol=1e-6)
 
 
 def test_load_buffer_minari_rejects_a_stored_tuple_action_space(

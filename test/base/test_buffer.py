@@ -1,6 +1,7 @@
 import os
 import pickle
 import tempfile
+from pathlib import Path
 from typing import Any, cast
 
 import h5py
@@ -1452,12 +1453,13 @@ def test_from_data() -> None:
 
 
 @pytest.mark.parametrize("flag_dtype", ["bool", "float32"])
-def test_from_data_traverses_episodes_with_numeric_flags(flag_dtype: str) -> None:
+def test_from_data_traverses_episodes_with_numeric_flags(
+    flag_dtype: str,
+    tmp_path: Path,
+) -> None:
     # HDF5 datasets often store the flags as numbers; the last of the three rows ends an episode
     done_data = np.array([0, 0, 1], dtype=flag_dtype)
-    f, path = tempfile.mkstemp(suffix=".hdf5")
-    os.close(f)
-    with h5py.File(path, "w") as f:
+    with h5py.File(tmp_path / "buffer.hdf5", "w") as f:
         buf = ReplayBuffer.from_data(
             obs=f.create_dataset("obs", data=np.arange(3, dtype="float32")),
             act=f.create_dataset("act", data=np.zeros(3, dtype="int32")),
@@ -1467,7 +1469,6 @@ def test_from_data_traverses_episodes_with_numeric_flags(flag_dtype: str) -> Non
             done=f.create_dataset("done", data=done_data),
             obs_next=f.create_dataset("obs_next", data=np.arange(1, 4, dtype="float32")),
         )
-    os.remove(path)
     assert buf.done.dtype == np.dtype(flag_dtype)
     assert np.array_equal(buf.next(np.arange(3)), [1, 2, 2])
     assert np.array_equal(buf.prev(np.arange(3)), [0, 0, 1])
