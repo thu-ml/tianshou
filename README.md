@@ -19,7 +19,9 @@ python -m pip install numpy optree torch "typing-extensions>=4.10" "gymnasium>=1
 python -m examples.cartpole
 ```
 
-The [CartPole example](examples/cartpole.py) prints the losses from two manual updates, runs the trainer and reports the mean return over 10 episodes in fresh environments. Add `--rounds 2` for a quick setup check. To swap the MLP for a recurrent network, use `--model gru` or `--model lstm`.
+The [example](examples/cartpole.py) trains an MLP on **CartPole-v1** for 100 rounds, then evaluates the final greedy policy over 100 episodes in fresh environments. The target is a **mean return of at least 475 out of 500**.
+
+The default seed is 7. Try `--seed 2` for another run or `--rounds 2` for a quick setup check. To swap the MLP for a recurrent network, use `--model gru` or `--model lstm`.
 
 ## From one update to a training loop
 
@@ -30,6 +32,8 @@ from contextlib import closing
 from functools import partial
 
 import gymnasium as gym
+import numpy as np
+import torch
 
 from tianshou.data import Collector, ReplayBuffer
 from tianshou.env import SubprocVectorEnv
@@ -38,21 +42,37 @@ from tianshou.trainer import OffpolicyTrainer
 from tianshou.utils.net import MLP
 
 if __name__ == "__main__":
-    policy = DQNPolicy(MLP(4, 2), estimation_step=3)
+    seed = 7
+    torch.set_num_threads(1)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    model = MLP(4, 2)
+    policy = DQNPolicy(
+        model, discount_factor=0.999, estimation_step=10, eps=0.5, tau=0.01, clip_loss_grad=True
+    )
     buffer = ReplayBuffer(size=4096, alpha=0.6)
     make_env = partial(gym.make, "CartPole-v1")
-    with closing(SubprocVectorEnv([make_env] * 4, seed=7)) as env:
+    with closing(SubprocVectorEnv([make_env] * 4, seed=seed)) as env:
+        env.action_space.seed(seed)
         collector = Collector(policy, env, buffer)
-        collector.collect(n_step=128, random=True)
+        collector.collect(n_step=512, random=True)
         print(policy.update(32, buffer))
+        batch = buffer.sample(64, history_len=8)
+        print(policy.learn(batch[:32], buffer=buffer))
 
-        trainer = OffpolicyTrainer(collector, batch_size=32, step_per_collect=4)
-        print(trainer.run(rounds=10))
+        trainer = OffpolicyTrainer(
+            collector, batch_size=128, step_per_collect=320, update_per_step=0.25
+        )
+        print(trainer.run(rounds=100))
+
+    with closing(SubprocVectorEnv([make_env] * 4, seed=10_000 + seed)) as test_env:
+        result = Collector(policy.eval(), test_env).collect(n_episode=100, exact=True)
+        print("Mean return", np.mean(result.returns))
 ```
 
-The collector gathers at least 128 steps across four environments. The buffer uses prioritized replay (`alpha=0.6`). The policy uses up to three rewards per target (`estimation_step=3`). The trainer continues with the same policy, environments and buffer.
+The collector starts with at least 512 random steps across four environments. `policy.update(32, buffer)` samples and learns in one call. To select the rows yourself, use `buffer.sample` followed by `policy.learn`. The trainer then collects at least 320 steps per round and runs one update per four steps.
 
-`policy.update(32, buffer)` draws 32 samples and learns from them. To inspect the samples first, call `batch = buffer.sample(32)` and then `policy.learn(batch, buffer=buffer)`.
+For CartPole, each target uses up to 10 rewards discounted by 0.999 per step. The example uses prioritized replay (`alpha=0.6`) and Huber loss (`clip_loss_grad=True`). After each update, `tau=0.01` moves the target network's weights 1% of the way toward the learned weights. During training, `eps=0.5` sets the probability of choosing a random action. `policy.eval()` turns exploration off.
 
 A custom DQN network implements `forward(self, obs, state=None)` and returns `(q_values, next_state)`. For a feedforward model, `next_state` is `None`. With a [GRU or LSTM](examples/recurrent.py), the collector carries the state between decisions. During training, `history_len` defaults to one. Increase it in `buffer.sample` or on the trainer to backpropagate through several steps.
 
@@ -68,7 +88,7 @@ The [Atari example](examples/atari.py) requires EnvPool. It uses the same collec
 
 ## Development
 
-See the [use cases](spec/en/requirements.md) and [algorithm checks](spec/en/algorithms.md) for expected behavior. The [development guide](PLAN.md#run-the-core) covers setup, Ruff, ty and [CPU tests](PLAN.md#cpu-tests). The [EnvPool convergence test](PLAN.md#envpool-convergence) trains PPO on CartPole separately from the routine suite.
+See the [use cases](spec/en/requirements.md) and [algorithm checks](spec/en/algorithms.md) for expected behavior. The [development guide](PLAN.md#run-the-core) covers setup, Ruff, ty and [CPU tests](PLAN.md#cpu-tests). Separate convergence tests train [DQN with Gymnasium](PLAN.md#cartpole-dqn-convergence) and [PPO with EnvPool](PLAN.md#envpool-convergence).
 
 ## Citation
 

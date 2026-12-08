@@ -213,6 +213,10 @@ A replay file can include numerical arrays, strings and structured records. Pyth
 
 The [plan](../../PLAN.md#cpu-tests) has commands for the offline subset, the environment checks and the full coverage run.
 
+### CartPole DQN convergence
+
+Run the [CartPole-v1 example](../../PLAN.md#cartpole-dqn-convergence) separately on CPU with the default MLP and seed (7), then with seeds 2 and 3. After 100 rounds, evaluate the final greedy policy over exactly 100 episodes in fresh Gymnasium environments with different seeds. For each run, the mean of the unmodified returns must reach the environment's reward threshold (475).
+
 ### EnvPool convergence
 
 Run [PPO on CartPole-v1](../../PLAN.md#envpool-convergence) separately on CPU. For each seed (0, 1, 2), start with randomly initialized MLPs. Use an `OnpolicyTrainer` with 16 EnvPool environments returning batches of 8. Train for 50 rounds of at least 1,024 completed steps each.

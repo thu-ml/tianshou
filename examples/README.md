@@ -9,9 +9,9 @@ python -m pip install numpy optree torch 'typing-extensions>=4.10' 'gymnasium>=1
 python -m examples.cartpole
 ```
 
-[CartPole](cartpole.py) first performs two manual updates, then runs the trainer for 100 rounds and scores 10 episodes in fresh environments with `collect(n_episode=10, exact=True)`. Use `--rounds 2` for a quick check.
+[CartPole](cartpole.py) runs two manual updates and 100 trainer rounds. The default MLP should average at least 475 out of 500 on CartPole-v1. The final policy is evaluated without exploration in fresh environments using `collect(n_episode=100, exact=True)`. Use `--seed 2` to change the seed from 7 or `--rounds 2` for a quick check.
 
-[CartPole](cartpole.py) 先手动更新两次，再交给 Trainer 训练 100 轮，最后在独立环境用 `collect(n_episode=10, exact=True)` 评估 10 局。加上 `--rounds 2` 可以快速检查调用流程。
+[CartPole](cartpole.py) 先手动更新两次，再交给 Trainer 训练 100 轮。训练结束后关闭探索，在独立环境用 `collect(n_episode=100, exact=True)` 评估 100 局。CartPole-v1 满分 500，默认 MLP 的目标是均分至少 475。种子默认为 7，可用 `--seed 2` 换一个种子，或用 `--rounds 2` 快速检查调用流程。
 
 | Command · 运行命令 | What to look for | 观察重点 |
 | --- | --- | --- |

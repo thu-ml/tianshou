@@ -58,6 +58,14 @@ python -m coverage run -m pytest -q tests
 python -m tests.check_coverage
 ```
 
+## CartPole DQN convergence
+
+After changing the [CartPole example](examples/cartpole.py) or DQN training, run the [three-seed check](spec/en/README.md#cartpole-dqn-convergence) separately. It uses Gymnasium and the example's default training budget.
+
+```sh
+OMP_NUM_THREADS=1 python -m pytest -qs -m convergence tests/test_dqn.py
+```
+
 ## EnvPool convergence
 
 Run the [PPO integration test](tests/test_envpool.py) separately after changes to the online training loop. It trains from scratch on CartPole-v1. The default pytest run omits tests marked `convergence`. See the [acceptance criteria](spec/en/README.md#envpool-convergence) for the training budget and the two evaluation points.

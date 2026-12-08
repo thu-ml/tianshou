@@ -213,6 +213,10 @@ PPO 先算 GAE，再打乱样本。调用 `policy.learn(buffer[ids], buffer=buff
 
 单跑离线模块、单跑环境接口和检查完整覆盖率的命令见[计划](../../PLAN.md#cpu-tests)。
 
+### CartPole DQN 收敛测试
+
+在 CPU 上单独运行 [CartPole-v1 示例](../../PLAN.md#cartpole-dqn-convergence)。先用默认 MLP 和种子 7 训练，再分别用种子 2 和 3 重跑。训练 100 轮后，取最后一轮的策略，关闭探索，换一组种子和全新的 Gymnasium 环境，恰好评估 100 局。每次训练都按环境的原始奖励计算平均回报，均须达到环境设定的 475 分门槛。
+
 ### EnvPool 收敛测试
 
 在 CPU 上单独运行 [PPO 的 CartPole-v1 测试](../../PLAN.md#envpool-convergence)。分别用种子 0、1、2 随机初始化 MLP。用 `OnpolicyTrainer` 训练，EnvPool 开 16 个环境，每批返回 8 个。共训练 50 轮，每轮至少完成 1,024 个环境步。

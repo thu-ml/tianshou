@@ -9,6 +9,17 @@ from tianshou.utils.net import MLP, QuantileHead
 from .helpers import constant, lake, replay, transitions
 
 
+@pytest.mark.convergence
+@pytest.mark.parametrize("args", [[], ["--seed", "2"], ["--seed", "3"]])
+def test_cartpole_example(args):
+    import gymnasium as gym
+
+    from examples.cartpole import main
+
+    threshold = gym.spec("CartPole-v1").reward_threshold
+    assert threshold is not None and main(args) >= threshold
+
+
 @pytest.mark.parametrize(("double", "target"), [(True, 2), (False, 7)])
 def test_double_selection_and_periodic_copy(double, target):
     buf = replay(transitions(act=[0], rew=[0], terminated=[0]))
