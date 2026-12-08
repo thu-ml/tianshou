@@ -8,6 +8,7 @@ import torch
 from tianshou import policy
 from tianshou.data import Batch
 from tianshou.utils.net import MLP
+from tianshou.utils.net.common import with_action
 
 from .helpers import ActionSum, constant, pendulum, replay, transitions
 
@@ -170,23 +171,46 @@ def test_bcq_perturbs_and_ranks_decoded_candidates():
     assert p.update(None, replay(rows))["critic"] == pytest.approx(loss)
 
 
-def test_bcq_replays_chosen_actions_without_past_latent_draws():
+def test_bcq_replays_observations_for_decoder_and_actions_for_actor_and_critic():
+    class Decoder(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.core = torch.nn.GRUCell(3, 4)
+            self.head = torch.nn.Sequential(torch.nn.Dropout(), torch.nn.Linear(4 + 2, 1))
+            self.calls = 0
+
+        def forward(self, obs, state=None, *, action=None):
+            self.calls += 1
+            h = self.core(obs, state)
+            return (None if action is None else self.head(with_action(h, action))), h
+
+    torch.manual_seed(7)
+    decoder = Decoder()
+
+    def net(dim, out, *, cond):
+        return decoder if cond == 2 else ActionSum(dim, out, cond=cond)
+
     buf = replay(pendulum())
-    p = policy.BCQPolicy(
-        3, 1, net=ActionSum, latent_dim=2, forward_sampled_times=4, num_sampled_action=4
-    )
+    p = policy.BCQPolicy(3, 1, net=net, latent_dim=2, forward_sampled_times=4, num_sampled_action=4)
+    x = torch.from_numpy(buf[:3].obs)
+    h = decoder.core(x[1:2], decoder.core(x[:1]))
     past = torch.tensor([[-0.25]])  # Recorded actions are .25 and -.5.
     torch.manual_seed(7)
-    step = p(buf[[2]], state=(torch.zeros(1, 2), past, past))
+    step = p(buf[[2]], state=(h, past, past))
+    assert decoder.calls == 1
     expected = past.numpy() + step.act
-    decoder, actor, critic = step.state
-    np.testing.assert_array_equal(decoder, np.zeros((1, 2)))
+    memory, actor, critic = step.state
+    torch.testing.assert_close(torch.from_numpy(memory), decoder.core(x[2:], h))
     np.testing.assert_array_equal(actor, expected)
     np.testing.assert_array_equal(critic, expected)
-    # The target critics see the same candidates after unrolling both real steps.
+    # Replaying the prefix must not draw extra dropout masks in the latent head.
     ret, _ = p.compute_nstep_return(buf.sample(history_len=2)[[1]], buf)
     torch.manual_seed(7)
     torch.testing.assert_close(p.target_q(ret.obs_next, None), torch.from_numpy(expected[:, 0]))
+
+    before = decoder.core.weight_hh.detach().clone()
+    p.update(None, buf, history_len=2)
+    assert not torch.equal(decoder.core.weight_hh, before)
 
 
 @pytest.mark.parametrize("entropy", [0.1, 0.8])

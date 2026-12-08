@@ -477,7 +477,7 @@ class GAILPolicy(PPOPolicy):
 
     def score(self, batch: Batch | Columns, x: Input) -> Tensor:
         a = self._disc_action(features(batch["act"], self.device))
-        scores, _ = _forward(self.disc_net, x, action=a, encode_past_action=self._disc_action)
+        scores, _ = _forward(self.disc_net, x, action=a, history_action=self._disc_action)
         return scores.flatten()
 
     def prepare(self, batch: Columns, x: tuple[Input, State]) -> dict[str, float]:

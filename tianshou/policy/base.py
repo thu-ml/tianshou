@@ -107,9 +107,9 @@ def _forward(
     state: State = None,
     *,
     action: Tensor | None = None,
-    encode_past_action: Callable[[Tensor], Tensor] | None = None,
+    history_action: Callable[[Tensor], Tensor] | None = lambda a: a,
 ) -> tuple[Any, State]:
-    """Unroll recorded steps before evaluating the current observation and optional action."""
+    """Replay recorded actions by default. With history_action=None, condition only the last step."""
     kwargs = {} if action is None else {"action": action}
     if not isinstance(obs, History):
         y, h = net(obs, state, **kwargs)
@@ -132,10 +132,10 @@ def _forward(
         return net(obs, state, **kwargs)
     for rows, x, a in load()[0]:
         before = select(state, rows)
-        if action is None:
+        if action is None or history_action is None:
             _, h = net(x, before)
         else:
-            _, h = net(x, before, action=a if encode_past_action is None else encode_past_action(a))
+            _, h = net(x, before, action=history_action(a))
         if state is None:
             state = tree_map(lambda t: t.new_zeros(batch_size(obs), *t.shape[1:]), h)
         state = tree_map(lambda t, v, i=rows: t.index_copy(0, i, v), state, h)
