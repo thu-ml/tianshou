@@ -5,6 +5,7 @@ import pytest
 import torch
 from torch import nn
 
+from examples.goals import GoalNet
 from examples.recurrent import Recurrent
 from tianshou.policy import DQNPolicy, gae
 from tianshou.utils.net import IntrinsicCuriosityModule
@@ -50,16 +51,17 @@ def test_her_stops_intrinsic_rewards_without_changing_samples():
         hit = (path.obs_next["achieved_goal"] == path.obs["desired_goal"]).all(-1)
         return hit.astype(float), hit.astype(np.int64)
 
-    icm = IntrinsicCuriosityModule(5, 4, reward_scale=0.25)
+    encoder = nn.Linear(5, 1)
+    icm = IntrinsicCuriosityModule(GoalNet(encoder), 1, 4, reward_scale=0.25)
     model = Recurrent(nn.GRU(5, 4), nn.Linear(4, 4))
     with torch.no_grad():
         for param in (*icm.parameters(), *model.head.parameters()):
             param.zero_()
-        list(icm.predictor.parameters())[-1].fill_(2)
+        encoder.weight[0, -1] = 2
     pytest.raises(ValueError, DQNPolicy, model, her=reward, her_ratio=1.5)
-    p = DQNPolicy(model, her=reward, her_ratio=1, icm=icm, estimation_step=3)
-    # Bonus = 0.25 * 2^2. The TD target is 1 + 1 and Q starts at zero.
-    assert p.learn(batch, buffer=buf)["loss"] == pytest.approx(4)
+    p = DQNPolicy(GoalNet(model), her=reward, her_ratio=1, icm=icm, estimation_step=3)
+    # Bonus = 0.25 * (2 * new goal)^2. Q starts at zero and the reward is 1.
+    assert p.learn(batch, buffer=buf)["loss"] == pytest.approx((2 * 2**2 + 3 * 5**2) / 5)
     for data in (batch, buf[:]):
         np.testing.assert_array_equal(data.rew, rows.rew)
         assert not data.obs["desired_goal"].any() and not data.obs_next["desired_goal"].any()

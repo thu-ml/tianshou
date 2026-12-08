@@ -85,16 +85,15 @@ def select[T](tree: T, rows: Tensor) -> T:
     return cast(T, tree_map(lambda x: x.index_select(0, rows), tree))
 
 
-def split_history(values: Obs, sizes: Array) -> list[tuple[Tensor, Obs]]:
+def split_history(obs: Obs, act: Tensor, sizes: Array) -> list[tuple[Tensor, Obs, Tensor]]:
     ends = sizes.cumsum()
     steps = []
-    device = tree_leaves(values)[0].device
     for offset in range(sizes.max(), 0, -1):
         rows = np.flatnonzero(sizes >= offset)
         ids = ends[rows] - offset
-        rows = torch.as_tensor(rows, device=device)
-        ids = torch.as_tensor(ids, device=device)
-        steps.append((rows, select(values, ids)))
+        rows = torch.as_tensor(rows, device=act.device)
+        ids = torch.as_tensor(ids, device=act.device)
+        steps.append((rows, select(obs, ids), act.index_select(0, ids)))
     return steps
 
 
@@ -103,8 +102,15 @@ _stateful: WeakKeyDictionary[nn.Module, bool] = WeakKeyDictionary()
 
 
 def _forward(
-    net: nn.Module, obs: Input, state: State = None, **kwargs: Tensor
+    net: nn.Module,
+    obs: Input,
+    state: State = None,
+    *,
+    action: Tensor | None = None,
+    encode_past_action: Callable[[Tensor], Tensor] | None = None,
 ) -> tuple[Any, State]:
+    """Unroll recorded steps before evaluating the current observation and optional action."""
+    kwargs = {} if action is None else {"action": action}
     if not isinstance(obs, History):
         y, h = net(obs, state, **kwargs)
         if type(net) not in (MLP, Atari):
@@ -124,8 +130,12 @@ def _forward(
         _stateful[net] = h is not None
     if not _stateful[net]:
         return net(obs, state, **kwargs)
-    for rows, x in load()[0]:
-        _, h = net(x, select(state, rows), **select(kwargs, rows))
+    for rows, x, a in load()[0]:
+        before = select(state, rows)
+        if action is None:
+            _, h = net(x, before)
+        else:
+            _, h = net(x, before, action=a if encode_past_action is None else encode_past_action(a))
         if state is None:
             state = tree_map(lambda t: t.new_zeros(batch_size(obs), *t.shape[1:]), h)
         state = tree_map(lambda t, v, i=rows: t.index_copy(0, i, v), state, h)
@@ -182,7 +192,7 @@ class BasePolicy(nn.Module):
             return current, as_state(state, device)
 
         @cache
-        def load() -> tuple[list[tuple[Tensor, Obs]], State]:
+        def load() -> tuple[list[tuple[Tensor, Obs, Tensor]], State]:
             if buffer is None:
                 raise ValueError("a sampled history requires its replay buffer")
             path = buffer.history(batch["buffer_indices"], length)
@@ -202,10 +212,11 @@ class BasePolicy(nn.Module):
             if not len(ids):
                 return [], before
             sizes = valid.sum(axis=1)
-            obs = buffer.read(ids, ("obs",))["obs"]
+            past = buffer.read(ids, ("obs", "act"))
             if goal is not None:
-                obs["desired_goal"] = np.repeat(goal, sizes, 0)
-            return split_history(features(obs, device), sizes), before
+                past.obs["desired_goal"] = np.repeat(goal, sizes, 0)
+            x, a = features(past.obs, device), features(past.act, device)
+            return split_history(x, a, sizes), before
 
         return History(current, load), load()[1] if state is not None else None
 

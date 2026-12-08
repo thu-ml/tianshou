@@ -10,7 +10,7 @@ from torch.optim import Adam
 
 from ..._types import Columns, OptimizerFactory, State
 from ...data import Batch
-from .common import _mlp, features, optimize, vector
+from .common import _mlp, features, optimize
 
 
 class _AtariEncoder(nn.Sequential):
@@ -98,11 +98,13 @@ class QuantileHead(nn.Module):
 
 
 class IntrinsicCuriosityModule(nn.Module):
+    """Curiosity for discrete actions. feature_net(obs) returns a [B, feature_dim] tensor."""
+
     def __init__(
         self,
-        obs_dim: int,
+        feature_net: nn.Module,
+        feature_dim: int,
         action_dim: int,
-        feature_dim: int = 16,
         *,
         reward_scale: float = 0.1,
         forward_loss_weight: float = 0.2,
@@ -112,7 +114,7 @@ class IntrinsicCuriosityModule(nn.Module):
         if not (0 <= reward_scale < math.inf and 0 <= forward_loss_weight <= 1):
             raise ValueError("invalid intrinsic reward or loss weight")
         self.reward_scale, self.forward_loss_weight = reward_scale, forward_loss_weight
-        self.encoder = _mlp(obs_dim, feature_dim)
+        self.encoder = feature_net
         self.inverse = _mlp(feature_dim * 2, action_dim)
         self.predictor = _mlp(feature_dim + action_dim, feature_dim)
         self.action_dim = action_dim
@@ -120,8 +122,8 @@ class IntrinsicCuriosityModule(nn.Module):
 
     def augment(self, batch: Batch | Columns) -> float:
         device = next(self.parameters()).device
-        x = self.encoder(vector(features(batch["obs"], device)))
-        y = self.encoder(vector(features(batch["obs_next"], device)))
+        x = self.encoder(features(batch["obs"], device))
+        y = self.encoder(features(batch["obs_next"], device))
         a = torch.as_tensor(batch["act"], device=device).long()
         logits = self.inverse(torch.cat([x, y], -1))
         pred = self.predictor(torch.cat([x, F.one_hot(a, self.action_dim).float()], -1))

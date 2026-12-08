@@ -22,7 +22,7 @@ The [use cases](#use-cases) give each user goal a stable number. Use the checkbo
 - [ ] **09** Run custom Python environments in parallel with `SubprocVectorEnv` and see the cause of worker errors.
 - [ ] **10** Collect at least the requested steps or episodes across calls. Inspect actual counts, episode lengths and returns. Saving transitions must leave the counting rule unchanged.
 - [ ] **11** Optionally prefill replay with random legal actions before off-policy learning to avoid repeatedly sampling the first few transitions. Skip this with sufficient data.
-- [ ] **12** Use nested dictionary observations and recover the original values of regular, copyable `info` fields, including strings, tuples, records and mutable objects.
+- [ ] **12** Use numeric observations nested in dictionaries or tuples and recover the original values of regular, copyable `info` fields, including strings, tuples, records and mutable objects.
 - [ ] **13** Change the legal discrete actions at every step. Apply the right mask to random choices, exploration, greedy selection and target estimates.
 - [ ] **14** Train in bounded continuous action spaces. Store actions and compute log probabilities in normalized coordinates. Send actions scaled to the environment bounds.
 - [ ] **15** Distinguish true termination from time limits under automatic reset. Use the actual final observation and information for learning.
@@ -38,9 +38,9 @@ The [use cases](#use-cases) give each user goal a stable number. Use the checkbo
 ### Swapping networks and devices
 
 - [ ] **21** Start with a three-layer MLP for vectors and an Atari CNN for images.
-- [ ] **22** Use a custom PyTorch model, including multiple prediction heads. Check its outputs independently of a policy.
+- [ ] **22** Choose and encode observation fields in a custom PyTorch model, with one or more prediction heads. Check its outputs independently of a policy.
 - [ ] **23** Use separate actor and critic networks or share an encoder.
-- [ ] **24** Swap only the network in a training script. Keep policy, collection, sampling and training calls and arguments fixed across feedforward, GRU and LSTM models. Collection carries recurrent state across steps. Training defaults to `history_len=1`. Request a longer window when sampling for gradients through earlier observations.
+- [ ] **24** Swap only the network in a training script. Keep policy, collection, sampling and training calls and arguments fixed across feedforward, GRU and LSTM models. Collection carries recurrent state across steps. Training defaults to `history_len=1`. Request a longer window when sampling for gradients through earlier steps. A critic can use the executed actions in that window.
 - [ ] **25** Move a model between CPU and GPU and continue inference and learning. Preserve image, category and metadata semantics.
 
 ### Choosing and extending algorithms
@@ -56,7 +56,7 @@ The [use cases](#use-cases) give each user goal a stable number. Use the checkbo
 - [ ] **34** Compare BCQ, CQL and TD3+BC on offline continuous-action data. Vary candidate counts, perturbation, conservative penalty and imitation trade-off.
 - [ ] **35** Compare Discrete BCQ, Discrete CQL and Discrete CRR on offline discrete-action data. Use quantile regression for Discrete CQL and control its conservative weight.
 - [ ] **36** Use HER to learn from achieved goals in unsuccessful episodes. Preserve the original trajectory.
-- [ ] **37** Add an ICM exploration bonus alone or with HER. Reusing a batch must never accumulate bonuses on top of earlier bonuses.
+- [ ] **37** Choose an observation encoder for ICM and add its exploration bonus alone or with HER. Reusing a batch must never accumulate bonuses on top of earlier bonuses.
 - [ ] **38** Add a TD loss or policy-gradient objective while reusing n-step, GAE or priority updates in the same family. Keep collection and scheduling unchanged.
 
 ### Multiple agents and models
@@ -89,7 +89,7 @@ The [use cases](#use-cases) give each user goal a stable number. Use the checkbo
 | Cases | Requirement | Minimum check | Specification |
 | --- | --- | --- | --- |
 | 08, 09 | Use one collector for EnvPool and Python `SubprocVectorEnv`. | Check full Python batches and full or reordered partial EnvPool results. Pair actions and results per environment. Surface worker exceptions and stop collection after close. | [Environments](README.md#2-environments-collection-and-batches) |
-| 12 | Preserve nested observations and regular, copyable metadata. | `batch[rows]` must align strings, structured records and objects with `batch.obs` and `batch.buffer_indices`. Iteration yields `len(batch)` rows in order. `batch.keys()` gives column names. Construct two rows from lists and merge columns with `batch.update(batch=y)`. An integer selects one row and removes the batch axis. A one-element list or slice keeps it. Check repeated indices and empty masks. Mutate a nested input after `Batch(data, copy=True)` and check that the copy stays unchanged. Reuse environment buffers without corrupting history. Convert only numerical inputs required by the model. | [Batches](README.md#2-environments-collection-and-batches) · [Inputs](README.md#4-networks-actions-and-memory) |
+| 12 | Preserve nested observations and regular, copyable metadata. | `batch[rows]` must align strings, structured records and objects with `batch.obs` and `batch.buffer_indices`. Iteration yields `len(batch)` rows in order. `batch.keys()` gives column names. Construct two rows from lists and merge columns with `batch.update(batch=y)`. An integer selects one row and removes the batch axis. A one-element list or slice keeps it. Check repeated indices and empty masks. Mutate a nested input after `Batch(data, copy=True)` and check that the copy stays unchanged. Reuse environment buffers without corrupting history. Convert every observation leaf to a tensor and keep diagnostics in `info` on the host. | [Batches](README.md#2-environments-collection-and-batches) · [Inputs](README.md#4-networks-actions-and-memory) |
 | 15 | Distinguish termination, external time limits and reset. | Switch each flag between booleans and integer `0/1`. Episode counts, hidden state resets, n-step targets and GAE must stay the same. Use different current and final masks. A true termination needs no final value. A time limit uses the real final observation. If a target needs a next action and none is legal, report the error. | [Counterexample](README.md#2-environments-collection-and-batches) · [Boundaries](README.md#returns-and-advantages) |
 
 ### Replay and multi-step learning
@@ -114,7 +114,7 @@ The [use cases](#use-cases) give each user goal a stable number. Use the checkbo
 | Cases | Requirement | Minimum check | Specification |
 | --- | --- | --- | --- |
 | 05, 21, 22, 23 | Start with an MLP or Atari CNN, then substitute a custom model. | Run the model independently. Support separate or shared actor/critic encoders. Interpret multiple predictions separately from memory. | [Networks](README.md#4-networks-actions-and-memory) |
-| 05, 20, 24 | Swap the model while retaining every other call. | For each of the 25 algorithms, omitting `history_len` must match setting it to 1. Support networks that accept one observation at a time. Check state and reset per stream. With an explicit longer window, check gradients through earlier inputs of the same episode. | [State and gradients](README.md#4-networks-actions-and-memory) |
+| 05, 20, 24 | Swap the model while retaining every other call. | For each of the 25 algorithms, omitting `history_len` must match setting it to 1. Support networks that accept one observation at a time. Check state and reset per stream. With an explicit longer window, check gradients through earlier inputs of the same episode. Unroll an action-dependent critic on recorded actions and vary the final candidate. Check both the current Q and the n-step bootstrap against a serial calculation. | [State and gradients](README.md#4-networks-actions-and-memory) |
 | 25 | Infer, learn and change device with the same model. | Preserve category IDs, including multidimensional byte arrays. Normalize byte images once in the image encoder. Keep model parameters, running statistics and optimizer state usable after migration. | [Devices](README.md#4-networks-actions-and-memory) |
 | 13, 14 | Choose legal discrete and bounded continuous actions. | Respect masks in random, exploratory and greedy decisions. Even a very negative sole legal score must win. Check the log density after squashing and the action sent after scaling to the environment bounds. Equivalent floating-point lists and `float32` or `float64` action arrays must produce matching losses and gradients without altering replay. | [Actions](README.md#4-networks-actions-and-memory) |
 
@@ -128,7 +128,7 @@ The [use cases](#use-cases) give each user goal a stable number. Use the checkbo
 | 29 | Compare policy gradients under a common collection loop. | Use episodic returns, advantages with a baseline, clipping or trust regions, preserving the required behavior data. Vary the PPO clip and advantage normalization. Optionally recompute GAE between epochs. Keep the original action log probabilities and value clipping reference fixed. | [Policy gradients](algorithms.md#policy-gradients) |
 | 30 | Compare deterministic and stochastic policies and vary the number of critics. | Check targets, policy gradients, entropy and critic aggregation for the chosen algorithm. Exercise both directions of temperature adaptation and check the configured update schedule. | [Actor-critic](algorithms.md#off-policy-actor-critic) |
 | 38 | Add a loss or value estimate. | Reuse family-specific n-step, GAE and priority handling. Changing a target formula with the same inputs requires no recollection or replay format change. | [Updates](README.md#5-policy-updates) |
-| 36, 37 | Use HER, ICM or both on a trajectory. | Relabel goals, rewards and terminations together. With boolean flags in replay, switching the HER callback to equivalent integer flags must leave n-step targets unchanged. Add bonuses on surviving steps only, once per use of the original data. | [Returns](README.md#returns-and-advantages) |
+| 36, 37 | Use HER, ICM or both on a trajectory. | Relabel goals, rewards and terminations together. With boolean flags in replay, switching the HER callback to equivalent integer flags must leave n-step targets unchanged. Give the ICM encoder the relabelled observations. Add bonuses on surviving steps only, once per use of the original data. | [Returns](README.md#returns-and-advantages) |
 
 ### Agents and dynamics
 

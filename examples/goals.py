@@ -1,5 +1,7 @@
 """Relabel a failed walk with HER and add an intrinsic curiosity reward."""
 
+from typing import Any
+
 import numpy as np
 import torch
 from numpy.typing import NDArray
@@ -7,6 +9,18 @@ from numpy.typing import NDArray
 from tianshou.data import Batch, ReplayBuffer
 from tianshou.policy import DQNPolicy
 from tianshou.utils.net import MLP, IntrinsicCuriosityModule
+
+
+class GoalNet(torch.nn.Module):
+    """For this walk, the observation already contains the achieved goal."""
+
+    def __init__(self, net: torch.nn.Module) -> None:
+        super().__init__()
+        self.net = net
+
+    def forward(self, obs: dict[str, torch.Tensor], *args: Any, **kwargs: Any) -> Any:
+        x = torch.cat((obs["observation"], obs["desired_goal"]), -1)
+        return self.net(x.float(), *args, **kwargs)
 
 
 def reward(batch: Batch) -> tuple[NDArray[np.float32], NDArray[np.bool_]]:
@@ -35,6 +49,8 @@ if __name__ == "__main__":
     buffer.add(data)
 
     # Accumulate up to three rewards, stopping early if the new goal is reached.
-    policy = DQNPolicy(MLP(2, 2), estimation_step=3, her=reward, icm=IntrinsicCuriosityModule(2, 2))
+    model = GoalNet(MLP(2, 2))
+    icm = IntrinsicCuriosityModule(GoalNet(torch.nn.Linear(2, 16)), 16, 2)
+    policy = DQNPolicy(model, estimation_step=3, her=reward, icm=icm)
     print(policy.update(None, buffer))
     print("Original rewards", buffer.sample().rew)

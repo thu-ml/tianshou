@@ -18,7 +18,7 @@ type State = Tree[Tensor | None]
 
 class History(NamedTuple):
     obs: Obs
-    load: Callable[[], tuple[list[tuple[Tensor, Obs]], State]]
+    load: Callable[[], tuple[list[tuple[Tensor, Obs, Tensor]], State]]
 
 
 type Input = Obs | History

@@ -6,7 +6,7 @@ import torch
 
 from tianshou.policy import GAILPolicy, NPGPolicy, PGPolicy, PPOPolicy, TRPOPolicy
 
-from .helpers import constant, lake, pendulum, replay, transitions
+from .helpers import ActionSum, constant, lake, pendulum, replay, transitions
 
 
 def test_pg_uses_previous_return_moments():
@@ -102,10 +102,10 @@ def test_gail_expert_and_policy_rewards(continuous):
     rows.act = rows.act.tolist()
     dim = rows.obs.shape[1]
     weights = [-2] if continuous else [0, 1, -1, 0]
-    disc = constant(0, dim=dim, cond=len(weights))
+    disc = ActionSum(cond=len(weights))
     with torch.no_grad():
-        disc.get_parameter("0.weight")[0, dim:] = torch.tensor(weights)
-    buf, expert = replay(rows[:1]), replay(rows[1:2])
+        disc.weight[:, 0] = torch.tensor(weights)
+    buf, expert = replay(rows[:2]), replay(rows[1:2])
     actor = constant(*([0] * (2 if continuous else 4)), dim=dim)
     p = GAILPolicy(
         actor,
@@ -119,9 +119,9 @@ def test_gail_expert_and_policy_rewards(continuous):
         vf_coef=0,
         optim=partial(torch.optim.SGD, lr=0),
     )
-    metrics = p.update(None, buf)
-    # Expert score is 1. At fixed discriminator weights the policy reward is softplus(score).
-    reward = np.logaddexp(0, -0.5 if continuous else -1)
+    metrics = p.learn(buf.sample(history_len=2)[[1]], buffer=buf)
+    # Expert score is 1. Add the policy's preceding action score (-.5 or -1).
+    reward = np.logaddexp(0, 0.5 if continuous else 0)
     assert metrics["discriminator"] == pytest.approx(np.logaddexp(0, -1) + reward)
     assert metrics["policy"] == pytest.approx(-reward)
-    assert buf[0].rew == rows.rew[0]
+    assert buf[1].rew == rows.rew[1]

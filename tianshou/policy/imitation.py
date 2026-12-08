@@ -206,6 +206,10 @@ class BCQPolicy(_ActorCritic):
         self.decoder = net(obs_dim, act_dim, cond=self.latent)
         self.vae_optim = optim(nn.ModuleList([self.encoder, self.decoder]).parameters())
 
+    def _zero_latent(self, a: Tensor) -> Tensor:
+        # Replay has no latent draws. Advance decoder memory with z = 0 in both paths.
+        return torch.zeros(len(a), self.latent, device=a.device)
+
     def perturb(
         self,
         actor: nn.Module,
@@ -218,17 +222,24 @@ class BCQPolicy(_ActorCritic):
         z = torch.randn(*shape, self.latent, device=self.device).clamp(
             -self.latent_clip, self.latent_clip
         )
-        raw, d = _forward(self.decoder, x, d, action=z)
+        raw, d = _forward(self.decoder, x, d, action=z, encode_past_action=self._zero_latent)
         a = raw.tanh().detach()
         delta, h = _forward(actor, x, h, action=a)
         return (a + self.phi * delta.tanh()).clamp(-1, 1), d, h
 
     def act(self, obs: Input, state: State, valid: Tensor | None) -> tuple[Tensor, State]:
-        d, h, critic = split_state(state, 3)
-        a, d, h = self.perturb(self.actor, obs, self.forward_sampled_times, d, h)
-        scores, critic = _forward(self.critics[0], obs, critic, action=a)
-        best = scores.squeeze(-1).argmax(-1)
-        return index(a, best), states(d, h, critic)
+        d0, h0, c0 = split_state(state, 3)
+        a, d, h = self.perturb(self.actor, obs, self.forward_sampled_times, d0, h0)
+        scores, c = _forward(self.critics[0], obs, c0, action=a)
+        chosen = index(a, scores.squeeze(-1).argmax(-1))
+        # Commit one step from the original memories, independent of the other candidates.
+        if d is not None:
+            _, d = _forward(self.decoder, obs, d0, action=self._zero_latent(chosen))
+        if h is not None:
+            _, h = _forward(self.actor, obs, h0, action=chosen)
+        if c is not None:
+            _, c = _forward(self.critics[0], obs, c0, action=chosen)
+        return chosen, states(d, h, c)
 
     def target_q(self, y: Input, valid: Tensor | None) -> Tensor:
         assert self.actor_old is not None
@@ -249,7 +260,8 @@ class BCQPolicy(_ActorCritic):
         log_std = log_std.clamp(-4, 4)
         z = mu + log_std.exp() * torch.randn_like(mu)
         kl = (mu.square() + (2 * log_std).exp() - 1 - 2 * log_std).mean(-1) / 2
-        mse = (_forward(self.decoder, x, action=z)[0].tanh() - a).square().mean(-1)
+        raw, _ = _forward(self.decoder, x, action=z, encode_past_action=self._zero_latent)
+        mse = (raw.tanh() - a).square().mean(-1)
         vae = optimize(self.vae_optim, weighted(mse + self.kl_weight * kl, batch.get("weight")))
         metrics, error = super().optimize_batch(batch, x, returns)
         return dict(metrics, vae=vae), error

@@ -2,7 +2,7 @@
 
 from torch import Tensor, nn
 
-from tianshou.utils.net.common import vector, with_action
+from tianshou.utils.net.common import with_action
 
 type State = Tensor | tuple[Tensor, Tensor] | None
 
@@ -30,12 +30,12 @@ class Recurrent(nn.Module):
 
     def forward(
         self,
-        obs: Tensor | dict[str, Tensor],
+        obs: Tensor,
         state: State = None,
         *,
         action: Tensor | None = None,
     ) -> tuple[Tensor | tuple[Tensor, Tensor], State]:
-        y, h = self.core(vector(obs).unsqueeze(self.time_dim), transpose_state(state))
+        y, h = self.core(obs.float().unsqueeze(self.time_dim), transpose_state(state))
         x = with_action(y.squeeze(self.time_dim), action)
         output = self.head(x) if self.critic is None else (self.head(x), self.critic(x))
         return output, transpose_state(h)

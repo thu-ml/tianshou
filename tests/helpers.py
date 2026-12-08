@@ -58,3 +58,16 @@ def constant(*values, dim=1, cond=0):
         weight.zero_()
         bias.copy_(torch.tensor(values))
     return model
+
+
+class ActionSum(torch.nn.Module):
+    """Score each action using the sum of actions up to this step."""
+
+    def __init__(self, _obs_dim=1, output_dim=1, *, cond=1):
+        super().__init__()
+        self.weight = torch.nn.Parameter(torch.ones(cond, output_dim))
+
+    def forward(self, obs, state=None, *, action):
+        if state is not None:
+            action = action + (state[:, None] if action.ndim == 3 else state)
+        return action @ self.weight, action

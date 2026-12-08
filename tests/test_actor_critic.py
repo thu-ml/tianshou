@@ -9,7 +9,7 @@ from tianshou import policy
 from tianshou.data import Batch
 from tianshou.utils.net import MLP
 
-from .helpers import constant, pendulum, replay, transitions
+from .helpers import ActionSum, constant, pendulum, replay, transitions
 
 
 def critic(value, slope=0):
@@ -33,6 +33,20 @@ def test_ddpg_target_and_action_gradient():
     error = 2 + 2 * rows.act[:, 0] - (rows.rew + 0.5 * 2.5)
     assert p.update(None, replay(rows))["critic"] == pytest.approx((error**2).mean())
     torch.testing.assert_close(actor.get_parameter("0.bias").grad, torch.tensor([-2.0]))
+
+
+@pytest.mark.parametrize("terminal", [True, False])
+def test_recurrent_critic_uses_executed_actions(terminal):
+    rows = transitions([[-1.0], [1.0], [0.25]], [0, 0, 0], [0, terminal, 0])
+    buf = replay(Batch(rows, stream=[0, 0, 0], truncated=[0, 0, 1]))
+    actor = constant(np.arctanh(0.5))
+    p = policy.DDPGPolicy(actor, [ActionSum()], gamma=0.5, estimation_step=2)
+    stats = p.learn(buf.sample(history_len=2)[[1]], buffer=buf)
+    # Q = -1 + 1. At the time limit, bootstrap with Q = -1 + 1 + .25 + .5.
+    target = 0 if terminal else 0.5**2 * 0.75
+    assert stats["critic"] == pytest.approx(target**2)
+    assert stats["actor"] == pytest.approx(0.5)  # -(-1 + .5)
+    torch.testing.assert_close(actor.get_parameter("0.bias").grad, torch.tensor([-0.75]))
 
 
 @pytest.mark.parametrize(("noise", "targets"), [(0, [2.9]), (100, [2.65, 3.0])])
@@ -154,6 +168,25 @@ def test_bcq_perturbs_and_ranks_decoded_candidates():
     target = rows.rew + 0.99 * (0.75 * (2 + best) + 0.25 * 6)
     loss = ((rows.act.ravel() - target) ** 2 + target**2).mean() / 2
     assert p.update(None, replay(rows))["critic"] == pytest.approx(loss)
+
+
+def test_bcq_replays_chosen_actions_without_past_latent_draws():
+    buf = replay(pendulum())
+    p = policy.BCQPolicy(
+        3, 1, net=ActionSum, latent_dim=2, forward_sampled_times=4, num_sampled_action=4
+    )
+    past = torch.tensor([[-0.25]])  # Recorded actions are .25 and -.5.
+    torch.manual_seed(7)
+    step = p(buf[[2]], state=(torch.zeros(1, 2), past, past))
+    expected = past.numpy() + step.act
+    decoder, actor, critic = step.state
+    np.testing.assert_array_equal(decoder, np.zeros((1, 2)))
+    np.testing.assert_array_equal(actor, expected)
+    np.testing.assert_array_equal(critic, expected)
+    # The target critics see the same candidates after unrolling both real steps.
+    ret, _ = p.compute_nstep_return(buf.sample(history_len=2)[[1]], buf)
+    torch.manual_seed(7)
+    torch.testing.assert_close(p.target_q(ret.obs_next, None), torch.from_numpy(expected[:, 0]))
 
 
 @pytest.mark.parametrize("entropy", [0.1, 0.8])

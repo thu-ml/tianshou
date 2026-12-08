@@ -472,11 +472,13 @@ class GAILPolicy(PPOPolicy):
         )
         self.disc_optim = optim(disc_net.parameters())
 
+    def _disc_action(self, a: Tensor) -> Tensor:
+        return a if self.continuous else F.one_hot(a.long(), self.actions).float()
+
     def score(self, batch: Batch | Columns, x: Input) -> Tensor:
-        a = features(batch["act"], self.device)
-        if not self.continuous:
-            a = F.one_hot(a.long(), self.actions).float()
-        return _forward(self.disc_net, x, action=a)[0].flatten()
+        a = self._disc_action(features(batch["act"], self.device))
+        scores, _ = _forward(self.disc_net, x, action=a, encode_past_action=self._disc_action)
+        return scores.flatten()
 
     def prepare(self, batch: Columns, x: tuple[Input, State]) -> dict[str, float]:
         expert = self.expert_buffer.sample(len(batch["act"]), history_len=batch.get("history_len"))

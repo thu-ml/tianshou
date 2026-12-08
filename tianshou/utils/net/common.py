@@ -22,6 +22,7 @@ def features(
 
 
 def features(x: Any, device: torch.device | str | None = None) -> Obs:
+    """Convert numeric leaves on the policy device, preserving the observation structure."""
     if isinstance(x, (dict, tuple)):
         return tree_map(lambda a: features(a, device), x)
     x = torch.as_tensor(x, device=device)
@@ -36,12 +37,6 @@ def optimize(optimizer: Optimizer, loss: Tensor, max_grad_norm: float | None = N
         nn.utils.clip_grad_norm_(params, max_grad_norm)
     optimizer.step()
     return loss.detach().item()
-
-
-def vector(obs: Tensor | dict[str, Tensor]) -> Tensor:
-    if isinstance(obs, dict):
-        obs = torch.cat((obs["observation"], obs["desired_goal"]), -1)
-    return obs.float()
 
 
 def with_action(x: Tensor, action: Tensor | None) -> Tensor:
@@ -66,6 +61,8 @@ def _mlp(
 
 
 class MLP(nn.Sequential):
+    """Feedforward network for a batch of vectors and optional actions."""
+
     def __init__(
         self,
         input_dim: int,
@@ -82,9 +79,9 @@ class MLP(nn.Sequential):
 
     def forward(
         self,
-        input: Tensor | dict[str, Tensor],
+        input: Tensor,
         state: State = None,
         *,
         action: Tensor | None = None,
     ) -> tuple[Tensor, None]:
-        return super().forward(with_action(vector(input), action)), None
+        return super().forward(with_action(input.float(), action)), None

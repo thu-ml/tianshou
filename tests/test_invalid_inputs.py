@@ -34,7 +34,9 @@ def test_invalid_heads_and_ensemble():
     pytest.raises(ValueError, p.FQFPolicy, QuantileHead(actor, 2, 2))
     pytest.raises(ValueError, QuantileHead, actor, 2, 2, num_fractions=0)
     pytest.raises(ValueError, NoisyLinear, 2, 2, noisy_std=float("nan"))
-    pytest.raises(ValueError, IntrinsicCuriosityModule, 2, 2, forward_loss_weight=1.5)
+    pytest.raises(
+        ValueError, IntrinsicCuriosityModule, torch.nn.Identity(), 2, 2, forward_loss_weight=1.5
+    )
 
 
 @pytest.mark.parametrize(
