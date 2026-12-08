@@ -38,6 +38,10 @@
 * `HERReplayBuffer` and `HERVectorReplayBuffer` created with `ignore_obs_next=True` now
   compute relabeled rewards for the new goal. They used the original goal, so the rewards
   of relabeled transitions never reflected the goals they were relabeled with.
+  These buffers now also keep the `achieved_goal` of `obs_next`, and use it for relabeled
+  goals and rewards. At the end of an episode and at the newest transition, they used the
+  transition's own achieved goal instead of its successor's, so for an episode `0 -> 1 -> 2`
+  the last transition was relabeled with goal `1` and rewarded for reaching it.
 * `BCQ` now perturbs the VAE's candidate next actions with the target perturbation model
   when computing critic targets, as in the paper. It used to bootstrap from the
   unperturbed VAE samples and never used `actor_perturbation_target`.
