@@ -544,6 +544,7 @@ def test_herreplaybuffer_relabeled_rewards_match_goals(
 
     ep_len = 6
     buf: HERReplayBuffer | HERVectorReplayBuffer
+    sub_buffers: list[Any]
     if vectorized:
         buf = HERVectorReplayBuffer(
             32,
@@ -553,7 +554,7 @@ def test_herreplaybuffer_relabeled_rewards_match_goals(
             future_k=8,
             ignore_obs_next=ignore_obs_next,
         )
-        sub_buffers = buf.buffers
+        sub_buffers = list(buf.buffers)
     else:
         buf = HERReplayBuffer(
             32,
@@ -583,12 +584,12 @@ def test_herreplaybuffer_relabeled_rewards_match_goals(
     np.random.seed(0)
     rewarded = 0.0
     for _ in range(20):
-        batch, _ = buf.sample(4)
+        sampled, _ = buf.sample(4)
         # every sampled episode is relabeled with a goal it achieves later on
-        assert np.all(batch.obs.desired_goal[:, 0] != 100.0)
-        expected_rew = compute_reward_fn(batch.obs_next.achieved_goal, batch.obs.desired_goal)
-        assert np.array_equal(batch.rew, expected_rew)
-        rewarded += batch.rew.sum()
+        assert np.all(sampled.obs.desired_goal[:, 0] != 100.0)
+        expected_rew = compute_reward_fn(sampled.obs_next.achieved_goal, sampled.obs.desired_goal)
+        assert np.array_equal(sampled.rew, expected_rew)
+        rewarded += sampled.rew.sum()
     # transitions whose next state reaches the relabeled goal must be rewarded
     assert rewarded > 0
 
