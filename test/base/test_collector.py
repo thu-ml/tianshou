@@ -29,7 +29,8 @@ from tianshou.data.collector import (
     StepHook,
 )
 from tianshou.data.types import ObsBatchProtocol, RolloutBatchProtocol
-from tianshou.env import DummyVectorEnv, SubprocVectorEnv
+from tianshou.env import BaseVectorEnv, DummyVectorEnv, SubprocVectorEnv
+from tianshou.env.worker import DummyEnvWorker
 
 try:
     import envpool
@@ -985,10 +986,10 @@ def test_async_collector_with_vector_env() -> None:
     assert np.array_equal(np.array([1, 10, 1, 1, 1, 1]), c2r.lens)
 
 
-class TensorStateCounterPolicy(Policy):
+class HiddenStateCounterPolicy(Policy):
     """Moves right and returns ``first_state`` first, then the incoming hidden state plus one."""
 
-    def __init__(self, first_state: torch.Tensor) -> None:
+    def __init__(self, first_state: torch.Tensor | np.ndarray | Batch) -> None:
         super().__init__(action_space=gym.spaces.Box(-1, 1, (1,)))
         self.first_state = first_state
 
@@ -998,35 +999,66 @@ class TensorStateCounterPolicy(Policy):
         state: dict | BatchProtocol | np.ndarray | torch.Tensor | None = None,
         **kwargs: Any,
     ) -> Batch:
+        act = np.ones(len(batch.obs))
         if state is None:
-            return Batch(act=np.ones(len(batch.obs)), state=self.first_state)
-        assert isinstance(state, torch.Tensor)
-        return Batch(act=np.ones(len(batch.obs)), state=state + 1)
+            return Batch(act=act, state=self.first_state)
+        if isinstance(state, Batch):
+            return Batch(act=act, state=Batch(hidden=state.hidden + 1))
+        assert isinstance(state, torch.Tensor | np.ndarray)
+        return Batch(act=act, state=state + 1)
+
+
+class WaitNumDummyEnvWorker(DummyEnvWorker):
+    """Returns only ``wait_num`` of the waiting envs. `DummyEnvWorker` returns all of them."""
+
+    @staticmethod
+    def wait(  # type: ignore
+        workers: list[DummyEnvWorker],
+        wait_num: int,
+        timeout: float | None = None,
+    ) -> list[DummyEnvWorker]:
+        return workers[:wait_num]
 
 
 @pytest.mark.parametrize("collector_class", [Collector, AsyncCollector])
+@pytest.mark.parametrize("wrap_in_batch", [False, True], ids=["plain", "in_batch"])
 @pytest.mark.parametrize(
-    "first_state",
-    [torch.ones(1, 1).expand(2, 1), torch.ones(2, 1, requires_grad=True)],
-    ids=["expanded", "requires_grad"],
+    "make_first_hidden",
+    [
+        lambda: torch.ones(1, 1).expand(2, 1),
+        lambda: torch.ones(2, 1, requires_grad=True),
+        lambda: np.broadcast_to(np.ones((1, 1)), (2, 1)),
+    ],
+    ids=["expanded", "requires_grad", "numpy_broadcast"],
 )
-def test_collector_resets_tensor_hidden_state_of_finished_envs(
-    collector_class: type[Collector], first_state: torch.Tensor
+def test_collector_resets_hidden_state_of_finished_envs(
+    collector_class: type[Collector],
+    wrap_in_batch: bool,
+    make_first_hidden: Callable[[], torch.Tensor | np.ndarray],
 ) -> None:
-    """Only finished envs start from a zero state, and the policy's tensor stays unchanged."""
-    env = DummyVectorEnv(
-        [lambda: MoveToRightEnv(size=1, sleep=0), lambda: MoveToRightEnv(size=5, sleep=0)]
-    )
-    buffer = VectorReplayBuffer(total_size=20, buffer_num=2)
-    collector = collector_class(TensorStateCounterPolicy(first_state), env, buffer)
+    """Only finished envs start from a zero state, and the policy's state stays unchanged."""
+    # The first env finishes after every step, the second after every 5 steps.
+    env_fns = [lambda: MoveToRightEnv(size=1, sleep=0), lambda: MoveToRightEnv(size=5, sleep=0)]
+    env: BaseVectorEnv
+    if collector_class is AsyncCollector:
+        # The envs return one at a time, so the collector keeps the state of the other env.
+        env = BaseVectorEnv(env_fns, WaitNumDummyEnvWorker, wait_num=1)
+    else:
+        env = DummyVectorEnv(env_fns)
+    first_hidden = make_first_hidden()
+    first_state = Batch(hidden=first_hidden) if wrap_in_batch else first_hidden
+    buffer = VectorReplayBuffer(total_size=100, buffer_num=2)
+    collector = collector_class(HiddenStateCounterPolicy(first_state), env, buffer)
     collector.reset()
-    collector.collect(n_step=6)
-    # The first env finishes after every step, so each step starts from a zero state.
-    # The second env doesn't finish. Each env has 10 slots in the buffer.
-    hidden_state = buffer.policy.hidden_state.flatten()
-    assert hidden_state[[0, 1, 2]].tolist() == [1, 1, 1]
-    assert hidden_state[[10, 11, 12]].tolist() == [1, 2, 3]
-    assert first_state.tolist() == [[1], [1]]
+    collector.collect(n_step=20)
+    for env_idx, episode_len in enumerate([1, 5]):
+        hidden_state = buffer.buffers[env_idx][:].policy.hidden_state
+        if wrap_in_batch:
+            hidden_state = hidden_state.hidden
+        states = hidden_state.flatten().tolist()
+        assert len(states) >= 2
+        assert states == [step % episode_len + 1 for step in range(len(states))]
+    assert first_hidden.tolist() == [[1], [1]]
 
 
 class StepHookAddFieldToBatch(StepHook):
