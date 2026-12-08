@@ -6,6 +6,7 @@ from typing import Any, Union, no_type_check
 import h5py
 import numpy as np
 import torch
+from numpy.typing import ArrayLike
 
 from tianshou.data.batch import Batch, _parse_value
 
@@ -32,6 +33,16 @@ def to_numpy(x: Any) -> Batch | np.ndarray:
         return to_numpy(_parse_value(x))
     # fallback
     return np.asanyarray(x)
+
+
+def _to_numba_array(x: ArrayLike | torch.Tensor) -> np.ndarray:
+    """Promote half precision for Numba's CPU kernels, preserving other array dtypes."""
+    array = to_numpy(x) if isinstance(x, torch.Tensor) else np.asarray(x)
+    return array.astype(np.float32) if array.dtype.type is np.float16 else array
+
+
+def _to_numba_scalar(x: float | np.float16) -> float | np.float32:
+    return np.float32(x) if isinstance(x, np.float16) else x
 
 
 @no_type_check

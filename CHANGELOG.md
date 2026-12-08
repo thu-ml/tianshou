@@ -1,3 +1,66 @@
+# Unreleased
+
+## Algorithms and training
+
+* `PrioritizedReplayBuffer` and `PrioritizedVectorReplayBuffer` now respect `sample_avail=True`
+  when stacking frames. Only transitions with a complete stack determine sampling
+  probabilities and importance weights, even after circular overwrites. Requesting a
+  positive batch size raises `ValueError` if no such transition is available.
+* N-step returns, generalized advantage estimation, Monte Carlo returns and `SegmentTree`
+  now accept `float16` inputs. These are promoted to `float32` before calling Numba.
+  N-step targets retain the model output's dtype and device. Prioritized replay also
+  promotes half-precision TD errors before exponentiation to avoid overflow.
+* `BranchingNet` passes flattened observations to its heads when `common_hidden_sizes`
+  is omitted or empty. It defaults to one branch and rejects nonpositive values of
+  `num_branches` and `action_per_branch` at construction.
+* `QRDQN`, `IQN`, `FQF` and `DiscreteCQL` skip bootstrapping when no next action is legal.
+  This also prevents NaN returns when all terminal quantiles are `-inf`.
+  `IQN` and `FQF` now prefer legal actions even when their scores tie the mask's fill value.
+* `Trainer.execute_epoch()` now returns the statistics of the epoch's last training
+  collection in `EpochStats.train_collect_stat`. It used to be `None` for online trainers.
+* `ReplayBuffer.add` and `ReplayBufferManager.add` now raise `ValueError` listing missing
+  fields. Update handlers that caught `AttributeError` or `AssertionError` for these errors.
+  Pass both `terminated` and `truncated`. The buffer derives `done` from them
+  ([#1219](https://github.com/thu-ml/tianshou/issues/1219)).
+* `PSRL` keeps the reward prior for state-action pairs without observed rewards, and the
+  posterior mean of the other pairs depends only on their observed rewards, as its
+  docstring says. Before, untried pairs' reward standard deviation dropped from 1 to
+  0.0035 after the first update (with `rew_mean_prior=0` and the default `epsilon`), and a
+  nonzero `rew_mean_prior` or `epsilon=0` could make it NaN, which made value iteration
+  loop forever. The reward prior and statistics are now float64, so float16 priors no
+  longer overflow, and integer priors work.
+* `PSRL` now squares rewards in `float64`. For buffers loaded via `ReplayBuffer.from_data`,
+  this prevents overflow for `float16` rewards of magnitude 256 or more, wraparound for
+  integer rewards and precision loss for large `float32` rewards.
+* `PSRL(add_done_loop=True)` adds the terminal self-loop only when an episode terminates.
+  Truncated episodes used to get it too, which added a self-transition and a zero reward
+  for every action at the state where the episode was cut off.
+* `BCQ` now perturbs the VAE's candidate next actions with the target perturbation model
+  when computing critic targets, as in the paper. It used to bootstrap from the
+  unperturbed VAE samples and never used `actor_perturbation_target`.
+* `Perturbation` now perturbs each candidate action with its own output when the
+  preprocess network returns a plain tensor (such as `MLP`). It used to take the first
+  row and apply that one perturbation to every candidate.
+* `BCQ`, `CQL` and `DiscreteCRR` now bootstrap critic targets through truncated transitions
+  and stop only at `terminated`, like the n-step targets of the online algorithms. They used
+  `done` and treated time limits as terminal states, e.g. at every episode end of Pendulum
+  datasets collected with `Collector`. Bootstrapping through a time limit needs the actual
+  final `obs_next` recorded in the dataset. When building a dataset by hand, store it for
+  truncated transitions: a transition added without `obs_next` to a buffer that has this key
+  gets a zero-filled observation, which is used as if it were real. Buffers created with
+  `ignore_obs_next=True` do not keep the final observation, so these targets, like that of
+  the newest unfinished transition, use only the reward. Next-state values that are not
+  bootstrapped are zeroed rather than multiplied by zero, so a non-finite value such as
+  `-inf` no longer turns the target into NaN.
+* `Algorithm.value_mask` negates `terminated` logically instead of bitwise. Numeric 0/1
+  flags, e.g. `uint8` or `float32` HDF5 datasets loaded with `ReplayBuffer.from_data`,
+  used to give integer masks such as 254 for terminal transitions or raise `TypeError`.
+
+## Documentation
+
+* The network API reference now matches the constructor signatures and explains how
+  `MLP`, `Net` and `BranchingNet` apply normalization and activation to hidden layers.
+
 # Release 2.1.0 (2026-12-03)
 
 ## Upgrading from 2.0.x

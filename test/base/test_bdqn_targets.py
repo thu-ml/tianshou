@@ -8,7 +8,13 @@ import torch
 from tianshou.algorithm import BDQN
 from tianshou.algorithm.modelfree.bdqn import BDQNPolicy
 from tianshou.algorithm.optim import AdamOptimizerFactory
-from tianshou.data import Batch, PrioritizedReplayBuffer, VectorReplayBuffer, to_torch_as
+from tianshou.data import (
+    Batch,
+    PrioritizedReplayBuffer,
+    ReplayBuffer,
+    VectorReplayBuffer,
+    to_torch_as,
+)
 from tianshou.utils.net.common import BranchingNet
 from tianshou.utils.torch_utils import policy_within_training_step
 
@@ -132,3 +138,52 @@ def test_bdqn_legal_action_at_mask_fill_value() -> None:
         mask=[[[0, 1], [0, 1]]],
     )
     np.testing.assert_array_equal(policy(Batch(obs=obs, info={})).act, [[1, 1]])
+
+
+def _two_step_buffer(ignore_obs_next: bool) -> ReplayBuffer:
+    buffer = ReplayBuffer(2, ignore_obs_next=ignore_obs_next)
+    # Row 0 has a stored successor with greedy next Q 6; row 1 is terminal.
+    for i, terminated in enumerate([False, True]):
+        buffer.add(
+            Batch(
+                obs=[[2 * i]],
+                obs_next=[[2]],
+                act=[0, 1],
+                rew=1.0,
+                terminated=terminated,
+                truncated=False,
+            )
+        )
+    return buffer
+
+
+def test_bdqn_targets_with_tensor_backed_buffer() -> None:
+    buffer = _two_step_buffer(ignore_obs_next=False)
+    batch = buffer[:]
+    batch.to_torch_()
+    buffer.set_batch(batch)
+    policy = _policy(_BranchingQ())
+    algorithm = BDQN(policy=policy, optim=AdamOptimizerFactory(), gamma=0.5)
+    batch, indices = buffer.sample(0)
+    returns = algorithm._preprocess_batch(batch, buffer, indices).returns
+    torch.testing.assert_close(returns[:, 0, 0], torch.tensor([4.0, 1.0]))
+    with policy_within_training_step(policy):
+        algorithm.update(buffer, sample_size=0)
+
+
+class _NoSuccessorBDQN(BDQN):
+    @staticmethod
+    def value_mask(buffer: ReplayBuffer, indices: np.ndarray) -> np.ndarray:
+        return np.zeros(len(indices), dtype=bool)
+
+
+@pytest.mark.parametrize("ignore_obs_next", [False, True])
+def test_bdqn_targets_respect_value_mask_override(ignore_obs_next: bool) -> None:
+    buffer = _two_step_buffer(ignore_obs_next)
+    algorithm = _NoSuccessorBDQN(
+        policy=_policy(_BranchingQ()), optim=AdamOptimizerFactory(), gamma=0.5
+    )
+    batch, indices = buffer.sample(0)
+    returns = algorithm._preprocess_batch(batch, buffer, indices).returns
+    # Without the override, row 0 would bootstrap to 1 + 0.5 * 6 = 4.
+    torch.testing.assert_close(returns[:, 0, 0], torch.tensor([1.0, 1.0]))

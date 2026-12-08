@@ -1,7 +1,7 @@
 import os
 import pickle
 import tempfile
-from typing import cast
+from typing import Any, cast
 
 import h5py
 import numpy as np
@@ -623,6 +623,10 @@ def test_segtree() -> None:
     )
     with pytest.raises(AssertionError):
         tree.get_prefix_sum_idx(0.2)
+    tree[np.arange(3)] = np.array([1, 0, 2], dtype=np.float16)
+    queries = np.array([1, 1.5], dtype=np.float16)
+    np.testing.assert_array_equal(tree.get_prefix_sum_idx(queries), [0, 2])
+    np.testing.assert_array_equal(tree.get_prefix_sum_idx(queries[:0]), [])
     # test large prefix-sum-idx
     actual_len = 16384
     tree = SegmentTree(actual_len)
@@ -1598,14 +1602,10 @@ def test_get_vector_replay_buffer_indices(
         buffer.get_buffer_indices(6, 3)
 
 
-def _prioritized_buffer(
-    total_size: int, buffer_num: int, *, weight_norm: bool = True
-) -> PrioritizedReplayBuffer:
+def _prioritized_buffer(total_size: int, buffer_num: int, **kwargs: Any) -> PrioritizedReplayBuffer:
     if buffer_num == 1:
-        return PrioritizedReplayBuffer(total_size, alpha=0.5, beta=0.5, weight_norm=weight_norm)
-    return PrioritizedVectorReplayBuffer(
-        total_size, buffer_num, alpha=0.5, beta=0.5, weight_norm=weight_norm
-    )
+        return PrioritizedReplayBuffer(total_size, alpha=0.5, beta=0.5, **kwargs)
+    return PrioritizedVectorReplayBuffer(total_size, buffer_num, alpha=0.5, beta=0.5, **kwargs)
 
 
 @pytest.mark.parametrize("buffer_num", [1, 3])
@@ -1652,6 +1652,7 @@ def test_prioritized_reset_removes_old_samples(
 
 @pytest.mark.parametrize("buffer_num", [1, 2])
 @pytest.mark.parametrize(("weight_norm", "expected"), [(False, 0.5), (True, 1.0)])
+@pytest.mark.filterwarnings("error::RuntimeWarning")
 def test_prioritized_weights(
     buffer_num: int,
     weight_norm: bool,
@@ -1684,3 +1685,87 @@ def test_prioritized_weights(
     assert buffer.get_weight(1) < 0.5
     buffer.add(row, buffer_ids=[0])
     assert buffer.get_weight(1) == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize(("buffer_num", "size"), [(1, 4), (2, 6)])
+def test_prioritized_sample_avail(
+    buffer_num: int,
+    size: int,
+    dummy_rollout_batch: RolloutBatchProtocol,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    buffer = _prioritized_buffer(
+        size, buffer_num, stack_num=3, sample_avail=True, weight_norm=False
+    )
+    rows = Batch.stack([dummy_rollout_batch] * buffer_num)
+    ids = np.arange(buffer_num)
+    buffer.add(rows, buffer_ids=ids)
+    assert buffer.sample_indices(0).size == 0
+    with pytest.raises(ValueError):
+        buffer.sample_indices(1)
+    for _ in range(size // buffer_num - 1):
+        buffer.add(rows, buffer_ids=ids)
+
+    # Only these two rows have a full stack. Their sampling probabilities are 0.2 and 0.8.
+    high = size - 1
+    buffer.update_weight(np.array([2, high]), np.array([0.25, 4.0]))
+    monkeypatch.setattr(np.random, "rand", lambda size: np.array([0.3, 0.1])[:size])
+    np.testing.assert_array_equal(buffer.sample_indices(2), [high, 2])
+    sampled, indices = buffer.sample(1)
+    assert indices.item() == high
+    assert sampled.weight.item() == pytest.approx(0.5)
+
+    # Overwriting row 0 leaves row 2 in storage but removes its oldest frame.
+    buffer.add(rows[:1], buffer_ids=[0])
+    assert buffer.get_weight(high) == pytest.approx(1.0)
+    sampled, _ = buffer.sample(1)
+    assert sampled.weight.item() == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize(
+    "td_error",
+    [np.array([128, -256], dtype=np.float16), torch.tensor([128, -256], dtype=torch.float16)],
+    ids=["numpy", "torch"],
+)
+def test_prioritized_float16_weights(
+    td_error: np.ndarray | torch.Tensor, dummy_rollout_batch: RolloutBatchProtocol
+) -> None:
+    buffer = PrioritizedVectorReplayBuffer(2, 2, alpha=2.0, beta=0.5)
+    indices, *_ = buffer.add(Batch.stack([dummy_rollout_batch] * 2))
+    # Squaring 256 in float16 would overflow and give the second transition zero weight.
+    buffer.update_weight(indices, td_error)
+    assert buffer.get_weight(1) == pytest.approx(0.5)
+
+
+@pytest.mark.parametrize("vector", [False, True])
+@pytest.mark.parametrize(
+    "missing",
+    [("obs",), ("act",), ("rew",), ("terminated",), ("truncated",), ("terminated", "truncated")],
+)
+def test_add_missing_required_keys(vector: bool, missing: tuple[str, ...]) -> None:
+    buffer = VectorReplayBuffer(2, 1) if vector else ReplayBuffer(2)
+    batch = Batch(obs={"grid": [[1, 2]]}, act=[1], rew=[3], terminated=[False], truncated=[True])
+    batch.done = [False]
+    removed = {key: batch.pop(key) for key in missing}
+    with pytest.raises(ValueError) as exc_info:
+        buffer.add(batch, buffer_ids=[0])
+    assert str(list(missing)) in str(exc_info.value)
+    assert len(buffer) == 0
+
+    batch.update(removed)
+    batch.pop("done")
+    indices, returns, lengths, _ = buffer.add(batch, buffer_ids=[0])
+    assert (indices.item(), returns.item(), lengths.item()) == (0, 3, 1)
+    stored = buffer[0]
+    assert stored.done and "done" not in batch
+    assert isinstance(stored.obs, Batch)
+    np.testing.assert_array_equal(stored.obs.grid, [1, 2])
+
+
+def test_add_last_frame_requires_obs_next_only_when_stored() -> None:
+    batch = Batch(obs=[[1, 2]], act=[0], rew=[0], terminated=[False], truncated=[False])
+    with pytest.raises(ValueError, match="obs_next"):
+        ReplayBuffer(2, save_only_last_obs=True).add(batch, buffer_ids=[0])
+    buffer = ReplayBuffer(2, save_only_last_obs=True, ignore_obs_next=True)
+    buffer.add(batch, buffer_ids=[0])
+    assert buffer[0].obs == 2

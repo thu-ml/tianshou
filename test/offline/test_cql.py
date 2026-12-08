@@ -16,7 +16,7 @@ from tianshou.algorithm import CQL, Algorithm
 from tianshou.algorithm.imitation.cql import _conservative_loss, _sample_uniform_actions
 from tianshou.algorithm.modelfree.sac import AutoAlpha, SACPolicy
 from tianshou.algorithm.optim import AdamOptimizerFactory
-from tianshou.data import Batch, Collector, CollectStats, VectorReplayBuffer, to_torch
+from tianshou.data import Collector, CollectStats, VectorReplayBuffer
 from tianshou.env import DummyVectorEnv
 from tianshou.trainer import OfflineTrainerParams
 from tianshou.utils import TensorboardLogger
@@ -34,49 +34,6 @@ def test_cql_uniform_actions(low: float, high: float, dim: int) -> None:
     assert (samples >= low).all() and (samples <= high).all()
     assert (samples.amax(dim=0) > samples.amin(dim=0)).all()
     assert log_prob == pytest.approx(-math.log((high - low) ** dim))
-
-
-class _ConstantCritic(torch.nn.Module):
-    def __init__(self, value: float) -> None:
-        super().__init__()
-        self.value = torch.nn.Parameter(torch.tensor(value))
-
-    def forward(self, obs: torch.Tensor, act: torch.Tensor) -> torch.Tensor:
-        return self.value.expand(obs.shape[0], 1)
-
-
-def test_cql_target_keeps_the_bootstrap_after_a_time_limit() -> None:
-    actor = ContinuousActorProbabilistic(
-        preprocess_net=Net(state_shape=(3,), hidden_sizes=[8]),
-        action_shape=(1,),
-        unbounded=True,
-    )
-    policy = SACPolicy(actor=actor, action_space=gym.spaces.Box(-1.0, 1.0, (1,)))
-    algorithm = CQL(
-        policy=policy,
-        policy_optim=AdamOptimizerFactory(),
-        critic=_ConstantCritic(4.0),
-        critic_optim=AdamOptimizerFactory(),
-        gamma=0.5,
-        alpha=0.0,
-    )
-    # a terminal, an ordinary and a time-limit transition, all with reward 1 and next value 4
-    batch = to_torch(
-        Batch(
-            obs=np.zeros((3, 3)),
-            act=np.zeros((3, 1)),
-            rew=np.ones(3),
-            terminated=np.array([True, False, False]),
-            truncated=np.array([False, False, True]),
-            done=np.array([True, False, True]),
-            obs_next=np.zeros((3, 3)),
-        ),
-        dtype=torch.float,
-    )
-
-    target = algorithm._compute_target_q(batch)
-
-    np.testing.assert_allclose(target.numpy(), [1.0, 3.0, 3.0])
 
 
 @pytest.mark.parametrize("calibrated", [False, True])

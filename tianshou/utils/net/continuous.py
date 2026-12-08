@@ -36,7 +36,7 @@ class ContinuousActorDeterministic(AbstractContinuousActorDeterministic):
     It will create an actor operated in continuous action space with structure of preprocess_net ---> action_shape.
 
     :param preprocess_net: first part of input processing.
-    :param action_shape: a sequence of int for the shape of action.
+    :param action_shape: shape of one action.
     :param hidden_sizes: a sequence of int for constructing the MLP after
         preprocess_net.
     :param max_action: the scale for the final action.
@@ -97,20 +97,7 @@ class AbstractContinuousCritic(ModuleWithVectorOutput, ABC):
 
 
 class ContinuousCritic(AbstractContinuousCritic):
-    """Simple critic network.
-
-    It will create an actor operated in continuous action space with structure of preprocess_net ---> 1(q value).
-
-    :param preprocess_net: the pre-processing network, which returns a vector of a known dimension.
-        Typically, an instance of :class:`~tianshou.utils.net.common.Net`.
-    :param hidden_sizes: a sequence of int for constructing the MLP after
-        preprocess_net.
-    :param linear_layer: use this module as linear layer.
-    :param flatten_input: whether to flatten input data for the last layer.
-    :param apply_preprocess_net_to_obs_only: whether to apply `preprocess_net` to the observations only (before
-        concatenating with the action) - and without the observations being modified in any way beforehand.
-        This allows the actor's preprocessing network to be reused for the critic.
-    """
+    """A critic that estimates a scalar value for a state or a state-action pair."""
 
     def __init__(
         self,
@@ -121,6 +108,14 @@ class ContinuousCritic(AbstractContinuousCritic):
         flatten_input: bool = True,
         apply_preprocess_net_to_obs_only: bool = False,
     ) -> None:
+        """
+        :param preprocess_net: feature extractor, typically a :class:`~tianshou.utils.net.common.Net`.
+        :param hidden_sizes: widths of the hidden layers in the value head.
+        :param linear_layer: constructor for the value head's linear layers.
+        :param flatten_input: whether to flatten the input to the value head.
+        :param apply_preprocess_net_to_obs_only: whether to preprocess observations before
+            concatenating actions. This lets the critic reuse the actor's feature extractor.
+        """
         super().__init__(output_dim=1)
         self.preprocess = preprocess_net
         self.apply_preprocess_net_to_obs_only = apply_preprocess_net_to_obs_only
@@ -172,16 +167,17 @@ class ContinuousCritic(AbstractContinuousCritic):
 class ContinuousActorProbabilistic(AbstractContinuousActorProbabilistic):
     """Simple actor network that outputs `mu` and `sigma` to be used as input for a `dist_fn` (typically, a Gaussian).
 
-    Used primarily in SAC, PPO and variants thereof. For deterministic policies, see :class:`~Actor`.
+    Used primarily in SAC, PPO and their variants. For deterministic policies,
+    see :class:`ContinuousActorDeterministic`.
 
     :param preprocess_net: the pre-processing network, which returns a vector of a known dimension.
-    :param action_shape: a sequence of int for the shape of action.
+    :param action_shape: shape of one action.
     :param hidden_sizes: a sequence of int for constructing the MLP after
         preprocess_net.
-    :param max_action: the scale for the final action logits.
-    :param unbounded: whether to apply tanh activation on final logits.
-    :param conditioned_sigma: True when sigma is calculated from the
-        input, False when sigma is an independent parameter.
+    :param max_action: scale of the bounded mean.
+    :param unbounded: whether to skip the ``tanh`` transform and ``max_action`` scaling of the mean.
+    :param conditioned_sigma: whether to predict the standard deviation from the input.
+        Otherwise, the network learns a separate parameter per action dimension.
     """
 
     def __init__(
@@ -239,7 +235,7 @@ class ContinuousActorProbabilistic(AbstractContinuousActorProbabilistic):
 
 
 class RecurrentActorProb(nn.Module):
-    """Recurrent version of ActorProb."""
+    """Recurrent version of :class:`ContinuousActorProbabilistic`."""
 
     def __init__(
         self,
@@ -252,6 +248,15 @@ class RecurrentActorProb(nn.Module):
         unbounded: bool = False,
         conditioned_sigma: bool = False,
     ) -> None:
+        """
+        :param layer_num: number of stacked LSTM layers.
+        :param state_shape: shape of one observation.
+        :param action_shape: shape of one action.
+        :param hidden_layer_size: width of the LSTM hidden state.
+        :param max_action: scale of the bounded mean.
+        :param unbounded: whether to skip the ``tanh`` transform and ``max_action`` scaling of the mean.
+        :param conditioned_sigma: whether to predict the standard deviation from the LSTM output.
+        """
         super().__init__()
         if unbounded and not np.isclose(max_action, 1.0):
             warnings.warn("Note that max_action input will be discarded when unbounded is True.")
@@ -323,7 +328,7 @@ class RecurrentActorProb(nn.Module):
 
 
 class RecurrentCritic(nn.Module):
-    """Recurrent version of Critic."""
+    """Recurrent version of :class:`ContinuousCritic`."""
 
     def __init__(
         self,
@@ -332,6 +337,13 @@ class RecurrentCritic(nn.Module):
         action_shape: Sequence[int] = (0,),
         hidden_layer_size: int = 128,
     ) -> None:
+        """
+        :param layer_num: number of stacked LSTM layers.
+        :param state_shape: shape of one observation.
+        :param action_shape: shape of the action appended to the last LSTM output.
+            Use ``(0,)`` for a state-value function.
+        :param hidden_layer_size: width of the LSTM hidden state.
+        """
         super().__init__()
         self.state_shape = state_shape
         self.action_shape = action_shape
@@ -376,19 +388,16 @@ class RecurrentCritic(nn.Module):
 
 
 class Perturbation(nn.Module):
-    """Implementation of perturbation network in BCQ algorithm.
+    """A BCQ network that perturbs a candidate action given the current state.
 
-    Given a state and action, it can generate perturbed action.
-
-    :param preprocess_net: a self-defined preprocess_net which output a
-        flattened hidden state.
-    :param max_action: the maximum value of each dimension of action.
-    :param device: which device to create this model on.
-    :param phi: max perturbation parameter for BCQ.
+    :param preprocess_net: network that maps the concatenated state and action
+        to a perturbation for each action dimension.
+    :param max_action: maximum absolute action value per dimension.
+    :param phi: maximum perturbation as a fraction of ``max_action``.
 
     .. seealso::
 
-        You can refer to `examples/offline/offline_bcq.py` to see how to use it.
+        ``examples/offline/d4rl_bcq.py``
     """
 
     def __init__(
@@ -405,8 +414,9 @@ class Perturbation(nn.Module):
         self.phi = phi
 
     def forward(self, state: torch.Tensor, action: torch.Tensor) -> torch.Tensor:
-        # preprocess_net
-        logits = self.preprocess_net(torch.cat([state, action], -1))[0]
+        # preprocess_net may return the logits alone (e.g. MLP) or (logits, state)
+        out = self.preprocess_net(torch.cat([state, action], -1))
+        logits = out[0] if isinstance(out, tuple) else out
         noise = self.phi * self.max_action * torch.tanh(logits)
         # clip to [-max_action, max_action]
         return (noise + action).clamp(-self.max_action, self.max_action)
@@ -425,11 +435,10 @@ class VAE(nn.Module):
     :param hidden_dim: the size of the last linear-layer in encoder.
     :param latent_dim: the size of latent layer.
     :param max_action: the maximum value of each dimension of action.
-    :param device: which device to create this model on.
 
     .. seealso::
 
-        You can refer to `examples/offline/offline_bcq.py` to see how to use it.
+        ``examples/offline/d4rl_bcq.py``
     """
 
     def __init__(

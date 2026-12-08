@@ -11,7 +11,7 @@ from torch import nn
 
 from tianshou.exploration import GaussianNoise, OUNoise
 from tianshou.utils import MovAvg, RunningMeanStd
-from tianshou.utils.net.common import MLP, Net
+from tianshou.utils.net.common import MLP, BranchingNet, Net
 from tianshou.utils.net.continuous import RecurrentActorProb, RecurrentCritic
 from tianshou.utils.torch_utils import create_uniform_action_dist, torch_train_mode
 
@@ -167,6 +167,34 @@ def test_net() -> None:
     data = torch.rand([bsz, 8, int(np.prod(state_shape))])
     act = torch.rand(expect_output_shape)
     assert list(net(data, act).shape) == [bsz, 1]
+
+
+@pytest.mark.parametrize("common_hidden_sizes", [None, []])
+def test_branching_net_without_shared_layers(common_hidden_sizes: list[int] | None) -> None:
+    net = BranchingNet(
+        state_shape=(2, 3),
+        num_branches=3,
+        action_per_branch=4,
+        common_hidden_sizes=common_hidden_sizes,
+    )
+    obs = torch.rand(2, 2, 3)
+    logits, _ = net(obs)
+    assert logits.shape == (2, 3, 4)
+    torch.testing.assert_close(logits, net(obs.flatten(1))[0])
+
+
+def test_branching_net_default_branch() -> None:
+    net = BranchingNet(state_shape=3, common_hidden_sizes=[5])
+    logits, _ = net(torch.rand(1, 3))
+    assert logits.shape == (1, 1, 2)
+
+
+@pytest.mark.parametrize(("branches", "actions"), [(0, 2), (-1, 2), (2, 0), (2, -1)])
+def test_branching_net_rejects_invalid_dimensions(branches: int, actions: int) -> None:
+    with pytest.raises(ValueError):
+        BranchingNet(
+            state_shape=3, num_branches=branches, action_per_branch=actions, common_hidden_sizes=[5]
+        )
 
 
 def test_in_eval_mode() -> None:
