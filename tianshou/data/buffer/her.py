@@ -171,8 +171,15 @@ class HERReplayBuffer(ReplayBuffer):
             ]
             ep_rew[:, her_ep_indices] = self._compute_reward(ep_obs_next)[:, her_ep_indices]
         else:
+            # Without stored obs_next, the next observation is read from the following
+            # transition, which still holds the original goal at this point. Relabel it
+            # the same way before computing the rewards for the new goal.
             tmp_ep_obs_next = self[self.next(unique_ep_indices)].obs
             assert isinstance(tmp_ep_obs_next, Batch)
+            tmp_ep_obs_next.desired_goal[:, her_ep_indices] = future_obs.achieved_goal[
+                None,
+                her_ep_indices,
+            ]
             ep_rew[:, her_ep_indices] = self._compute_reward(tmp_ep_obs_next)[:, her_ep_indices]
 
         # Sanity check

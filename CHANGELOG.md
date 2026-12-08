@@ -35,6 +35,9 @@
 * `PSRL(add_done_loop=True)` adds the terminal self-loop only when an episode terminates.
   Truncated episodes used to get it too, which added a self-transition and a zero reward
   for every action at the state where the episode was cut off.
+* `HERReplayBuffer` and `HERVectorReplayBuffer` created with `ignore_obs_next=True` now
+  compute relabeled rewards for the new goal. They used the original goal, so the rewards
+  of relabeled transitions never reflected the goals they were relabeled with.
 * `BCQ` now perturbs the VAE's candidate next actions with the target perturbation model
   when computing critic targets, as in the paper. It used to bootstrap from the
   unperturbed VAE samples and never used `actor_perturbation_target`.

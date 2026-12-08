@@ -523,6 +523,76 @@ def test_herreplaybuffer(size: int = 10, bufsize: int = 100, sample_sz: int = 4)
     assert int(buf.obs.desired_goal[10][0]) in [11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
 
 
+@pytest.mark.parametrize("ignore_obs_next", [False, True])
+@pytest.mark.parametrize("vectorized", [False, True])
+def test_herreplaybuffer_relabeled_rewards_match_goals(
+    ignore_obs_next: bool,
+    vectorized: bool,
+) -> None:
+    """Relabeled rewards must be computed for the new goal in both storage modes."""
+
+    def compute_reward_fn(ag: np.ndarray, g: np.ndarray) -> np.ndarray:
+        return (np.abs(ag - g).sum(axis=-1) < 0.5).astype(np.float32)
+
+    def goal_obs(position: int) -> dict[str, np.ndarray]:
+        return {
+            "observation": np.array([position], dtype=float),
+            "achieved_goal": np.array([position], dtype=float),
+            # the original goal is never reached, so all stored rewards are 0
+            "desired_goal": np.array([100.0]),
+        }
+
+    ep_len = 6
+    buf: HERReplayBuffer | HERVectorReplayBuffer
+    if vectorized:
+        buf = HERVectorReplayBuffer(
+            32,
+            buffer_num=2,
+            compute_reward_fn=compute_reward_fn,
+            horizon=10,
+            future_k=8,
+            ignore_obs_next=ignore_obs_next,
+        )
+        sub_buffers = buf.buffers
+    else:
+        buf = HERReplayBuffer(
+            32,
+            compute_reward_fn=compute_reward_fn,
+            horizon=10,
+            future_k=8,
+            ignore_obs_next=ignore_obs_next,
+        )
+        sub_buffers = [buf]
+    for sub_buffer in sub_buffers:
+        sub_buffer.future_p = 1.0  # relabel every sampled episode
+    for t in range(ep_len):
+        batch = Batch(
+            obs=goal_obs(t),
+            act=0,
+            rew=0.0,
+            terminated=t == ep_len - 1,
+            truncated=False,
+            obs_next=goal_obs(t + 1),
+            info={},
+        )
+        if vectorized:
+            buf.add(Batch.stack([batch, batch]), buffer_ids=[0, 1])
+        else:
+            buf.add(batch)
+
+    np.random.seed(0)
+    rewarded = 0.0
+    for _ in range(20):
+        batch, _ = buf.sample(4)
+        # every sampled episode is relabeled with a goal it achieves later on
+        assert np.all(batch.obs.desired_goal[:, 0] != 100.0)
+        expected_rew = compute_reward_fn(batch.obs_next.achieved_goal, batch.obs.desired_goal)
+        assert np.array_equal(batch.rew, expected_rew)
+        rewarded += batch.rew.sum()
+    # transitions whose next state reaches the relabeled goal must be rewarded
+    assert rewarded > 0
+
+
 def test_update() -> None:
     buf1 = ReplayBuffer(4, stack_num=2)
     buf2 = ReplayBuffer(4, stack_num=2)
