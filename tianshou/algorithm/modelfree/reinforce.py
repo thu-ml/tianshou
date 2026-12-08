@@ -65,6 +65,14 @@ class SimpleLossTrainingStats(TrainingStats):
     loss: float
 
 
+@dataclass
+class _ActorInfo:
+    """A row of the actor's input, kept together so replay cannot pad missing fields."""
+
+    batch: Batch
+    row: int
+
+
 class ProbabilisticActorPolicy(Policy):
     """
     A policy that outputs (representations of) probability distributions from which
@@ -203,14 +211,15 @@ class ProbabilisticActorPolicy(Policy):
         result = Batch(logits=action_dist_input_BD, act=act_B, state=hidden_BH, dist=dist)
         if collecting and hidden_BH is not None:
             # Collector stores the outgoing state separately as policy.hidden_state.
+            n = len(batch.obs)
             if state is None:
                 # Replay needs a fixed shape even for rows where the actor initialized itself.
-                policy_data = Batch(
-                    hidden_state_in=create_value(hidden_BH, len(batch.obs), stack=False)
-                )
-            policy_data.state_is_none = np.full(len(batch.obs), state is None)
-            # The transition's info comes from env.step, after this decision.
-            policy_data.info_in = batch.info
+                policy_data = Batch(hidden_state_in=create_value(hidden_BH, n, stack=False))
+            policy_data.state_is_none = np.full(n, state is None)
+            # The transition's info comes from env.step, after this decision. Keep
+            # the original keys, including the distinction between missing and zero.
+            info = batch.get("info")
+            policy_data.info_in = np.fromiter((_ActorInfo(info, i) for i in range(n)), object, n)
             result.policy = policy_data
         return cast(DistBatchProtocol, result)
 

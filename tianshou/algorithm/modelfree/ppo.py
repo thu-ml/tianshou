@@ -1,4 +1,5 @@
-from typing import cast
+from dataclasses import dataclass
+from typing import Any, cast
 
 import numpy as np
 import torch
@@ -13,14 +14,126 @@ from tianshou.utils.net.continuous import ContinuousCritic
 from tianshou.utils.net.discrete import DiscreteCritic
 
 
+def _info_layout(info: Batch) -> tuple:
+    """Only batch decisions whose info fields can be stacked without padding."""
+    return tuple(
+        (key, _info_layout(value) if isinstance(value, Batch) else (value.shape[1:], value.dtype))
+        for key, value in info.items()
+    )
+
+
+class _SequenceInfo(Batch):
+    """Keep the actor's per-frame get() defaults without splitting the recurrent unroll."""
+
+    __slots__ = ("_frames",)
+
+    def __init__(self, frames: np.ndarray, columns: Batch | None = None) -> None:
+        object.__setattr__(self, "_frames", frames)
+        if columns is not None:
+            super().__init__(columns)
+            return
+        # Stack time first, so even variable-length values keep both batch axes.
+        super().__init__(frames if frames.ndim == 1 else [Batch(row) for row in frames])
+        for key, value in self.items():
+            if isinstance(value, Batch):
+                nested = np.fromiter((f.get(key, Batch()) for f in frames.flat), dtype=object)
+                self[key] = _SequenceInfo(nested.reshape(frames.shape))
+
+    def __getitem__(self, index: Any) -> Any:
+        if isinstance(index, str):
+            return super().__getitem__(index)
+        frames = self._frames[index]
+        if not isinstance(frames, np.ndarray):
+            return frames
+        # Minibatches select whole windows. A time slice can have different keys.
+        columns = (
+            super().__getitem__(index)
+            if frames.ndim == 2 and not isinstance(index, tuple)
+            else None
+        )
+        return _SequenceInfo(frames, columns)
+
+    def get(self, key: str, default: Any = None) -> Any:
+        if key not in self or isinstance(self[key], Batch):
+            return super().get(key, default)
+        value = self[key]
+        present = np.fromiter((key in frame for frame in self._frames.flat), dtype=bool)
+        if present.all():
+            return value
+        if default is None:
+            return np.fromiter((f.get(key) for f in self._frames.flat), dtype=object).reshape(
+                self._frames.shape
+            )
+        mask = present.reshape(self._frames.shape + (1,) * (value.ndim - self._frames.ndim))
+        if isinstance(value, torch.Tensor):
+            return torch.where(torch.as_tensor(mask, device=value.device), value, default)
+        return np.where(mask, value, default)
+
+
+@dataclass(eq=False)
+class _RecurrentGroup:
+    """Rows that can share one actor call, even after minibatch shuffling."""
+
+    padding: int
+    initial: bool
+    info: Batch
+
+
+def _prepare_recurrent_groups(
+    batch: RolloutBatchProtocol, buffer: ReplayBuffer, indices: np.ndarray
+) -> None:
+    """Collate the recorded inputs once for both PPO passes and all training epochs."""
+    policy = batch.policy
+    padding = np.zeros(len(indices), dtype=int)
+    if buffer.stack_num > 1:
+        env_stack = buffer.options["save_only_last_obs"]
+        # Replay pads by repeating the oldest row, including its incoming state.
+        start = -1 if env_stack else 0
+        policy.hidden_state_in = policy.hidden_state_in[:, start]
+        policy.state_is_none = policy.state_is_none[:, start]
+        if env_stack:
+            policy.info_in = policy.info_in[:, -1]
+        elif not buffer.options["sample_avail"]:
+            for _ in range(buffer.stack_num - 1):
+                prev = buffer.prev(indices)
+                padding += prev == indices
+                indices = prev
+
+    info = policy.info_in
+    groups: dict[tuple, list[int]] = {}
+    for i, (pad, initial) in enumerate(zip(padding, policy.state_is_none, strict=True)):
+        entries = info[i, pad:] if info.ndim == 2 else (info[i],)
+        layouts = tuple(_info_layout(entry.batch) for entry in entries)
+        groups.setdefault((pad, initial, layouts), []).append(i)
+
+    batch.ppo_group = np.empty(len(batch), dtype=object)
+    batch.ppo_row = np.empty(len(batch), dtype=int)
+    for (pad, initial, layouts), rows in groups.items():
+        entries = info[rows, pad:] if info.ndim == 2 else info[rows]
+        frames = np.fromiter(
+            (e.batch[e.row] if e.batch.get_keys() else e.batch for e in entries.flat), dtype=object
+        ).reshape(entries.shape)
+        if info.ndim == 1:
+            actor_info = Batch(frames)
+        elif len(set(layouts)) == 1:
+            actor_info = Batch.stack([Batch(step) for step in frames.T], axis=1)
+        else:
+            actor_info = _SequenceInfo(frames)
+        batch.ppo_group[rows] = _RecurrentGroup(pad, initial, actor_info)
+        batch.ppo_row[rows] = np.arange(len(rows))
+
+
 class PPO(A2C):
     """Implementation of Proximal Policy Optimization. arXiv:1707.06347.
 
     For recurrent actors, PPO replays each sequence from the state that entered
     its first valid frame. Gradients flow through the sequence, excluding replay
-    padding. The critic keeps the full stack. With ``save_only_last_obs=True``,
-    the reconstructed stack represents one decision, so the actor uses that
-    decision's incoming state.
+    padding. The critic keeps the full stack.
+
+    When keys vary within a sequence, use ``info.get(key, default)`` for a
+    per-frame fallback or ``info[:, t]`` to access the keys at time ``t``.
+    With ``save_only_last_obs=True``, the reconstructed stack represents one
+    decision, so the actor uses that decision's incoming state.
     Clearing the buffer mid-episode discards earlier frames. Store full observations
     or set ``sample_avail=True`` to exclude incomplete stacks in that case.
     """
@@ -155,23 +268,21 @@ class PPO(A2C):
     def _log_prob_and_dists(
         self, batch: RolloutBatchProtocol
     ) -> tuple[torch.Tensor, list[torch.distributions.Distribution]]:
-        if "ppo_padding" not in batch.get_keys():
+        if "ppo_group" not in batch.get_keys():
             dist = self.policy(batch).dist
             return dist.log_prob(batch.act), [dist]
 
-        # One actor call needs a common sequence length and either a state or None.
-        groups: dict[tuple[int, bool], list[int]] = {}
-        for i, key in enumerate(zip(batch.ppo_padding, batch.policy.state_is_none, strict=True)):
-            groups.setdefault(key, []).append(i)
+        groups: dict[_RecurrentGroup, list[int]] = {}
+        for i, group in enumerate(batch.ppo_group):
+            groups.setdefault(group, []).append(i)
 
         log_probs, dists = [], []
-        for (padding, initial), rows in groups.items():
+        for group, rows in groups.items():
             part = batch[rows] if len(groups) > 1 else batch
-            inputs = Batch(obs=part.obs, info=part.policy.info_in)
-            if padding:
-                inputs = inputs[:, padding:]
-            state = None if initial else part.policy.hidden_state_in
-            dist = self.policy(Batch(part, **inputs), state).dist
+            state = None if group.initial else part.policy.hidden_state_in
+            obs = part.obs[:, group.padding :] if group.padding else part.obs
+            info = group.info[part.ppo_row] if group.info.get_keys() else Batch()
+            dist = self.policy(Batch(part, obs=obs, info=info), state).dist
             log_probs.append(dist.log_prob(part.act))
             dists.append(dist)
         if len(groups) == 1:
@@ -192,20 +303,7 @@ class PPO(A2C):
         batch = self._add_returns_and_advantages(batch, buffer, indices)
         batch.act = to_torch_as(batch.act, batch.v_s)
         if hasattr(batch.get("policy"), "hidden_state_in"):
-            batch.ppo_padding = np.zeros(len(indices), dtype=int)
-            if buffer.stack_num > 1:
-                env_stack = buffer.options["save_only_last_obs"]
-                # Replay pads by repeating the oldest row, including its incoming state.
-                start = -1 if env_stack else 0
-                batch.policy.hidden_state_in = batch.policy.hidden_state_in[:, start]
-                batch.policy.state_is_none = batch.policy.state_is_none[:, start]
-                if env_stack:
-                    batch.policy.info_in = Batch(info=batch.policy.info_in)[:, -1].info
-                elif not buffer.options["sample_avail"]:
-                    for _ in range(buffer.stack_num - 1):
-                        prev = buffer.prev(indices)
-                        batch.ppo_padding += prev == indices
-                        indices = prev
+            _prepare_recurrent_groups(batch, buffer, indices)
         logp_old = []
         with torch.no_grad():
             for minibatch in batch.split(self.max_batchsize, shuffle=False, merge_last=True):

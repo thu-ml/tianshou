@@ -24,7 +24,6 @@ from tianshou.data import (
     VectorReplayBuffer,
     to_numpy,
 )
-from tianshou.data.batch import alloc_by_keys_diff
 from tianshou.data.buffer.buffer_base import MalformedBufferError
 from tianshou.data.stats import compute_dim_to_summary_stats
 from tianshou.data.types import (
@@ -1266,13 +1265,6 @@ class AsyncCollector(Collector[CollectStats]):
             # save act_RA/policy_R/ hidden_state_RH before env.step
             self._current_action_in_all_envs_EA[ready_env_ids_R] = collect_batch_R.act
             if self._current_policy_in_all_envs_E:
-                # Policy metadata can gain fields after reset, e.g. info from the first step.
-                alloc_by_keys_diff(
-                    self._current_policy_in_all_envs_E,
-                    collect_batch_R.policy_entry,
-                    self.env_num,
-                    stack=False,
-                )
                 self._current_policy_in_all_envs_E[ready_env_ids_R] = collect_batch_R.policy_entry
             else:
                 self._current_policy_in_all_envs_E = collect_batch_R.policy_entry  # first iteration

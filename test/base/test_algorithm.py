@@ -158,11 +158,11 @@ def _track_rollout_logp(ppo: PPO) -> list[int]:
 @pytest.mark.parametrize(
     ("stack_num", "with_icm", "env_stack", "save_last"),
     [
-        (1, False, False, False),
-        (1, True, False, False),
-        (3, False, False, False),
-        (2, False, True, True),
-        (2, False, True, False),
+        pytest.param(1, False, False, False, id="single"),
+        pytest.param(1, True, False, False, id="icm"),
+        pytest.param(3, False, False, False, id="replay-stack"),
+        pytest.param(2, False, True, True, id="reconstructed-env-stack"),
+        pytest.param(2, False, True, False, id="stacked-env-stacks"),
     ],
 )
 def test_ppo_reuses_recurrent_state_from_collection(
@@ -213,32 +213,44 @@ def test_ppo_backpropagates_through_the_first_replay_frame() -> None:
     assert actor.fc1.weight.grad is not None and actor.fc1.weight.grad.norm() > 0
 
 
-def test_ppo_distinguishes_initial_and_zero_states() -> None:
-    class Actor(ActionReprNet[torch.Tensor]):
+@pytest.mark.parametrize(("collector_class", "stack_num"), [(Collector, 1), (AsyncCollector, 2)])
+def test_ppo_replays_initial_state_and_optional_info(
+    collector_class: type[Collector], stack_num: int
+) -> None:
+    class ResetInfoEnv(MoveToRightEnv):
+        def reset(self, *args: Any, **kwargs: Any) -> tuple[Any, dict]:
+            obs, info = super().reset(*args, **kwargs)
+            return obs, dict(info, scenario="easy", bias=np.float32(0))
+
+    class Actor(ActionReprNet[Batch]):
         def __init__(self) -> None:
             super().__init__()
             self.initial = torch.nn.Parameter(torch.tensor(1.5))
 
         def forward(
-            self, obs: TObs, state: torch.Tensor | None = None, info: dict[str, Any] | None = None
-        ) -> tuple[torch.Tensor, torch.Tensor]:
+            self, obs: TObs, state: Batch | None = None, info: dict[str, Any] | None = None
+        ) -> tuple[torch.Tensor, Batch]:
             assert info is not None
-            h = self.initial.expand(len(obs)) if state is None else state
-            # The vector env adds env_id only after the first decision.
-            logits = h + torch.as_tensor(info.get("env_id", 0))
-            return torch.stack((logits, torch.zeros_like(h)), dim=1), torch.zeros_like(h)
+            h = self.initial.expand(len(obs)) if state is None else state.h
+            # Only reset supplies a bias. Its real zero differs from the actor's default.
+            bias = torch.as_tensor(info.get("bias", 1.0))
+            h = h + (bias.sum(dim=1) if bias.ndim == 2 else bias)
+            return torch.stack((h, torch.zeros_like(h)), dim=1), Batch(h=h.detach())
 
     actor = Actor()
-    ppo = _recurrent_ppo(actor)
+    ppo = _recurrent_ppo(actor, critic_inputs=stack_num)
     checked = _track_rollout_logp(ppo)
-    env = DummyVectorEnv([lambda: MoveToRightEnv(10)] * 2, wait_num=1)
-    buffer = VectorReplayBuffer(4, len(env))
-    collector = AsyncCollector(ppo, env, buffer)
-    collector.collect(n_step=4, reset_before_collect=True)
+    env = DummyVectorEnv(
+        [lambda: gym.wrappers.TimeLimit(ResetInfoEnv(10), 2)] * 2,
+        wait_num=1 if collector_class is AsyncCollector else 2,
+    )
+    buffer = VectorReplayBuffer(6, len(env), stack_num=stack_num)
+    collector = collector_class(ppo, env, buffer)
+    collector.collect(n_step=6, reset_before_collect=True)
     collector.close()
     with policy_within_training_step(ppo.policy):
-        ppo.update(buffer, batch_size=4, repeat=1)
-    assert sum(checked) == 4
+        ppo.update(buffer, batch_size=6, repeat=1)
+    assert sum(checked) == 6
     assert actor.initial.grad is not None and actor.initial.grad.abs() > 0
 
 

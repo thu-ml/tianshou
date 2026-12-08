@@ -3,8 +3,9 @@
 ## Algorithms and training
 
 * `PPO` now evaluates old and current action probabilities with the recurrent
-  actor's input state and `info` from collection. It respects the actor's own
-  initialization and backpropagates through valid replay frames, skipping padding.
+  actor's input state and `info` from collection. Missing fields keep the actor's
+  `info.get()` defaults, including when a field appears only at reset. PPO uses
+  the actor's own initialization and backpropagates through valid replay frames.
   `policy.hidden_state_in` stores the incoming state, while `policy.hidden_state`
   still holds the state for the next decision.
 * `PrioritizedReplayBuffer` and `PrioritizedVectorReplayBuffer` now respect `sample_avail=True`
