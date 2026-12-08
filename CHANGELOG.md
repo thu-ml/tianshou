@@ -19,7 +19,10 @@
   collection step, and no hidden state was stored in the buffer.
 * `Collector` and `AsyncCollector` now reset hidden states stored as a `torch.Tensor` when an
   episode ends. The next episode used to continue from the previous episode's last state.
-  States in a `Batch`, as returned by `Recurrent`, or in a NumPy array were already reset.
+  The collectors keep a detached copy of such a state, so the reset no longer changes the
+  policy's tensor, no longer reaches other environments' rows when they share memory (e.g.
+  after `expand`), and works for tensors that require grad. States in a `Batch`, as returned
+  by `Recurrent`, or in a NumPy array were already reset.
 * `QRDQN`, `IQN`, `FQF` and `DiscreteCQL` skip bootstrapping when no next action is legal.
   This also prevents NaN returns when all terminal quantiles are `-inf`.
   `IQN` and `FQF` now prefer legal actions even when their scores tie the mask's fill value.

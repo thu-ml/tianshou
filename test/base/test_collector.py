@@ -986,10 +986,11 @@ def test_async_collector_with_vector_env() -> None:
 
 
 class TensorStateCounterPolicy(Policy):
-    """Moves right and returns the incoming hidden state plus one as a tensor (starting from zero)."""
+    """Moves right and returns ``first_state`` first, then the incoming hidden state plus one."""
 
-    def __init__(self) -> None:
+    def __init__(self, first_state: torch.Tensor) -> None:
         super().__init__(action_space=gym.spaces.Box(-1, 1, (1,)))
+        self.first_state = first_state
 
     def forward(
         self,
@@ -998,25 +999,34 @@ class TensorStateCounterPolicy(Policy):
         **kwargs: Any,
     ) -> Batch:
         if state is None:
-            state = torch.zeros(len(batch.obs), 1)
+            return Batch(act=np.ones(len(batch.obs)), state=self.first_state)
         assert isinstance(state, torch.Tensor)
         return Batch(act=np.ones(len(batch.obs)), state=state + 1)
 
 
-def test_collector_resets_tensor_hidden_state_of_finished_envs() -> None:
-    """Only finished envs start from a zero state, and the buffer keeps their final state."""
+@pytest.mark.parametrize("collector_class", [Collector, AsyncCollector])
+@pytest.mark.parametrize(
+    "first_state",
+    [torch.ones(1, 1).expand(2, 1), torch.ones(2, 1, requires_grad=True)],
+    ids=["expanded", "requires_grad"],
+)
+def test_collector_resets_tensor_hidden_state_of_finished_envs(
+    collector_class: type[Collector], first_state: torch.Tensor
+) -> None:
+    """Only finished envs start from a zero state, and the policy's tensor stays unchanged."""
     env = DummyVectorEnv(
-        [lambda: MoveToRightEnv(size=2, sleep=0), lambda: MoveToRightEnv(size=5, sleep=0)]
+        [lambda: MoveToRightEnv(size=1, sleep=0), lambda: MoveToRightEnv(size=5, sleep=0)]
     )
     buffer = VectorReplayBuffer(total_size=20, buffer_num=2)
-    collector = Collector[CollectStats](TensorStateCounterPolicy(), env, buffer)
+    collector = collector_class(TensorStateCounterPolicy(first_state), env, buffer)
     collector.reset()
     collector.collect(n_step=6)
-    # The first env finishes after two steps, so its third step starts from a zero state again.
+    # The first env finishes after every step, so each step starts from a zero state.
     # The second env doesn't finish. Each env has 10 slots in the buffer.
     hidden_state = buffer.policy.hidden_state.flatten()
-    assert hidden_state[[0, 1, 2]].tolist() == [1, 2, 1]
+    assert hidden_state[[0, 1, 2]].tolist() == [1, 1, 1]
     assert hidden_state[[10, 11, 12]].tolist() == [1, 2, 3]
+    assert first_state.tolist() == [[1], [1]]
 
 
 class StepHookAddFieldToBatch(StepHook):

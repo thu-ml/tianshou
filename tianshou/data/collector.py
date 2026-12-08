@@ -747,6 +747,11 @@ class Collector(BaseCollector[TCollectStats], Generic[TCollectStats]):
                 )
 
             hidden_state_RH = act_batch_RA.get("state", None)
+            if isinstance(hidden_state_RH, torch.Tensor):
+                # The collectors reset the rows of finished envs in place. Use an independent copy,
+                # so the reset doesn't change the policy's tensor, doesn't reach rows that share
+                # memory (e.g. after `expand`) and works for tensors that require grad.
+                hidden_state_RH = hidden_state_RH.detach().clone()
             # TODO: do we need the conditional? Would be better to just add hidden_state which could be None
             if hidden_state_RH is not None:
                 policy_R.hidden_state = (
