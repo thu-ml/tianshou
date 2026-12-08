@@ -16,6 +16,7 @@ from tianshou.utils.net.common import (
     ModuleWithVectorOutput,
     TActionShape,
     TLinearLayer,
+    _as_lstm_input,
 )
 from tianshou.utils.torch_utils import torch_device
 
@@ -284,19 +285,7 @@ class RecurrentActorProb(nn.Module):
         info: dict[str, Any] | None = None,
     ) -> tuple[tuple[torch.Tensor, torch.Tensor], dict[str, torch.Tensor]]:
         """Almost the same as :class:`~tianshou.utils.net.common.Recurrent`."""
-        if info is None:
-            info = {}
-        device = torch_device(self)
-        obs = torch.as_tensor(
-            obs,
-            device=device,
-            dtype=torch.float32,
-        )
-        # obs [bsz, len, dim] (training) or [bsz, dim] (evaluation)
-        # In short, the tensor's shape in training phase is longer than which
-        # in evaluation phase.
-        if len(obs.shape) == 2:
-            obs = obs.unsqueeze(-2)
+        obs = _as_lstm_input(obs, torch_device(self))
         self.nn.flatten_parameters()
         if state is None:
             obs, (hidden, cell) = self.nn(obs)
@@ -362,18 +351,8 @@ class RecurrentCritic(nn.Module):
         info: dict[str, Any] | None = None,
     ) -> torch.Tensor:
         """Almost the same as :class:`~tianshou.utils.net.common.Recurrent`."""
-        if info is None:
-            info = {}
         device = torch_device(self)
-        obs = torch.as_tensor(
-            obs,
-            device=device,
-            dtype=torch.float32,
-        )
-        # obs [bsz, len, dim] (training) or [bsz, dim] (evaluation)
-        # In short, the tensor's shape in training phase is longer than which
-        # in evaluation phase.
-        assert len(obs.shape) == 3
+        obs = _as_lstm_input(obs, device)
         self.nn.flatten_parameters()
         obs, (hidden, cell) = self.nn(obs)
         obs = obs[:, -1]

@@ -16,10 +16,11 @@ from tianshou.utils.net.discrete import DiscreteCritic
 class PPO(A2C):
     """Implementation of Proximal Policy Optimization. arXiv:1707.06347.
 
-    For recurrent actors, PPO evaluates each action with the state saved before
-    that decision. Gradients stop at this state. If replay adds a frame stack,
-    the actor uses only the current frame and the critic keeps the full stack.
-    With ``save_only_last_obs=True``, both use the stack reconstructed by replay.
+    For recurrent actors, PPO replays each sequence from the state that entered
+    its first valid frame. Gradients flow through the sequence, excluding replay
+    padding. The critic keeps the full stack. With ``save_only_last_obs=True``,
+    the reconstructed stack represents one decision, so the actor uses that
+    decision's incoming state.
     Clearing the buffer mid-episode discards earlier frames. Store full observations
     or set ``sample_avail=True`` to exclude incomplete stacks in that case.
     """
@@ -151,15 +152,33 @@ class PPO(A2C):
         self.advantage_normalization = advantage_normalization
         self.recompute_adv = recompute_advantage
 
-    def _dist_and_log_prob(
+    def _log_prob_and_dists(
         self, batch: RolloutBatchProtocol
-    ) -> tuple[torch.distributions.Distribution, torch.Tensor]:
-        state = getattr(batch.get("policy"), "hidden_state_in", None)
-        if state is not None and "ppo_actor_input" in batch.get_keys():
-            batch = Batch(batch, **batch.ppo_actor_input)
-        result = self.policy(batch) if state is None else self.policy(batch, state)
-        dist = result.dist
-        return dist, dist.log_prob(batch.act)
+    ) -> tuple[torch.Tensor, list[torch.distributions.Distribution]]:
+        if "ppo_padding" not in batch.get_keys():
+            dist = self.policy(batch).dist
+            return dist.log_prob(batch.act), [dist]
+
+        # One actor call needs a common sequence length and either a state or None.
+        groups: dict[tuple[int, bool], list[int]] = {}
+        for i, key in enumerate(zip(batch.ppo_padding, batch.policy.state_is_none, strict=True)):
+            groups.setdefault(key, []).append(i)
+
+        log_probs, dists = [], []
+        for (padding, initial), rows in groups.items():
+            part = batch[rows] if len(groups) > 1 else batch
+            inputs = Batch(obs=part.obs, info=part.policy.info_in)
+            if padding:
+                inputs = inputs[:, padding:]
+            state = None if initial else part.policy.hidden_state_in
+            dist = self.policy(Batch(part, **inputs), state).dist
+            log_probs.append(dist.log_prob(part.act))
+            dists.append(dist)
+        if len(groups) == 1:
+            return log_probs[0], dists
+        # Align the probabilities with actions and advantages in the shuffled minibatch.
+        order = np.argsort(np.concatenate(list(groups.values())))
+        return torch.cat(log_probs)[order.tolist()], dists
 
     def _preprocess_batch(
         self,
@@ -172,17 +191,25 @@ class PPO(A2C):
             self._buffer, self._indices = buffer, indices
         batch = self._add_returns_and_advantages(batch, buffer, indices)
         batch.act = to_torch_as(batch.act, batch.v_s)
-        if buffer.stack_num > 1 and hasattr(batch.get("policy"), "hidden_state_in"):
-            # The incoming state already encodes the history before this action.
-            # Keep the critic's stack intact and avoid replaying that history twice.
-            batch.policy.hidden_state_in = batch.policy.hidden_state_in[:, -1]
-            batch.ppo_actor_input = Batch(info=batch.info)[:, -1]
-            if not buffer.options["save_only_last_obs"]:
-                batch.ppo_actor_input.obs = batch.obs[:, -1]
+        if hasattr(batch.get("policy"), "hidden_state_in"):
+            batch.ppo_padding = np.zeros(len(indices), dtype=int)
+            if buffer.stack_num > 1:
+                env_stack = buffer.options["save_only_last_obs"]
+                # Replay pads by repeating the oldest row, including its incoming state.
+                start = -1 if env_stack else 0
+                batch.policy.hidden_state_in = batch.policy.hidden_state_in[:, start]
+                batch.policy.state_is_none = batch.policy.state_is_none[:, start]
+                if env_stack:
+                    batch.policy.info_in = Batch(info=batch.policy.info_in)[:, -1].info
+                elif not buffer.options["sample_avail"]:
+                    for _ in range(buffer.stack_num - 1):
+                        prev = buffer.prev(indices)
+                        batch.ppo_padding += prev == indices
+                        indices = prev
         logp_old = []
         with torch.no_grad():
             for minibatch in batch.split(self.max_batchsize, shuffle=False, merge_last=True):
-                _, logp = self._dist_and_log_prob(minibatch)
+                logp, _ = self._log_prob_and_dists(minibatch)
                 logp_old.append(logp)
             batch.logp_old = torch.cat(logp_old, dim=0).flatten()
         return cast(LogpOldProtocol, batch)
@@ -206,7 +233,7 @@ class PPO(A2C):
                 gradient_steps += 1
                 # calculate loss for actor
                 advantages = minibatch.adv
-                dist, logp = self._dist_and_log_prob(minibatch)
+                logp, dists = self._log_prob_and_dists(minibatch)
                 if self.advantage_normalization:
                     mean, std = advantages.mean(), advantages.std()
                     advantages = (advantages - mean) / (std + self._eps)  # per-batch norm
@@ -233,7 +260,8 @@ class PPO(A2C):
                 else:
                     vf_loss = (minibatch.returns - value).pow(2).mean()
                 # calculate regularization and overall loss
-                ent_loss = dist.entropy().mean()
+                entropies = [dist.entropy() for dist in dists]
+                ent_loss = (entropies[0] if len(entropies) == 1 else torch.cat(entropies)).mean()
                 loss = clip_loss + self.vf_coef * vf_loss - self.ent_coef * ent_loss
                 self.optim.step(loss)
                 clip_losses.append(clip_loss.item())

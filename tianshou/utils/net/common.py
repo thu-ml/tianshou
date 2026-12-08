@@ -365,6 +365,13 @@ class Net(ActionReprNetWithVectorOutput[Any]):
         return logits, state
 
 
+def _as_lstm_input(obs: TObs, device: torch.device) -> torch.Tensor:
+    """Arrange vector observations as (batch, time, features) for the LSTM."""
+    x = torch.as_tensor(obs, device=device, dtype=torch.float32)
+    # A replay sequence can itself contain stacks of frames supplied by the environment.
+    return x.unsqueeze(1) if x.ndim == 2 else x.flatten(1, -2)
+
+
 class Recurrent(ActionReprNetWithVectorOutput[RecurrentStateBatch]):
     """An LSTM that maps an observation sequence to action logits."""
 
@@ -402,13 +409,10 @@ class Recurrent(ActionReprNetWithVectorOutput[RecurrentStateBatch]):
         state: RecurrentStateBatch | None = None,
         info: dict[str, Any] | None = None,
     ) -> tuple[torch.Tensor, RecurrentStateBatch]:
-        """Mapping: obs -> flatten -> logits.
+        """Return the logits for the last frame and the next recurrent state.
 
-        In the evaluation mode, `obs` should be with shape ``[bsz, dim]``; in the
-        training mode, `obs` should be with shape ``[bsz, len, dim]``. See the code
-        and comment for more detail.
-
-        :param obs:
+        :param obs: a batch of vectors or sequences of shape ``[batch, ..., features]``.
+            Intermediate dimensions are processed in chronological order.
         :param state: either None or a dict with keys 'hidden' and 'cell'
         :param info: unused
         :return: predicted action, next state as dict with keys 'hidden' and 'cell'
@@ -421,14 +425,7 @@ class Recurrent(ActionReprNetWithVectorOutput[RecurrentStateBatch]):
                 f"Expected to find keys 'hidden' and 'cell' but instead found {state.keys()}",
             )
 
-        device = torch_device(self)
-        obs = torch.as_tensor(obs, device=device, dtype=torch.float32)
-        # obs [bsz, len, dim] (training) or [bsz, dim] (evaluation)
-        # In short, the tensor's shape in training phase is longer than which
-        # in evaluation phase.
-        if len(obs.shape) == 2:
-            obs = obs.unsqueeze(-2)
-        obs = self.fc1(obs)
+        obs = self.fc1(_as_lstm_input(obs, torch_device(self)))
         self.nn.flatten_parameters()
         if state is None:
             obs, (hidden, cell) = self.nn(obs)

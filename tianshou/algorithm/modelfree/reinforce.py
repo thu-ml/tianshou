@@ -175,9 +175,9 @@ class ProbabilisticActorPolicy(Policy):
         Returns a new object representing the processed batch data
         (contrary to other methods that modify the input batch inplace).
 
-        During collection, ``policy.hidden_state_in`` records the incoming recurrent
-        state for replay. A missing initial state uses the same zero convention
-        as a collector reset. The returned ``state`` is for the next decision.
+        During collection, recurrent policies record the state and info used to
+        select the action. An absent state lets the actor initialize itself and
+        is distinct from a zero state. The returned ``state`` is for the next decision.
         """
         # PPO also calls forward to evaluate recorded actions. Those batches
         # already have a snapshot, so don't copy it again on every update.
@@ -204,9 +204,13 @@ class ProbabilisticActorPolicy(Policy):
         if collecting and hidden_BH is not None:
             # Collector stores the outgoing state separately as policy.hidden_state.
             if state is None:
+                # Replay needs a fixed shape even for rows where the actor initialized itself.
                 policy_data = Batch(
                     hidden_state_in=create_value(hidden_BH, len(batch.obs), stack=False)
                 )
+            policy_data.state_is_none = np.full(len(batch.obs), state is None)
+            # The transition's info comes from env.step, after this decision.
+            policy_data.info_in = batch.info
             result.policy = policy_data
         return cast(DistBatchProtocol, result)
 
