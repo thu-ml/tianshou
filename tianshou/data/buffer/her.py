@@ -6,36 +6,84 @@ import numpy as np
 from tianshou.data import Batch, ReplayBuffer
 from tianshou.data.types import RolloutBatchProtocol
 
+_SAVED_KEY = "achieved_goal_saved"
+"""Key of the flags marking the rows of ``obs_next`` that hold a saved successor goal."""
+
+
+def select_next_achieved_goal(
+    buffer: ReplayBuffer,
+    batch: RolloutBatchProtocol,
+    batched: bool,
+) -> np.ndarray | None:
+    """Return the ``achieved_goal`` of ``obs_next`` that a HER buffer ignoring ``obs_next`` keeps.
+
+    Call it before adding the batch, so that an invalid successor goal is rejected
+    before anything is written. With ``save_only_last_obs=True`` only the last frame is
+    kept, as for ``obs``.
+
+    :param buffer: the buffer the batch will be added to.
+    :param batch: the batch to add.
+    :param batched: whether the batch has a leading dimension over environments.
+    :return: the successor goals to store, or None if there are none to store.
+    """
+    if buffer._save_obs_next or "obs_next" not in batch.get_keys():
+        return None
+    obs, obs_next = batch.obs, batch.obs_next
+    if not (
+        isinstance(obs, Batch)
+        and isinstance(obs_next, Batch)
+        and "achieved_goal" in obs.get_keys()
+        and "achieved_goal" in obs_next.get_keys()
+    ):
+        raise ValueError("HER buffers need obs and obs_next with an achieved_goal.")
+    goal, next_goal = np.asarray(obs.achieved_goal), np.asarray(obs_next.achieved_goal)
+    if buffer._save_only_last_obs:
+        goal, next_goal = (goal[:, -1], next_goal[:, -1]) if batched else (goal[-1], next_goal[-1])
+    if next_goal.shape != goal.shape:
+        raise ValueError(
+            f"The achieved_goal of obs_next has shape {next_goal.shape}, but the one of obs "
+            f"has shape {goal.shape}.",
+        )
+    return next_goal
+
 
 def store_next_achieved_goal(
     buffer: ReplayBuffer,
-    batch: RolloutBatchProtocol,
+    next_goal: np.ndarray | None,
     insertion_indices: np.ndarray,
 ) -> bool:
-    """Keep the ``achieved_goal`` of ``obs_next`` in a HER buffer that ignores ``obs_next``.
+    """Store the successor goals of transitions just added to a HER buffer ignoring ``obs_next``.
 
-    Otherwise, at the end of an episode or at the newest transition, the next
-    observation is the transition's own observation, and HER would relabel and reward
-    these transitions with the goal achieved before them, not after them. Sampling
-    doesn't return the stored value: it still reads the next observation from the
-    following transition.
+    At the end of an episode and at the newest transition, the next observation is the
+    transition's own observation. The stored goal replaces it there, see
+    :meth:`HERReplayBuffer._next_achieved_goal`. Each added row is flagged with whether
+    it received a goal, so rows added without ``obs_next`` (including reused slots of
+    the ring buffer) never use a stale or zero goal. Sampling doesn't return the stored
+    goals: it still reads the next observation from the following transition.
 
     :param buffer: the buffer the batch was added to, which owns the data.
-    :param batch: the added batch.
+    :param next_goal: the result of :func:`select_next_achieved_goal` for the batch.
     :param insertion_indices: the indices the batch was added at.
-    :return: whether ``obs_next`` was newly allocated in the buffer's data.
+    :return: whether storage was newly allocated in the buffer's data.
     """
-    if buffer._save_obs_next or "obs_next" not in batch.get_keys():
-        return False
-    obs_next = batch.obs_next
-    assert isinstance(obs_next, Batch)
     meta = buffer._meta
-    allocated = "obs_next" not in meta.get_keys()
-    if allocated:
+    has_obs_next = "obs_next" in meta.get_keys()
+    if buffer._save_obs_next or (next_goal is None and not has_obs_next):
+        return False
+    allocated = False
+    if not has_obs_next:
         assert isinstance(meta.obs, Batch)
         meta.obs_next = Batch(achieved_goal=np.zeros_like(meta.obs.achieved_goal))
-    assert isinstance(meta.obs_next, Batch)
-    meta.obs_next.achieved_goal[insertion_indices] = obs_next.achieved_goal
+        allocated = True
+    obs_next = meta.obs_next
+    assert isinstance(obs_next, Batch)
+    if _SAVED_KEY not in obs_next.get_keys():
+        # e.g. data from another buffer: none of its rows is known to hold a goal
+        obs_next[_SAVED_KEY] = np.zeros(buffer.maxsize, dtype=bool)
+        allocated = True
+    obs_next[_SAVED_KEY][insertion_indices] = next_goal is not None
+    if next_goal is not None:
+        obs_next.achieved_goal[insertion_indices] = next_goal
     return allocated
 
 
@@ -113,8 +161,9 @@ class HERReplayBuffer(ReplayBuffer):
         buffer_ids: np.ndarray | list[int] | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         self._restore_cache()
+        next_goal = select_next_achieved_goal(self, batch, batched=buffer_ids is not None)
         result = super().add(batch, buffer_ids)
-        store_next_achieved_goal(self, batch, result[0])
+        store_next_achieved_goal(self, next_goal, result[0])
         return result
 
     def sample_indices(self, batch_size: int | None) -> np.ndarray:
@@ -175,18 +224,21 @@ class HERReplayBuffer(ReplayBuffer):
             replace=False,
         )
 
+        if her_ep_indices.size == 0:
+            return
+
         # Cache original meta
         self._altered_indices = unique_ep_indices.copy()
         self._original_meta = self._meta[self._altered_indices].copy()
 
         # Copy original obs and rew of the episodes, and the goals achieved after
-        # their transitions and after their future time steps
-        ep = self[unique_ep_indices]
-        ep_obs = ep.obs
+        # their transitions and after their future time steps. They are read from the
+        # storage, without frame stacking, as they are written back there.
         # to satisfy mypy
         # TODO: add protocol covering these batches
-        assert isinstance(ep_obs, Batch)
-        ep_rew = ep.rew
+        assert isinstance(self._meta.obs, Batch)
+        ep_obs = self._meta.obs[unique_ep_indices]
+        ep_rew = self._meta.rew[unique_ep_indices]
         ep_next_achieved_goal = self._next_achieved_goal(unique_ep_indices)
         future_achieved_goal = self._next_achieved_goal(future_t[unique_ep_close_indices])
 
@@ -204,32 +256,35 @@ class HERReplayBuffer(ReplayBuffer):
         assert ep_rew.shape == unique_ep_indices.shape
 
         # Re-write meta
-        assert isinstance(self._meta.obs, Batch)
         self._meta.obs[unique_ep_indices] = ep_obs
         if self._save_obs_next:
-            ep_obs_next = ep.obs_next
-            assert isinstance(ep_obs_next, Batch)
-            ep_obs_next.desired_goal[:, her_ep_indices] = new_goal
             assert isinstance(self._meta.obs_next, Batch)
+            ep_obs_next = self._meta.obs_next[unique_ep_indices]
+            ep_obs_next.desired_goal[:, her_ep_indices] = new_goal
             self._meta.obs_next[unique_ep_indices] = ep_obs_next
         self._meta.rew[unique_ep_indices] = ep_rew.astype(np.float32)
 
     def _next_achieved_goal(self, indices: np.ndarray) -> np.ndarray:
         """Return the goals achieved by the next observations of the given transitions.
 
-        They are read from the stored ``obs_next``. With ``ignore_obs_next=True`` only
-        its ``achieved_goal`` is kept, see :func:`store_next_achieved_goal`. Without
-        it, e.g. for transitions added without ``obs_next``, the achieved goal of the
-        following transition is used, which is the transition itself at the end of an
-        episode or at the newest transition.
+        With stored ``obs_next``, they are read from it. With ``ignore_obs_next=True``,
+        the next observation is the following transition's, except at the end of an
+        episode and at the newest transition, where it is the transition itself. There
+        the goal saved by :func:`store_next_achieved_goal` is used if the row received
+        one.
         """
-        if "obs_next" in self._meta.get_keys():
-            obs_next = self._meta.obs_next
-            assert isinstance(obs_next, Batch)
-            return obs_next.achieved_goal[indices]
-        obs = self._meta.obs
-        assert isinstance(obs, Batch)
-        return obs.achieved_goal[self.next(indices)]
+        keys = self._meta.get_keys()
+        if self._save_obs_next and "obs_next" in keys:
+            assert isinstance(self._meta.obs_next, Batch)
+            return self._meta.obs_next.achieved_goal[indices]
+        assert isinstance(self._meta.obs, Batch)
+        next_indices = self.next(indices)
+        next_goal = self._meta.obs.achieved_goal[next_indices]
+        obs_next = self._meta.obs_next if "obs_next" in keys else None
+        if isinstance(obs_next, Batch) and _SAVED_KEY in obs_next.get_keys():
+            saved = (next_indices == indices) & obs_next[_SAVED_KEY][indices]
+            next_goal[saved] = obs_next.achieved_goal[indices[saved]]
+        return next_goal
 
     def _compute_reward(
         self,

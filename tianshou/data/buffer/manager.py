@@ -7,7 +7,7 @@ from overrides import override
 
 from tianshou.data import HERReplayBuffer, PrioritizedReplayBuffer, ReplayBuffer
 from tianshou.data.batch import alloc_by_keys_diff, create_value
-from tianshou.data.buffer.her import store_next_achieved_goal
+from tianshou.data.buffer.her import select_next_achieved_goal, store_next_achieved_goal
 from tianshou.data.types import RolloutBatchProtocol
 
 
@@ -303,8 +303,9 @@ class HERReplayBufferManager(ReplayBufferManager):
         buffer_ids: np.ndarray | list[int] | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         self._restore_cache()
+        next_goal = select_next_achieved_goal(self, batch, batched=True)
         result = super().add(batch, buffer_ids)
-        if store_next_achieved_goal(self, batch, result[0]):
+        if store_next_achieved_goal(self, next_goal, result[0]):
             self._set_batch_for_children()
         return result
 

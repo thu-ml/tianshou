@@ -42,6 +42,11 @@
   goals and rewards. At the end of an episode and at the newest transition, they used the
   transition's own achieved goal instead of its successor's, so for an episode `0 -> 1 -> 2`
   the last transition was relabeled with goal `1` and rewarded for reaching it.
+* `HERReplayBuffer` and `HERVectorReplayBuffer` with `stack_num > 1` and
+  `save_only_last_obs=True` now relabel transitions. They read frame-stacked observations
+  and failed to write them back.
+* `HERReplayBuffer` and `HERVectorReplayBuffer` no longer call `compute_reward_fn` with
+  empty arrays when no sampled episode is selected for relabeling.
 * `BCQ` now perturbs the VAE's candidate next actions with the target perturbation model
   when computing critic targets, as in the paper. It used to bootstrap from the
   unperturbed VAE samples and never used `actor_perturbation_target`.

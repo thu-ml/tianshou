@@ -594,6 +594,184 @@ def test_herreplaybuffer_relabels_with_real_successor(
     assert np.array_equal(sampled.rew, expected_rew)
 
 
+def _her_goal_obs(position: float, frames: int = 0) -> dict[str, np.ndarray]:
+    obs = {
+        "observation": np.array([position]),
+        "achieved_goal": np.array([position]),
+        # the original goal is never reached, so all stored rewards are 0
+        "desired_goal": np.array([100.0]),
+    }
+    if frames:
+        obs = {key: np.stack([value] * frames) for key, value in obs.items()}
+    return obs
+
+
+def _her_match_reward(ag: np.ndarray, g: np.ndarray) -> np.ndarray:
+    return (np.abs(ag - g).sum(axis=-1) < 0.5).astype(np.float32)
+
+
+def _make_her_buffer(
+    vectorized: bool,
+    size: int,
+    compute_reward_fn: Any = _her_match_reward,
+    future_p: float | None = 1.0,
+    **kwargs: Any,
+) -> HERReplayBuffer | HERVectorReplayBuffer:
+    """Create a HER buffer, or a vector one with two sub-buffers of the given size."""
+    buf: HERReplayBuffer | HERVectorReplayBuffer
+    if vectorized:
+        buf = HERVectorReplayBuffer(
+            2 * size,
+            buffer_num=2,
+            compute_reward_fn=compute_reward_fn,
+            horizon=4,
+            **kwargs,
+        )
+        sub_buffers = list(buf.buffers)
+    else:
+        buf = HERReplayBuffer(size, compute_reward_fn=compute_reward_fn, horizon=4, **kwargs)
+        sub_buffers = [buf]
+    if future_p is not None:
+        for sub_buffer in sub_buffers:
+            sub_buffer.future_p = future_p
+    return buf
+
+
+def _add_her_transition(
+    buf: HERReplayBuffer | HERVectorReplayBuffer,
+    obs: dict[str, np.ndarray],
+    obs_next: dict[str, np.ndarray] | None,
+    terminated: bool = False,
+    rew: float = 0.0,
+) -> None:
+    """Add a transition, to both sub-buffers of a vector buffer."""
+    batch = Batch(obs=obs, act=0, rew=rew, terminated=terminated, truncated=False, info={})
+    if obs_next is not None:
+        batch.obs_next = obs_next
+    if isinstance(buf, HERVectorReplayBuffer):
+        buf.add(Batch.stack([batch, batch]), buffer_ids=[0, 1])
+    else:
+        buf.add(batch)
+
+
+@pytest.mark.parametrize("vectorized", [False, True])
+@pytest.mark.parametrize(
+    ("transitions", "expected_goal", "expected_rew"),
+    [
+        # (position, next position or None to omit obs_next, terminated)
+        # obs_next omitted on an interior row: the following observation supplies it
+        ([(10, None, False), (11, 11, True)], 11, [1, 1]),
+        # omitted on the last row: nothing better than the row's own achieved goal
+        ([(10, 11, False), (11, None, True)], 11, [1, 1]),
+        # the same, after a first episode filled both slots of the ring buffer
+        ([(20, 21, False), (21, 22, True), (10, 11, False), (11, None, True)], 11, [1, 1]),
+    ],
+)
+def test_herreplaybuffer_ignore_obs_next_partial_successors(
+    vectorized: bool,
+    transitions: list[tuple[int, int | None, bool]],
+    expected_goal: int,
+    expected_rew: list[float],
+) -> None:
+    """A saved successor goal is only used for the rows that received one."""
+    buf = _make_her_buffer(vectorized, 2, ignore_obs_next=True)
+    for pos, pos_next, terminated in transitions:
+        obs_next = None if pos_next is None else _her_goal_obs(pos_next)
+        _add_her_transition(buf, _her_goal_obs(pos), obs_next, terminated)
+
+    # the buffer keeps only the last episode
+    sampled, _ = buf.sample(0)
+    n_episodes = 2 if vectorized else 1
+    assert isinstance(sampled.obs, Batch)
+    assert np.array_equal(sampled.obs.desired_goal.ravel(), [expected_goal] * 2 * n_episodes)
+    assert np.array_equal(sampled.rew, expected_rew * n_episodes)
+
+
+@pytest.mark.parametrize("ignore_obs_next", [False, True])
+@pytest.mark.parametrize(
+    ("vectorized", "batched_add"),
+    [(False, False), (False, True), (True, True)],
+)
+def test_herreplaybuffer_save_only_last_obs(
+    ignore_obs_next: bool,
+    vectorized: bool,
+    batched_add: bool,
+) -> None:
+    """HER relabels stacked observations stored as their last frame."""
+    buf = _make_her_buffer(
+        vectorized,
+        4,
+        ignore_obs_next=ignore_obs_next,
+        stack_num=2,
+        save_only_last_obs=True,
+    )
+    n_episodes = 2 if vectorized else 1
+    for t in range(2):
+        batch = Batch(
+            obs=_her_goal_obs(t, frames=2),
+            act=0,
+            rew=0.0,
+            terminated=t == 1,
+            truncated=False,
+            obs_next=_her_goal_obs(t + 1, frames=2),
+            info={},
+        )
+        if vectorized:
+            buf.add(Batch.stack([batch, batch]), buffer_ids=[0, 1])
+        elif batched_add:
+            buf.add(Batch.stack([batch]), buffer_ids=[0])
+        else:
+            buf.add(batch)
+    assert len(buf) == 2 * n_episodes
+
+    sampled, _ = buf.sample(0)
+    assert isinstance(sampled.obs, Batch)
+    # the goal achieved after the last transition, in the last stacked frame
+    assert np.array_equal(sampled.obs.desired_goal[:, -1].ravel(), [2.0] * 2 * n_episodes)
+    assert np.array_equal(sampled.rew, [0.0, 1.0] * n_episodes)
+
+
+@pytest.mark.parametrize("vectorized", [False, True])
+def test_herreplaybuffer_ignore_obs_next_rejects_bad_successor_before_adding(
+    vectorized: bool,
+) -> None:
+    buf = _make_her_buffer(vectorized, 4, ignore_obs_next=True)
+    bad_obs_next = _her_goal_obs(1)
+    bad_obs_next["achieved_goal"] = np.array([1.0, 1.0])
+    with pytest.raises(ValueError):
+        _add_her_transition(buf, _her_goal_obs(0), bad_obs_next)
+    assert len(buf) == 0
+
+
+@pytest.mark.parametrize("ignore_obs_next", [False, True])
+@pytest.mark.parametrize("vectorized", [False, True])
+def test_herreplaybuffer_no_relabeled_episode(ignore_obs_next: bool, vectorized: bool) -> None:
+    """When no episode is selected for relabeling, the rewards stay as they are."""
+    calls = []
+
+    def compute_reward_fn(ag: np.ndarray, g: np.ndarray) -> np.ndarray:
+        calls.append(len(ag))
+        return (ag == g).reshape(len(ag), -1).all(axis=1).astype(np.float32)
+
+    # one episode and the default future_k=8: int(1 * 0.875) selects none
+    buf = _make_her_buffer(
+        vectorized,
+        4,
+        compute_reward_fn=compute_reward_fn,
+        future_p=None,
+        ignore_obs_next=ignore_obs_next,
+    )
+    for t in range(2):
+        _add_her_transition(buf, _her_goal_obs(t), _her_goal_obs(t + 1), t == 1, rew=t + 5.0)
+
+    sampled, _ = buf.sample(0)
+    n_episodes = 2 if vectorized else 1
+    assert calls == []
+    assert isinstance(sampled.obs, Batch)
+    assert np.array_equal(sampled.obs.desired_goal.ravel(), [100.0] * 2 * n_episodes)
+    assert np.array_equal(sampled.rew, [5.0, 6.0] * n_episodes)
+
+
 def test_update() -> None:
     buf1 = ReplayBuffer(4, stack_num=2)
     buf2 = ReplayBuffer(4, stack_num=2)
