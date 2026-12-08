@@ -10,17 +10,21 @@ from torch.utils.tensorboard import SummaryWriter
 from tianshou.utils import BaseLogger, TensorboardLogger, WandbLogger
 
 
-def _log_training_data_after_restore(logger: BaseLogger, log_dir: Path) -> list[int]:
-    """Log training data 10 and 100 env steps after the restored env step 1000.
+def _log_after_restore(logger: BaseLogger, log_dir: Path) -> dict[str, list[int]]:
+    """Log training and test data 10 and 100 env steps after the restored env step 1000.
 
-    :return: the env steps at which the logger wrote training data.
+    :return: the env steps at which the logger wrote training and test data.
     """
-    logger.log_training_data({"n_collected_steps": 10}, step=1010)
-    logger.log_training_data({"n_collected_steps": 90}, step=1100)
+    for step in (1010, 1100):
+        logger.log_training_data({"n_collected_steps": 10}, step=step)
+        logger.log_test_data({"n_collected_episodes": 1}, step=step)
     logger.finalize()
     ea = event_accumulator.EventAccumulator(str(log_dir))
     ea.Reload()
-    return [event.step for event in ea.scalars.Items("training/env_step")]
+    return {
+        scope: [event.step for event in ea.scalars.Items(f"{scope}/env_step")]
+        for scope in ("training", "test")
+    }
 
 
 class TestTensorBoardLogger:
@@ -97,7 +101,7 @@ class TestTensorBoardLogger:
         assert result == expected_output
 
     @staticmethod
-    def test_restore_data_continues_training_log_interval(tmp_path: Path) -> None:
+    def test_restore_data_continues_log_intervals(tmp_path: Path) -> None:
         def save_checkpoint_fn(epoch: int, env_step: int, update_step: int) -> str:
             return str(tmp_path / "checkpoint.pth")
 
@@ -105,14 +109,16 @@ class TestTensorBoardLogger:
         logger.save_data(3, 1000, 50, save_checkpoint_fn)
         logger.finalize()
 
-        restored_logger = TensorboardLogger(SummaryWriter(str(tmp_path)), training_interval=100)
+        restored_logger = TensorboardLogger(
+            SummaryWriter(str(tmp_path)), training_interval=100, test_interval=100
+        )
         assert restored_logger.restore_data() == (3, 1000, 50)
-        assert _log_training_data_after_restore(restored_logger, tmp_path) == [1100]
+        assert _log_after_restore(restored_logger, tmp_path) == {"training": [1100], "test": [1100]}
 
 
 class TestWandbLogger:
     @staticmethod
-    def test_restore_data_continues_training_log_interval(
+    def test_restore_data_continues_log_intervals(
         tmp_path: Path,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
@@ -127,7 +133,7 @@ class TestWandbLogger:
         monkeypatch.setattr(wandb, "run", None)
         monkeypatch.setattr(wandb, "init", Mock(return_value=wandb_run))
 
-        restored_logger = WandbLogger(training_interval=100)
+        restored_logger = WandbLogger(training_interval=100, test_interval=100)
         restored_logger.load(SummaryWriter(str(tmp_path)))
         assert restored_logger.restore_data() == (3, 1000, 50)
-        assert _log_training_data_after_restore(restored_logger, tmp_path) == [1100]
+        assert _log_after_restore(restored_logger, tmp_path) == {"training": [1100], "test": [1100]}

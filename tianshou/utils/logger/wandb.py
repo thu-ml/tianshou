@@ -176,14 +176,14 @@ class WandbLogger(BaseLogger):
 
         try:  # epoch / gradient_step
             epoch = checkpoint_artifact.metadata["save/epoch"]
-            self.last_save_step = self.last_log_test_step = epoch
+            self.last_save_step = epoch
             gradient_step = checkpoint_artifact.metadata["save/gradient_step"]
             self.last_log_update_step = gradient_step
         except KeyError:
             epoch, gradient_step = 0, 0
         try:  # offline trainer doesn't have env_step
             env_step = checkpoint_artifact.metadata["save/env_step"]
-            self.last_log_training_step = env_step
+            self.last_log_training_step = self.last_log_test_step = env_step
         except KeyError:
             env_step = 0
         return epoch, env_step, gradient_step

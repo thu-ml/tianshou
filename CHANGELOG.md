@@ -23,9 +23,9 @@
   `IQN` and `FQF` now prefer legal actions even when their scores tie the mask's fill value.
 * `Trainer.execute_epoch()` now returns the statistics of the epoch's last training
   collection in `EpochStats.train_collect_stat`. It used to be `None` for online trainers.
-* `TensorboardLogger` and `WandbLogger` now count `training_interval` from the restored env
-  step after `restore_data()`. When resuming with `resume_from_log=True`, they used to log the
-  first training collection regardless of `training_interval`.
+* `TensorboardLogger` and `WandbLogger` now count `training_interval` and `test_interval` from
+  the restored env step after `restore_data()`. When resuming with `resume_from_log=True`, they
+  used to log the first training collection and the first test regardless of these intervals.
 * `ReplayBuffer.add` and `ReplayBufferManager.add` now raise `ValueError` listing missing
   fields. Update handlers that caught `AttributeError` or `AssertionError` for these errors.
   Pass both `terminated` and `truncated`. The buffer derives `done` from them
