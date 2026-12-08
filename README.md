@@ -23,7 +23,7 @@ The [example](examples/cartpole.py) trains an MLP on **CartPole-v1** for 100 rou
 
 The default seed is 7. Try `--seed 2` for another run or `--rounds 2` for a quick setup check. To swap the MLP for a recurrent network, use `--model gru` or `--model lstm`.
 
-## From one update to a training loop
+## Collect, train and evaluate
 
 Save this as `train.py` in the repository root and run `python train.py`. CartPole has four observation values and two actions.
 
@@ -47,19 +47,13 @@ if __name__ == "__main__":
     np.random.seed(seed)
     torch.manual_seed(seed)
     model = MLP(4, 2)
-    policy = DQNPolicy(
-        model, discount_factor=0.999, estimation_step=10, eps=0.5, tau=0.01, clip_loss_grad=True
-    )
-    buffer = ReplayBuffer(size=4096, alpha=0.6)
+    policy = DQNPolicy(model, estimation_step=10, eps=0.5, tau=0.01, clip_loss_grad=True)
+    buffer = ReplayBuffer(size=4096)
     make_env = partial(gym.make, "CartPole-v1")
     with closing(SubprocVectorEnv([make_env] * 4, seed=seed)) as env:
         env.action_space.seed(seed)
         collector = Collector(policy, env, buffer)
         collector.collect(n_step=512, random=True)
-        print(policy.update(32, buffer))
-        batch = buffer.sample(64, history_len=8)
-        print(policy.learn(batch[:32], buffer=buffer))
-
         trainer = OffpolicyTrainer(
             collector, batch_size=128, step_per_collect=320, update_per_step=0.25
         )
@@ -70,11 +64,20 @@ if __name__ == "__main__":
         print("Mean return", np.mean(result.returns))
 ```
 
-The collector starts with at least 512 random steps across four environments. `policy.update(32, buffer)` samples and learns in one call. To select the rows yourself, use `buffer.sample` followed by `policy.learn`. The trainer then collects at least 320 steps per round and runs one update per four steps.
+The collector starts with at least 512 random steps across four environments. The trainer then collects at least 320 steps per round and runs one update per four steps.
 
-For CartPole, each target uses up to 10 rewards discounted by 0.999 per step. The example uses prioritized replay (`alpha=0.6`) and Huber loss (`clip_loss_grad=True`). After each update, `tau=0.01` moves the target network's weights 1% of the way toward the learned weights. During training, `eps=0.5` sets the probability of choosing a random action. `policy.eval()` turns exploration off.
+Replay sampling is uniform. Each target uses up to 10 rewards with the default discount factor of 0.99. The policy uses Huber loss (`clip_loss_grad=True`). After each update, `tau=0.01` moves the target network's weights 1% of the way toward the online network's weights. During training, `eps=0.5` sets the probability of choosing a random action. `policy.eval()` turns exploration off.
 
 A custom DQN network implements `forward(self, obs, state=None)` and returns `(q_values, next_state)`. For a feedforward model, `next_state` is `None`. With a [GRU or LSTM](examples/recurrent.py), the collector carries the state between decisions. During training, `history_len` defaults to one. Increase it in `buffer.sample` or on the trainer to backpropagate through several steps.
+
+## Update by hand
+
+After collecting experience, call `policy.update(32, buffer)` to sample and learn in one call. To inspect or select rows yourself, use `buffer.sample` and `policy.learn` for the update.
+
+```python
+batch = buffer.sample(64, history_len=8)
+print(policy.learn(batch[:32], buffer=buffer))
+```
 
 ## Choose a trainer
 

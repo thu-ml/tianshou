@@ -24,7 +24,7 @@ ruff format --check .
 ty check
 ```
 
-Run the [CartPole example](examples/cartpole.py) to compare a fresh sample with a selected batch, then train and evaluate. The three commands check case 24 by changing only the network.
+Run the [CartPole example](examples/cartpole.py) to train and evaluate DQN. The three commands check case 24 by changing only the network. The [manual update example](README.md#update-by-hand) shows how to select rows before learning.
 
 ```sh
 python -m examples.cartpole --rounds 2

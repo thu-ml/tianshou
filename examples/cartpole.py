@@ -1,4 +1,4 @@
-"""Go from a manual DQN update to training and evaluation on CartPole."""
+"""Train DQN on CartPole and evaluate the final policy."""
 
 import argparse
 from contextlib import closing
@@ -19,20 +19,12 @@ from tianshou.utils.net import MLP
 
 def train(model: nn.Module, rounds: int, seed: int) -> float:
     cartpole = partial(gym.make, "CartPole-v1")
-    policy = DQNPolicy(
-        model, discount_factor=0.999, estimation_step=10, eps=0.5, tau=0.01, clip_loss_grad=True
-    )
-    buffer = ReplayBuffer(size=4096, alpha=0.6)
+    policy = DQNPolicy(model, estimation_step=10, eps=0.5, tau=0.01, clip_loss_grad=True)
+    buffer = ReplayBuffer(size=4096)
     with closing(SubprocVectorEnv([cartpole] * 4, seed=seed)) as env:
         env.action_space.seed(seed)
         collector = Collector(policy, env, buffer)
         collector.collect(n_step=512, random=True)
-        print("Fresh sample", policy.update(32, buffer))
-
-        # Slicing keeps batch.buffer_indices and batch.weight aligned with batch.obs.
-        batch = buffer.sample(64, history_len=8)
-        print("Selected rows", policy.learn(batch[:32], buffer=buffer))
-
         trainer = OffpolicyTrainer(
             collector, batch_size=128, step_per_collect=320, update_per_step=0.25
         )
