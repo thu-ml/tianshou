@@ -264,6 +264,24 @@ def _nullable_slice(obj: _TArrLike, indices: np.ndarray) -> _TArrLike:
     return None  # type: ignore[unreachable]
 
 
+def _detached_copy(
+    hidden_state: np.ndarray | torch.Tensor | Batch | None,
+) -> np.ndarray | torch.Tensor | Batch | None:
+    """Return a copy of a hidden state that shares no memory with it and needs no gradient.
+
+    The collectors reset the rows of finished envs in place. On a copy, the reset doesn't change
+    the policy's state, doesn't reach rows that share memory (e.g. after `expand`) and works for
+    tensors that require grad. Tensors and arrays in a `Batch` are copied the same way.
+    """
+    if isinstance(hidden_state, torch.Tensor):
+        return hidden_state.detach().clone()
+    if isinstance(hidden_state, np.ndarray):
+        return hidden_state.copy()
+    if isinstance(hidden_state, Batch):
+        return Batch({key: _detached_copy(value) for key, value in hidden_state.items()})
+    return hidden_state
+
+
 def _dict_of_arr_to_arr_of_dicts(
     dict_of_arr: dict[str, np.ndarray | dict],
 ) -> np.ndarray:
@@ -746,7 +764,8 @@ class Collector(BaseCollector[TCollectStats], Generic[TCollectStats]):
                     f"The policy result should be a {Batch}, but got {type(policy_R)}",
                 )
 
-            hidden_state_RH = act_batch_RA.get("state", None)
+            # The collectors reset the state of finished envs in place, so they keep their own copy.
+            hidden_state_RH = _detached_copy(act_batch_RA.get("state", None))
             # TODO: do we need the conditional? Would be better to just add hidden_state which could be None
             if hidden_state_RH is not None:
                 policy_R.hidden_state = (
@@ -1103,7 +1122,7 @@ class Collector(BaseCollector[TCollectStats], Generic[TCollectStats]):
         last_hidden_state_RH: np.ndarray | torch.Tensor | Batch | None,
     ) -> None:
         if isinstance(last_hidden_state_RH, torch.Tensor):
-            last_hidden_state_RH[env_ind_local_D].zero_()  # type: ignore[index]
+            last_hidden_state_RH[env_ind_local_D] = 0  # type: ignore[index]
         elif isinstance(last_hidden_state_RH, np.ndarray):
             last_hidden_state_RH[env_ind_local_D] = (
                 None if last_hidden_state_RH.dtype == object else 0
