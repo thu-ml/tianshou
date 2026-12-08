@@ -219,8 +219,6 @@ class ContinuousActorProbabilistic(AbstractContinuousActorProbabilistic):
         state: T | None = None,
         info: dict[str, Any] | None = None,
     ) -> tuple[tuple[torch.Tensor, torch.Tensor], T | None]:
-        if info is None:
-            info = {}
         logits, hidden = self.preprocess(obs, state)
         mu = self.mu(logits)
         if not self._unbounded:
@@ -231,7 +229,7 @@ class ContinuousActorProbabilistic(AbstractContinuousActorProbabilistic):
             shape = [1] * len(mu.shape)
             shape[1] = -1
             sigma = (self.sigma_param.view(shape) + torch.zeros_like(mu)).exp()
-        return (mu, sigma), state
+        return (mu, sigma), hidden
 
 
 class RecurrentActorProb(nn.Module):
