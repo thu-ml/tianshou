@@ -130,14 +130,14 @@ class TensorboardLogger(BaseLogger):
 
         try:  # epoch / gradient_step
             epoch = ea.scalars.Items("save/epoch")[-1].step
-            self.last_save_step = self.last_log_test_step = epoch
+            self.last_save_step = epoch
             gradient_step = ea.scalars.Items("save/gradient_step")[-1].step
             self.last_log_update_step = gradient_step
         except KeyError:
             epoch, gradient_step = 0, 0
         try:  # offline trainer doesn't have env_step
             env_step = ea.scalars.Items("save/env_step")[-1].step
-            self.last_log_train_step = env_step
+            self.last_log_training_step = self.last_log_test_step = env_step
         except KeyError:
             env_step = 0
 
