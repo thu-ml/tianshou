@@ -152,6 +152,16 @@ class HERReplayBuffer(ReplayBuffer):
         return super().set_batch(batch)
 
     def update(self, buffer: Union["HERReplayBuffer", "ReplayBuffer"]) -> np.ndarray:
+        """Move the data from the given buffer to the current buffer.
+
+        With ``ignore_obs_next=True``, the goal achieved after the last transition of an
+        episode is only known for rows added with ``obs_next`` to a HER buffer (see
+        :func:`store_next_achieved_goal`). A buffer that doesn't keep these goals, such
+        as a plain :class:`~tianshou.data.ReplayBuffer`, provides none, even if every
+        transition had ``obs_next``. Episodes that end inside the imported data are then
+        never relabeled. To relabel transitions known to be complete, :meth:`add` them
+        with their ``obs_next`` instead.
+        """
         self._restore_cache()
         return super().update(buffer)
 
@@ -224,55 +234,57 @@ class HERReplayBuffer(ReplayBuffer):
             replace=False,
         )
 
-        # Rows stacked as earlier frames of the first sampled row of each episode.
-        # They precede it in the same episode and get the same goal.
-        ep_indices = unique_ep_indices
+        if her_ep_indices.size == 0:
+            return
+
+        # Rows of the selected episodes, including the rows stacked as earlier frames
+        # of their first sampled row. Those precede it in the same episode and get the
+        # same goal. Only these rows are cached and rewritten.
+        ep_indices = unique_ep_indices[:, her_ep_indices]
         for _ in range(self.stack_num - 1):
             ep_indices = np.vstack([self.prev(ep_indices[0]), ep_indices])
 
-        # The goals achieved after the episodes' transitions and after their future
-        # time steps. An episode whose last transition has no known successor keeps its
-        # original goal and rewards, as there is no goal to relabel it with consistently.
+        # The goals achieved after the episodes' transitions. An episode whose last
+        # transition has no known successor keeps its original goal and rewards, as
+        # there is no goal to relabel it with consistently.
         ep_next_achieved_goal, ep_next_known = self._next_achieved_goal(ep_indices)
-        future_achieved_goal, _ = self._next_achieved_goal(future_t[unique_ep_close_indices])
-        her_ep_indices = her_ep_indices[ep_next_known[:, her_ep_indices].all(axis=0)]
-
-        if her_ep_indices.size == 0:
+        relabeled = ep_next_known.all(axis=0)
+        if not relabeled.any():
             return
+        ep_indices = ep_indices[:, relabeled]
+        ep_next_achieved_goal = ep_next_achieved_goal[:, relabeled]
+        # The new goals: the goals achieved after the episodes' future time steps
+        future_indices = future_t[unique_ep_close_indices[her_ep_indices[relabeled]]]
+        new_goal, _ = self._next_achieved_goal(future_indices)
 
         # Cache original meta
         self._altered_indices = ep_indices.copy()
         self._original_meta = self._meta[self._altered_indices].copy()
 
-        # Copy original obs and rew of the episodes. They are read from the storage,
-        # without frame stacking, as they are written back there.
+        # Copy original obs of the episodes. They are read from the storage, without
+        # frame stacking, as they are written back there.
         # to satisfy mypy
         # TODO: add protocol covering these batches
         assert isinstance(self._meta.obs, Batch)
         ep_obs = self._meta.obs[ep_indices]
-        ep_rew = self._meta.rew[ep_indices]
 
         # Re-assign goals and rewards via broadcast assignment
-        new_goal = future_achieved_goal[None, her_ep_indices]
-        ep_obs.desired_goal[:, her_ep_indices] = new_goal
-        ep_rew[:, her_ep_indices] = self._compute_reward(
-            ep_next_achieved_goal[:, her_ep_indices],
-            ep_obs.desired_goal[:, her_ep_indices],
-        )
+        ep_obs.desired_goal[:] = new_goal[None]
+        ep_rew = self._compute_reward(ep_next_achieved_goal, ep_obs.desired_goal)
 
         # Sanity check
         assert ep_obs.desired_goal.shape[:2] == ep_indices.shape
         assert ep_obs.achieved_goal.shape[:2] == ep_indices.shape
         assert ep_rew.shape == ep_indices.shape
 
-        # Re-write meta
+        # Re-write meta. The rewards are converted to the stored dtype on assignment.
         self._meta.obs[ep_indices] = ep_obs
         if self._save_obs_next:
             assert isinstance(self._meta.obs_next, Batch)
             ep_obs_next = self._meta.obs_next[ep_indices]
-            ep_obs_next.desired_goal[:, her_ep_indices] = new_goal
+            ep_obs_next.desired_goal[:] = new_goal[None]
             self._meta.obs_next[ep_indices] = ep_obs_next
-        self._meta.rew[ep_indices] = ep_rew.astype(np.float32)
+        self._meta.rew[ep_indices] = ep_rew
 
     def _next_achieved_goal(self, indices: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Return the goals achieved by the next observations of the given transitions.

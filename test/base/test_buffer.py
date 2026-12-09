@@ -573,15 +573,25 @@ def _add_her_transition(
     terminated: bool = False,
     rew: float = 0.0,
     truncated: bool = False,
+    batched: bool = False,
 ) -> None:
-    """Add a transition, to both sub-buffers of a vector buffer."""
+    """Add a transition, to both sub-buffers of a vector buffer.
+
+    With ``batched=True``, a single buffer gets it as a batch with ``buffer_ids=[0]``.
+    """
     batch = Batch(obs=obs, act=0, rew=rew, terminated=terminated, truncated=truncated, info={})
     if obs_next is not None:
         batch.obs_next = obs_next
     if isinstance(buf, HERVectorReplayBuffer):
         buf.add(Batch.stack([batch, batch]), buffer_ids=[0, 1])
+    elif batched:
+        buf.add(Batch.stack([batch]), buffer_ids=[0])
     else:
         buf.add(batch)
+
+
+# 2**24 + 1 is not representable as float32, so a rounded reward would be noticed
+_HER_STORED_REW = 16777217.0
 
 
 @pytest.mark.parametrize("ignore_obs_next", [False, True])
@@ -629,20 +639,20 @@ def test_herreplaybuffer_relabels_with_real_successor(
         (2, [(10, None, False), (11, 11, True)], [11, 11], [1, 1]),
         # omitted on the last row: the successor is unknown, so the episode keeps its
         # original goal and rewards
-        (2, [(10, 11, False), (11, None, True)], [100, 100], [0, 0]),
+        (2, [(10, 11, False), (11, None, True)], [100, 100], [_HER_STORED_REW] * 2),
         # the same, after a first episode filled both slots of the ring buffer
         (
             2,
             [(20, 21, False), (21, 22, True), (10, 11, False), (11, None, True)],
             [100, 100],
-            [0, 0],
+            [_HER_STORED_REW] * 2,
         ),
         # the same, with the first episode kept: only that one is relabeled
         (
             4,
             [(20, 21, False), (21, 22, True), (10, 11, False), (11, None, True)],
             [22, 22, 100, 100],
-            [0, 1, 0, 0],
+            [0, 1, _HER_STORED_REW, _HER_STORED_REW],
         ),
     ],
 )
@@ -653,11 +663,14 @@ def test_herreplaybuffer_ignore_obs_next_partial_successors(
     expected_goal: list[float],
     expected_rew: list[float],
 ) -> None:
-    """A saved successor goal is only used for the rows that received one."""
+    """A saved successor goal is only used for the rows that received one.
+
+    Rows that are not relabeled keep their stored reward exactly.
+    """
     buf = _make_her_buffer(vectorized, size, ignore_obs_next=True)
     for pos, pos_next, terminated in transitions:
         obs_next = None if pos_next is None else _her_goal_obs(pos_next)
-        _add_her_transition(buf, _her_goal_obs(pos), obs_next, terminated)
+        _add_her_transition(buf, _her_goal_obs(pos), obs_next, terminated, _HER_STORED_REW)
 
     sampled, _ = buf.sample(0)
     n_episodes = 2 if vectorized else 1
@@ -731,21 +744,8 @@ def test_herreplaybuffer_save_only_last_obs(
     )
     n_episodes = 2 if vectorized else 1
     for t in range(2):
-        batch = Batch(
-            obs=_her_goal_obs(t, frames=2),
-            act=0,
-            rew=0.0,
-            terminated=t == 1,
-            truncated=False,
-            obs_next=_her_goal_obs(t + 1, frames=2),
-            info={},
-        )
-        if vectorized:
-            buf.add(Batch.stack([batch, batch]), buffer_ids=[0, 1])
-        elif batched_add:
-            buf.add(Batch.stack([batch]), buffer_ids=[0])
-        else:
-            buf.add(batch)
+        obs, obs_next = _her_goal_obs(t, frames=2), _her_goal_obs(t + 1, frames=2)
+        _add_her_transition(buf, obs, obs_next, t == 1, batched=batched_add)
     assert len(buf) == 2 * n_episodes
 
     sampled, _ = buf.sample(0)

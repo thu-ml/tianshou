@@ -50,6 +50,10 @@
   rows before the first sampled transition of the episode.
 * `HERReplayBuffer` and `HERVectorReplayBuffer` no longer call `compute_reward_fn` with
   empty arrays when no sampled episode is selected for relabeling.
+* `HERReplayBuffer` and `HERVectorReplayBuffer` now rewrite only the episodes they
+  relabel, and store relabeled rewards in the dtype of the stored rewards. All sampled
+  episodes used to be rewritten with their rewards cast to `float32`, so `float64` rewards
+  were rounded while sampled, including those of episodes that were not relabeled.
 * `BCQ` now perturbs the VAE's candidate next actions with the target perturbation model
   when computing critic targets, as in the paper. It used to bootstrap from the
   unperturbed VAE samples and never used `actor_perturbation_target`.
