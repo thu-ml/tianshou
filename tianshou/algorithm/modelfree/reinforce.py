@@ -22,7 +22,7 @@ from tianshou.data import (
     to_torch,
     to_torch_as,
 )
-from tianshou.data.batch import BatchProtocol, create_value
+from tianshou.data.batch import BatchProtocol
 from tianshou.data.types import (
     BatchWithReturnsProtocol,
     DistBatchProtocol,
@@ -174,17 +174,7 @@ class ProbabilisticActorPolicy(Policy):
         Will sample from the dist_fn, if appropriate.
         Returns a new object representing the processed batch data
         (contrary to other methods that modify the input batch inplace).
-
-        Recurrent policies record the sampled action's log probability and the
-        inputs used to choose it. An absent state lets the actor initialize itself.
-        The returned ``state`` is for the next decision.
         """
-        collecting = batch.get("act") is None
-        if collecting and state is not None:
-            # Advanced indexing copies even nested states before the actor can mutate
-            # them. Don't retain the rollout's computation graph in replay.
-            with torch.no_grad():
-                incoming = Batch(state=state)[np.arange(len(batch.obs))]
         action_dist_input_BD, hidden_BH = self.actor(batch.obs, state=state, info=batch.info)
         # in the case that self.action_type == "discrete", the dist should always be Categorical, and D=A
         # therefore action_dist_input_BD is equivalent to logits_BA
@@ -199,16 +189,6 @@ class ProbabilisticActorPolicy(Policy):
         )
         # act is of dimension BA in continuous case and of dimension B in discrete
         result = Batch(logits=action_dist_input_BD, act=act_B, state=hidden_BH, dist=dist)
-        if collecting and hidden_BH is not None:
-            # Collector stores the outgoing state separately as policy.hidden_state.
-            n = len(batch.obs)
-            if state is None:
-                # Replay needs a fixed shape even for rows where the actor initialized itself.
-                incoming = Batch(state=create_value(hidden_BH, n, stack=False))
-            incoming.initial = np.full(n, state is None)
-            # The transition's info comes from env.step, after the action was chosen.
-            incoming.info = batch.info
-            result.policy = Batch(recurrent=incoming, logp_old=dist.log_prob(act_B).detach())
         return cast(DistBatchProtocol, result)
 
 

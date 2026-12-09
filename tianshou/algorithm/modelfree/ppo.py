@@ -44,9 +44,14 @@ class PPO(A2C):
         max_batchsize: int = 256,
         gamma: float = 0.99,
         return_scaling: bool = False,
+        recurrent_info_keys: tuple[str, ...] = (),
     ) -> None:
         r"""
         :param policy: the policy containing the actor network.
+        :param recurrent_info_keys: top-level pre-step ``info`` fields the recurrent
+            actor needs during replay, e.g. ``("env_id",)``. The built-in actors
+            need none. Selected fields follow the usual ``Batch`` storage rules.
+            Pass the algorithm to the collector when sharing a policy.
         :param critic: the critic network. (s -> V(s))
         :param optim: the optimizer factory for the policy's actor network and the critic networks.
         :param eps_clip: determines the range of allowed change in the policy during a policy update:
@@ -134,6 +139,10 @@ class PPO(A2C):
         assert dual_clip is None or dual_clip > 1.0, (
             f"Dual-clip PPO parameter should greater than 1.0 but got {dual_clip}"
         )
+        if not isinstance(recurrent_info_keys, tuple) or not all(
+            isinstance(key, str) for key in recurrent_info_keys
+        ):
+            raise TypeError("recurrent_info_keys must be a tuple of field names")
 
         super().__init__(
             policy=policy,
@@ -152,6 +161,9 @@ class PPO(A2C):
         self.value_clip = value_clip
         self.advantage_normalization = advantage_normalization
         self.recompute_adv = recompute_advantage
+        # Collector(ppo.policy) can also request these inputs. Collector(algorithm)
+        # always uses that algorithm's requirements even if the policy is shared.
+        self._recurrent_info_keys = self.policy._recurrent_info_keys = recurrent_info_keys
 
     def _evaluate_actions(self, batch: LogpOldProtocol) -> tuple[torch.Tensor, torch.Tensor]:
         """Return the current action log probabilities and mean entropy."""

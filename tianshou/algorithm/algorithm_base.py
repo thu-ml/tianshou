@@ -160,6 +160,8 @@ class TrainingStatsWrapper(TrainingStats):
 class Policy(nn.Module, ABC):
     """Represents a policy, which provides the fundamental mapping from observations to actions."""
 
+    _recurrent_info_keys: tuple[str, ...] | None = None
+
     def __init__(
         self,
         action_space: gym.Space,
@@ -441,6 +443,8 @@ class Algorithm(torch.nn.Module, Generic[TPolicy, TTrainerParams], ABC):
     """
 
     _STATE_DICT_KEY_OPTIMIZERS = "_optimizers"
+    # None disables recurrent rollout recording. An empty tuple requests only state and logp.
+    _recurrent_info_keys: tuple[str, ...] | None = None
 
     def __init__(
         self,
@@ -971,6 +975,7 @@ class OnPolicyWrapperAlgorithm(
     ):
         super().__init__(policy=wrapped_algorithm.policy)
         self.wrapped_algorithm = wrapped_algorithm
+        self._recurrent_info_keys = wrapped_algorithm._recurrent_info_keys
 
     def _step_lr_schedulers(self) -> None:
         self.wrapped_algorithm._step_lr_schedulers()

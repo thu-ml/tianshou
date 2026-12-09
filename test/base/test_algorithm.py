@@ -8,7 +8,7 @@ import pytest
 import torch
 
 from test.base.env import MoveToRightEnv
-from tianshou.algorithm import DQN, PPO, ICMOnPolicyWrapper
+from tianshou.algorithm import A2C, DQN, PPO, ICMOnPolicyWrapper
 from tianshou.algorithm.algorithm_base import (
     OffPolicyAlgorithm,
     OffPolicyWrapperAlgorithm,
@@ -127,12 +127,15 @@ def test_nested_wrappers_step_all_lr_schedulers_once(
         assert owner.lr_schedulers[0].optimizer.param_groups[0]["lr"] == pytest.approx(2e-4)
 
 
-def _recurrent_ppo(actor: ActionReprNet, critic_inputs: int = 1) -> PPO:
+def _recurrent_ppo(
+    actor: ActionReprNet, critic_inputs: int = 1, info_keys: tuple[str, ...] = ()
+) -> PPO:
     return PPO(
         policy=DiscreteActorPolicy(actor=actor, action_space=gym.spaces.Discrete(2)),
         critic=DiscreteCritic(preprocess_net=Net(state_shape=critic_inputs, hidden_sizes=[4])),
         optim=AdamOptimizerFactory(),
         advantage_normalization=False,
+        recurrent_info_keys=info_keys,
     )
 
 
@@ -210,10 +213,10 @@ def test_ppo_replays_initial_state_and_pre_step_info() -> None:
             return torch.stack((score, -score), dim=1), Batch(h=h.detach())
 
     actor = Actor()
-    ppo = _recurrent_ppo(actor)
+    ppo = _recurrent_ppo(actor, info_keys=("env_id",))
     env = DummyVectorEnv([lambda: MoveToRightEnv(10)] * 2, wait_num=1)
     buffer = VectorReplayBuffer(4, len(env))
-    collector: AsyncCollector = AsyncCollector(ppo, env, buffer)
+    collector: AsyncCollector = AsyncCollector(ppo.policy, env, buffer)
     collector.collect(n_step=4, reset_before_collect=True)
     collector.close()
 
@@ -227,6 +230,28 @@ def test_ppo_replays_initial_state_and_pre_step_info() -> None:
     torch.testing.assert_close(logp, batch.logp_old)
     logp.sum().backward()
     assert actor.initial.grad is not None and actor.initial.grad.abs() > 0
+
+
+def test_recurrent_training_ignores_unused_reset_info() -> None:
+    class Env(MoveToRightEnv):
+        def reset(self, *args: Any, **kwargs: Any) -> tuple[Any, dict]:
+            obs, info = super().reset(*args, **kwargs)
+            # In replay a reset-only string would produce nulls on later rows.
+            return obs, dict(info, task="move right")
+
+    actor = Recurrent(layer_num=1, state_shape=1, action_shape=2, hidden_layer_size=4)
+    ppo = _recurrent_ppo(actor)
+    a2c = A2C(policy=ppo.policy, critic=ppo.critic, optim=AdamOptimizerFactory())
+    for algorithm in (ppo, a2c):
+        env = DummyVectorEnv([lambda: Env(10)] * 2, wait_num=1)
+        buffer = VectorReplayBuffer(4, len(env))
+        collector: AsyncCollector = AsyncCollector(algorithm, env, buffer)
+        with policy_within_training_step(algorithm.policy):
+            collector.collect(n_step=4, reset_before_collect=True)
+            algorithm.update(buffer, batch_size=4, repeat=1)
+        collector.close()
+        if algorithm is a2c:
+            assert set(buffer.policy.get_keys()) == {"hidden_state"}
 
 
 def test_icm_without_scheduler_steps_ppo_lr_once_per_update() -> None:

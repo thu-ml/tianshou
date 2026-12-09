@@ -4,8 +4,10 @@
 
 * Recurrent `PPO` now saves the sampled action's log probability at collection
   time. During training it evaluates the current policy from the state entering
-  the first real frame. Pre-step `info` follows the usual `Batch` rules. Gradients
-  flow through the whole window without counting replay padding.
+  the first real frame. Gradients flow through the window without counting replay
+  padding. If a custom recurrent actor reads `info`, list the fields it needs
+  in `PPO(..., recurrent_info_keys=("env_id",))`. By default no pre-step
+  `info` fields are stored.
   `policy.hidden_state` still holds the state for the next decision.
 * `PrioritizedReplayBuffer` and `PrioritizedVectorReplayBuffer` now respect `sample_avail=True`
   when stacking frames. Only transitions with a complete stack determine sampling
