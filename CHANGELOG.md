@@ -43,6 +43,25 @@
 * `PSRL(add_done_loop=True)` adds the terminal self-loop only when an episode terminates.
   Truncated episodes used to get it too, which added a self-transition and a zero reward
   for every action at the state where the episode was cut off.
+* `HERReplayBuffer` and `HERVectorReplayBuffer` created with `ignore_obs_next=True` now
+  compute relabeled rewards for the new goal. They used the original goal, so the rewards
+  of relabeled transitions never reflected the goals they were relabeled with.
+  These buffers now also keep the `achieved_goal` of `obs_next`, and use it for relabeled
+  goals and rewards. At the end of an episode and at the newest transition, they used the
+  transition's own achieved goal instead of its successor's, so for an episode `0 -> 1 -> 2`
+  the last transition was relabeled with goal `1` and rewarded for reaching it.
+  An episode whose last transition was added without `obs_next` keeps its original goal
+  and rewards, since the goal achieved after it is unknown.
+* `HERReplayBuffer` and `HERVectorReplayBuffer` with `stack_num > 1` now relabel
+  transitions. They read frame-stacked observations and failed to write them back.
+  All stacked frames of a relabeled observation get the new goal, including frames from
+  rows before the first sampled transition of the episode.
+* `HERReplayBuffer` and `HERVectorReplayBuffer` no longer call `compute_reward_fn` with
+  empty arrays when no sampled episode is selected for relabeling.
+* `HERReplayBuffer` and `HERVectorReplayBuffer` now rewrite only the episodes they
+  relabel, and store relabeled rewards in the dtype of the stored rewards. All sampled
+  episodes used to be rewritten with their rewards cast to `float32`, so `float64` rewards
+  were rounded while sampled, including those of episodes that were not relabeled.
 * `BCQ` now perturbs the VAE's candidate next actions with the target perturbation model
   when computing critic targets, as in the paper. It used to bootstrap from the
   unperturbed VAE samples and never used `actor_perturbation_target`.
