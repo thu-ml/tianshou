@@ -68,6 +68,8 @@
 
 * The network API reference now matches the constructor signatures and explains how
   `MLP`, `Net` and `BranchingNet` apply normalization and activation to hidden layers.
+* The documentation for `OnlineTrainingConfig.test_in_training` now links to
+  `ExperimentBuilder.with_epoch_stop_callback`.
 
 # Release 2.1.0 (2026-12-03)
 

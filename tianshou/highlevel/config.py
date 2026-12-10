@@ -209,7 +209,7 @@ class OnlineTrainingConfig(TrainingConfig):
     test_in_training: bool = False
     """
     Whether to apply a test step within a training step depending on the early stopping criterion
-    (see :meth:`~tianshou.highlevel.Experiment.with_epoch_stop_callback`) being satisfied based
+    (see :meth:`~tianshou.highlevel.experiment.ExperimentBuilder.with_epoch_stop_callback`) being satisfied based
     on the data collected within the training step.
     Specifically, after each collect step, we check whether the early stopping criterion
     would be satisfied by data we collected (provided that at least one episode was indeed completed, such
