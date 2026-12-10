@@ -68,10 +68,8 @@
 
 * The network API reference now matches the constructor signatures and explains how
   `MLP`, `Net` and `BranchingNet` apply normalization and activation to hidden layers.
-* `TrainingConfig.test_in_training` now links the early-stopping callback on
-  `ExperimentBuilder`, where it is defined. The reference pointed at
-  `tianshou.highlevel.Experiment`, which does not define it and is not exported under
-  that path, so the link did not resolve.
+* The documentation for `OnlineTrainingConfig.test_in_training` now links to
+  `ExperimentBuilder.with_epoch_stop_callback`.
 
 # Release 2.1.0 (2026-12-03)
 
