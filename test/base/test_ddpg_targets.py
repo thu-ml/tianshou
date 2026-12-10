@@ -8,14 +8,13 @@ from tianshou.algorithm import DDPG
 from tianshou.algorithm.modelfree.ddpg import ContinuousDeterministicPolicy
 from tianshou.algorithm.optim import AdamOptimizerFactory
 from tianshou.data import Batch, ReplayBuffer
+from tianshou.data.types import TObs
 from tianshou.utils.net.common import Net
 from tianshou.utils.net.continuous import ContinuousActorDeterministic, ContinuousCritic
 
 
 class _InfoActor(ContinuousActorDeterministic):
-    def forward(
-        self, obs: np.ndarray, state: Any = None, info: Any = None
-    ) -> tuple[torch.Tensor, Any]:
+    def forward(self, obs: TObs, state: Any = None, info: Any = None) -> tuple[torch.Tensor, Any]:
         return torch.as_tensor(info["action"], dtype=torch.float32), state
 
 
