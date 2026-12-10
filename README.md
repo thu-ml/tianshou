@@ -72,12 +72,14 @@ A custom DQN network implements `forward(self, obs, state=None)` and returns `(q
 
 ## Update by hand
 
-After collecting experience, call `policy.update(32, buffer)` to sample and learn in one call. To inspect or select rows yourself, use `buffer.sample` and `policy.learn` for the update.
+After collecting experience, call `policy.update(32, buffer)` to sample and learn in one call. If you have been evaluating, call `policy.train()` before resuming training. To select rows yourself, use `buffer.sample` and `policy.learn`.
 
 ```python
-batch = buffer.sample(64, history_len=8)
-print(policy.learn(batch[:32], buffer=buffer))
+batch, ids = buffer.sample(64, history_len=8)
+print(policy.learn(batch[:32], buffer=buffer, indices=ids[:32]))
 ```
+
+`ids[i]` is the replay slot for `batch[i]`. Apply the same selection to both and finish learning before adding to or resetting that buffer.
 
 ## Choose a trainer
 

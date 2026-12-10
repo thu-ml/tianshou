@@ -1,18 +1,19 @@
 """Policy-side n-step targets, goal relabelling and intrinsic rewards."""
 
 from collections.abc import Callable
-from typing import NamedTuple
+from copy import deepcopy
+from typing import NamedTuple, Self
 
 import numpy as np
 import torch
-from torch import Tensor
+from torch import Tensor, nn
 from typing_extensions import TypedDict
 
 from .._tree import tree_leaves
 from .._types import Array, Columns, Input
 from ..data import Batch, ReplayBuffer, take
-from ..utils.net import IntrinsicCuriosityModule
-from ..utils.net.common import features
+from ..utils.net import IntrinsicCuriosityModule, NoisyLinear
+from ..utils.net.common import features, optimize
 from .base import BasePolicy, mask
 
 type GoalReward = Callable[[Batch], tuple[Array, Array]]
@@ -34,7 +35,7 @@ def relabel(
     buffer: ReplayBuffer,
     ids: Array,
     positions: Array,
-    batch: Batch | Columns,
+    batch: Columns,
     path: Batch,
     evaluate: GoalReward,
     ratio: float,
@@ -53,7 +54,7 @@ def relabel(
     replace = np.random.rand(len(ids)) < ratio
     goal[replace] = achieved[replace]
     for key in ("obs", "obs_next"):
-        batch[key]["desired_goal"] = goal
+        batch[key] = dict(batch[key], desired_goal=goal)
         path[key]["desired_goal"] = goal[positions]
     changed = replace[positions]
     reward, terminated = evaluate(path)
@@ -90,12 +91,39 @@ class NStepPolicy(BasePolicy):
         self.gamma, self.n_step = gamma, estimation_step
         self.her = her if her_ratio else None
         self.her_ratio, self.icm = her_ratio, icm
+        self._targets: list[nn.Module] = []
 
+    def _target_mode(self, target: nn.Module) -> None:
+        target.eval()
+        for layer in target.modules():
+            if isinstance(layer, NoisyLinear):
+                layer.train(self.training)
+
+    def _target[M: nn.Module](self, model: M) -> M:
+        target = deepcopy(model).requires_grad_(False)
+        self._targets.append(target)
+        self._target_mode(target)
+        return target
+
+    def train(self, mode: bool = True) -> Self:
+        super().train(mode)
+        if mode:
+            for target in self._targets:
+                self._target_mode(target)
+        return self
+
+    @torch.no_grad()
     def compute_nstep_return(
-        self, batch: Batch | Columns, buffer: ReplayBuffer
+        self, batch: Batch | Columns, buffer: ReplayBuffer, indices: Array
     ) -> tuple[NStepReturn, dict[str, float]]:
-        """Follow batch.buffer_indices in the source buffer. HER relabels goals in batch."""
-        ids = batch["buffer_indices"]
+        """Inspect the returns for these slots without changing the sample or fitting ICM."""
+        ids = buffer._check_indices(indices, len(batch["act"]))
+        target, loss = self._nstep(dict(batch), buffer, ids, preview=True)
+        return target, {} if loss is None else {"icm": loss.item()}
+
+    def _nstep(
+        self, batch: Columns, buffer: ReplayBuffer, ids: Array, *, preview: bool = False
+    ) -> tuple[NStepReturn, Tensor | None]:
         chain = [ids]
         for _ in range(1, self.n_step):
             chain.append(buffer.next(chain[-1]))
@@ -127,8 +155,15 @@ class NStepPolicy(BasePolicy):
             if empty[~suppressed].any():
                 raise ValueError("no legal action at a state that requires bootstrapping")
             valid_actions = valid_actions | empty
-        aux = {} if self.icm is None else {"icm": self.icm.augment(path)}
-        reward = np.bincount(col, self.gamma**t * path["rew"], minlength=len(ids))
+        rewards, loss = path.rew, None
+        if self.icm is not None:
+            if preview:
+                # no_grad alone would still change a BatchNorm encoder's running statistics.
+                buffers = {k: v.clone() for k, v in self.icm.named_buffers()}
+                rewards, loss = torch.func.functional_call(self.icm, buffers, (path,))
+            else:
+                rewards, loss = self.icm(path)
+        reward = np.bincount(col, self.gamma**t * rewards, minlength=len(ids))
         device = self.device
         data = features(tail["obs_next"], device)
         # Distribution constructors can reject NaNs even before the bootstrap
@@ -140,28 +175,35 @@ class NStepPolicy(BasePolicy):
         extra = None
         if "history_len" in batch and self.n_step > 1:
             extra = np.where(np.arange(1, self.n_step) < k[:, None], links[1:].T, -1)
-        y, _ = self.inputs(buffer, batch, data, extra, goal=goal)
+        y, _ = self.inputs(buffer, batch, ids, data, extra, goal=goal)
         target = NStepReturn(
             reward=torch.as_tensor(reward, dtype=torch.float32, device=device),
             discount=torch.as_tensor(discount, dtype=torch.float32, device=device),
             obs_next=y,
             mask_next=valid_actions,
         )
-        return target, aux
+        return target, loss
 
     def optimize_batch(
         self, batch: Columns, x: Input, returns: NStepReturn
     ) -> tuple[dict[str, float], Tensor]:
         raise NotImplementedError
 
-    def learn(self, batch: Batch | Columns, *, buffer: ReplayBuffer) -> dict[str, float]:
-        if self.her:
-            batch = dict(batch, obs=dict(batch["obs"]), obs_next=dict(batch["obs_next"]))
-        target, aux = self.compute_nstep_return(batch, buffer)
-        device = target.reward.device
+    def learn(
+        self, batch: Batch | Columns, *, buffer: ReplayBuffer, indices: Array
+    ) -> dict[str, float]:
+        ids = buffer._check_indices(indices, len(batch["act"]))
+        if not len(ids):
+            raise ValueError("cannot learn from an empty batch")
+        batch = dict(batch)
+        target, loss = self._nstep(batch, buffer, ids)
+        # The policy can share the encoder. Finish its curiosity gradient before updating Q.
+        aux = {}
+        if self.icm is not None and loss is not None:
+            aux["icm"] = optimize(self.icm.optim, loss)
         goal = batch["obs"]["desired_goal"] if self.her else None
-        x, _ = self.inputs(buffer, batch, goal=goal)
-        batch = dict(batch, act=features(batch["act"], device))
+        x, _ = self.inputs(buffer, batch, ids, goal=goal)
+        batch["act"] = features(batch["act"], target.reward.device)
         metrics, priority = self.optimize_batch(batch, x, target)
-        buffer.update_weight(batch["buffer_indices"], priority)
+        buffer.update_weight(ids, priority)
         return metrics | aux

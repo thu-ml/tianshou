@@ -51,12 +51,12 @@ def test_wrapped_stacks_match_full_frames():
     buf.add(rows)
     rows.info["tag"][3]["t"] = -1
     buf = pickle.loads(pickle.dumps(buf))
-    sample = buf[:]
+    sample, ids = buf.sample()
     order = [3, 4, 6, 2, 5]
     assert [r.info["tag"]["t"] for r in sample] == order
     np.testing.assert_array_equal(sample.obs, rows.obs[order])
     np.testing.assert_array_equal(sample.obs_next, rows.obs_next[order])
-    ids = sample.buffer_indices
+    np.testing.assert_array_equal(ids, np.array(order) % len(buf))
     np.testing.assert_array_equal(buf.prev(ids), ids[[0, 0, 1, 3, 4]])
     np.testing.assert_array_equal(buf.next(ids), ids[[1, 2, 2, 3, 4]])
     sample.info["tag"][0]["t"] = -2
@@ -75,22 +75,22 @@ def test_priority_feedback_and_sampling():
     buf.set_beta(1)
     assert not hasattr(buf[:], "weight")  # Only random draws carry importance weights.
     np.random.seed(2)
-    draws = buf.sample(4096)
+    draws, ids = buf.sample(4096)
     mass = np.array([5, 2, 1])
-    freq = np.bincount(draws.buffer_indices) / len(draws)
+    freq = np.bincount(ids) / len(draws)
     np.testing.assert_allclose(freq, mass / mass.sum(), atol=0.03)
-    np.testing.assert_allclose(draws.weight, 1 / mass[draws.buffer_indices], rtol=1e-5)
+    np.testing.assert_allclose(draws.weight, 1 / mass[ids], rtol=1e-5)
     buf.update_weight(np.array([0]), [1])
     buf.add(rows[:1])  # replace the oldest row at the current maximum priority
-    sample = buf.sample(64)
-    np.testing.assert_allclose(
-        sample.weight, np.array([0.5, 0.5, 1])[sample.buffer_indices], rtol=1e-5
-    )
+    sample, ids = buf.sample(64)
+    np.testing.assert_allclose(sample.weight, np.array([0.5, 0.5, 1])[ids], rtol=1e-5)
     buf.reset()
     with pytest.raises(ValueError):
         buf.sample(1)
     buf.add(rows[:1])
-    assert buf.sample(2).weight.tolist() == [1, 1]
+    sample, ids = buf.sample(2)
+    assert sample.weight.tolist() == [1, 1] and ids.tolist() == [0, 0]
+    assert "buffer_indices" not in sample
 
 
 def test_replay_rejects_ambiguous_or_destructive_writes():
@@ -118,4 +118,4 @@ def test_replay_rejects_ambiguous_or_destructive_writes():
     with pytest.raises(ValueError):
         buf.set_beta(np.nan)
     assert buf[:].act.tolist() == rows.act.tolist()
-    assert (buf.sample(10).weight == 1).all()
+    assert (buf.sample(10)[0].weight == 1).all()

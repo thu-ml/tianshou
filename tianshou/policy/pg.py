@@ -14,7 +14,7 @@ from torch.nn.utils import parameters_to_vector, vector_to_parameters
 from torch.optim import Adam
 from typing_extensions import TypedDict
 
-from .._types import Columns, Input, OptimizerFactory, State
+from .._types import Array, Columns, Input, OptimizerFactory, State
 from ..data import Batch, ReplayBuffer, take
 from ..utils.net import IntrinsicCuriosityModule
 from ..utils.net.common import features, optimize
@@ -128,7 +128,7 @@ class PGPolicy(BasePolicy):
         return dist.log_prob(a)
 
     def prepare(self, batch: Columns, x: tuple[Input, State]) -> dict[str, float]:
-        return {} if self.icm is None else {"icm": self.icm.augment(batch)}
+        return {}
 
     @torch.no_grad()
     def compute_returns(self, batch: Columns, value: Tensor | None, state: State) -> Tensor:
@@ -161,20 +161,25 @@ class PGPolicy(BasePolicy):
         self.return_var.lerp_(var, fraction).add_(delta.square() * fraction * (1 - fraction))
         self.return_mean.add_(delta * fraction)
 
-    def learn(self, batch: Batch | Columns, *, buffer: ReplayBuffer) -> dict[str, float]:
-        if "end" not in batch or not len(batch["buffer_indices"]):
+    def learn(
+        self, batch: Batch | Columns, *, buffer: ReplayBuffer, indices: Array
+    ) -> dict[str, float]:
+        ids = buffer._check_indices(indices, len(batch["act"]))
+        if "end" not in batch or not len(ids):
             raise ValueError("expected a nonempty rollout from buffer.sample() or buffer[ids]")
         device = self.device
         batch = dict(batch)
         batch.setdefault("info", {})
-        x = self.inputs(buffer, batch)
+        x = self.inputs(buffer, batch, ids)
         # A row selection can remove a successor or put a different stream next.
-        ids = batch["buffer_indices"]
         end = batch["end"].copy()
         end[:-1] |= buffer.next(ids[:-1]) != ids[1:]
         end[-1] = True
         batch["end"] = end
         extra = self.prepare(batch, x)
+        if self.icm is not None:
+            batch["rew"], loss = self.icm(batch)
+            extra["icm"] = optimize(self.icm.optim, loss)
         batch["act"] = features(batch["act"], device)
         with torch.no_grad():
             old = v = state = None
@@ -190,7 +195,7 @@ class PGPolicy(BasePolicy):
                 v = torch.as_tensor(batch.get("value_old", v), device=device)
                 batch["value_old"] = v
             raw = self.compute_returns(batch, v, state)
-        metrics = self.optimize_rollout(buffer, batch, old, x)
+        metrics = self.optimize_rollout(buffer, batch, ids, old, x)
         if self.reward_normalization:
             self.update_return_stats(raw)
         return metrics | extra
@@ -202,7 +207,12 @@ class PGPolicy(BasePolicy):
         return F.mse_loss(value, batch["returns"])
 
     def optimize_rollout(
-        self, buffer: ReplayBuffer, batch: Columns, old: Distribution | None, x: tuple[Input, State]
+        self,
+        buffer: ReplayBuffer,
+        batch: Columns,
+        ids: Array,
+        old: Distribution | None,
+        x: tuple[Input, State],
     ) -> dict[str, float]:
         return {"policy": self.update_minibatch(batch, x)}
 
@@ -300,7 +310,12 @@ class PPOPolicy(A2CPolicy):
         return torch.maximum((value - target).square(), (clipped - target).square()).mean()
 
     def optimize_rollout(
-        self, buffer: ReplayBuffer, batch: Columns, old: Distribution | None, x: tuple[Input, State]
+        self,
+        buffer: ReplayBuffer,
+        batch: Columns,
+        ids: Array,
+        old: Distribution | None,
+        x: tuple[Input, State],
     ) -> dict[str, float]:
         values = []
         device = batch["act"].device
@@ -317,9 +332,10 @@ class PPOPolicy(A2CPolicy):
             shuffled = {k: v.index_select(0, index) for k, v in tensors.items()}
             for start in range(0, len(order), self.batch_size):
                 sl = slice(start, start + self.batch_size)
-                part = take(arrays, order[sl])
+                rows = order[sl]
+                part = take(arrays, rows)
                 part.update({k: v[sl] for k, v in shuffled.items()})
-                values.append(self.update_minibatch(part, self.inputs(buffer, part)))
+                values.append(self.update_minibatch(part, self.inputs(buffer, part, ids[rows])))
         return {"policy": float(np.mean(values))}
 
 
@@ -382,7 +398,12 @@ class NPGPolicy(A2CPolicy):
         self.advantage_normalization = advantage_normalization
 
     def optimize_rollout(
-        self, buffer: ReplayBuffer, batch: Columns, old: Distribution | None, x: tuple[Input, State]
+        self,
+        buffer: ReplayBuffer,
+        batch: Columns,
+        ids: Array,
+        old: Distribution | None,
+        x: tuple[Input, State],
     ) -> dict[str, float]:
         assert old is not None
         obs, state = x
@@ -481,8 +502,10 @@ class GAILPolicy(PPOPolicy):
         return scores.flatten()
 
     def prepare(self, batch: Columns, x: tuple[Input, State]) -> dict[str, float]:
-        expert = self.expert_buffer.sample(len(batch["act"]), history_len=batch.get("history_len"))
-        x_expert, _ = self.inputs(self.expert_buffer, expert)
+        expert, ids = self.expert_buffer.sample(
+            len(batch["act"]), history_len=batch.get("history_len")
+        )
+        x_expert, _ = self.inputs(self.expert_buffer, expert, ids)
         obs, _ = x
         loss = (
             F.softplus(-self.score(expert, x_expert)).mean()
@@ -490,4 +513,4 @@ class GAILPolicy(PPOPolicy):
         )
         disc_loss = optimize(self.disc_optim, loss)
         batch["rew"] = F.softplus(self.score(batch, obs)).detach().cpu().numpy()
-        return dict(super().prepare(batch, x), discriminator=disc_loss)
+        return {"discriminator": disc_loss}

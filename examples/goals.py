@@ -40,7 +40,7 @@ if __name__ == "__main__":
         act=(np.diff(x[:, 0]) > 0).astype(np.int32),
         obs_next={"observation": x[1:], "achieved_goal": x[1:], "desired_goal": goal},
         truncated=np.array([False, False, False, False, True]),
-        stream=np.zeros(5, np.int32),
+        stream=np.zeros(5, np.int32),  # Consecutive steps of one walker.
         info={},
         info_next={},
     )
@@ -52,5 +52,6 @@ if __name__ == "__main__":
     model = GoalNet(MLP(2, 2))
     icm = IntrinsicCuriosityModule(GoalNet(torch.nn.Linear(2, 16)), 16, 2)
     policy = DQNPolicy(model, estimation_step=3, her=reward, icm=icm)
-    print(policy.update(None, buffer))
-    print("Original rewards", buffer.sample().rew)
+    batch, ids = buffer.sample()
+    print(policy.learn(batch, buffer=buffer, indices=ids))
+    print("Original rewards", buffer[:].rew)

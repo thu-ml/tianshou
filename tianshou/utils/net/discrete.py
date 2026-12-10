@@ -8,9 +8,9 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 from torch.optim import Adam
 
-from ..._types import Columns, OptimizerFactory, State
+from ..._types import Array, Columns, OptimizerFactory, State
 from ...data import Batch
-from .common import _mlp, features, optimize
+from .common import _mlp, features
 
 
 class _AtariEncoder(nn.Sequential):
@@ -120,7 +120,8 @@ class IntrinsicCuriosityModule(nn.Module):
         self.action_dim = action_dim
         self.optim = optim(self.parameters())
 
-    def augment(self, batch: Batch | Columns) -> float:
+    def forward(self, batch: Batch | Columns) -> tuple[Array, Tensor]:
+        """Return augmented rewards and a differentiable loss."""
         device = next(self.parameters()).device
         x = self.encoder(features(batch["obs"], device))
         y = self.encoder(features(batch["obs_next"], device))
@@ -128,6 +129,6 @@ class IntrinsicCuriosityModule(nn.Module):
         logits = self.inverse(torch.cat([x, y], -1))
         pred = self.predictor(torch.cat([x, F.one_hot(a, self.action_dim).float()], -1))
         intrinsic = (pred - y.detach()).square().mean(-1)
-        batch["rew"] = batch["rew"] + self.reward_scale * intrinsic.detach().cpu().numpy()
+        rewards = batch["rew"] + self.reward_scale * intrinsic.detach().cpu().numpy()
         w = self.forward_loss_weight
-        return optimize(self.optim, (1 - w) * F.cross_entropy(logits, a) + w * intrinsic.mean())
+        return rewards, (1 - w) * F.cross_entropy(logits, a) + w * intrinsic.mean()

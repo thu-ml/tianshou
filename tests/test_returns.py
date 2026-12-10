@@ -1,3 +1,4 @@
+from copy import deepcopy
 from functools import partial
 
 import numpy as np
@@ -45,7 +46,7 @@ def test_her_stops_intrinsic_rewards_without_changing_samples():
     for key in ("obs", "obs_next"):
         rows[key] = {"observation": rows[key], "desired_goal": goal * 0, "achieved_goal": goal}
     buf = replay(rows)
-    batch = buf.sample(history_len=3)
+    batch, ids = buf.sample(history_len=3)
 
     def reward(path):
         hit = (path.obs_next["achieved_goal"] == path.obs["desired_goal"]).all(-1)
@@ -61,7 +62,38 @@ def test_her_stops_intrinsic_rewards_without_changing_samples():
     pytest.raises(ValueError, DQNPolicy, model, her=reward, her_ratio=1.5)
     p = DQNPolicy(GoalNet(model), her=reward, her_ratio=1, icm=icm, estimation_step=3)
     # Bonus = 0.25 * (2 * new goal)^2. Q starts at zero and the reward is 1.
-    assert p.learn(batch, buffer=buf)["loss"] == pytest.approx((2 * 2**2 + 3 * 5**2) / 5)
+    target, _ = p.compute_nstep_return(batch, buf, ids)
+    assert target.reward.tolist() == [2, 2, 5, 5, 5]
+    assert p.learn(batch, buffer=buf, indices=ids)["loss"] == pytest.approx(
+        (2 * 2**2 + 3 * 5**2) / 5
+    )
     for data in (batch, buf[:]):
         np.testing.assert_array_equal(data.rew, rows.rew)
         assert not data.obs["desired_goal"].any() and not data.obs_next["desired_goal"].any()
+
+
+def test_inspecting_two_step_return_does_not_train_icm():
+    buf = replay(lake()[:2])
+    batch, ids = buf.sample()
+    icm = IntrinsicCuriosityModule(nn.BatchNorm1d(4), 4, 4, reward_scale=1)
+    with torch.no_grad():
+        for param in icm.parameters():
+            param.zero_()
+        icm.encoder.get_parameter("bias").fill_(1)
+    q = constant(0, 0, 0, 0, dim=4)
+    q.insert(0, icm.encoder)  # Both optimizers use this encoder.
+    p = DQNPolicy(q, discount_factor=0.5, estimation_step=2, icm=icm, tau=0)
+    before = deepcopy(icm.state_dict())
+    ret, aux = p.compute_nstep_return(batch, buf, ids)
+    # Each step earns a bonus of one. The first return is 1 + .5 * 2.
+    assert ret.reward.tolist() == [2, 2]
+    torch.testing.assert_close(icm.state_dict(), before)
+    assert not icm.optim.state and all(param.grad is None for param in icm.parameters())
+    with pytest.raises(ValueError):
+        p.learn(batch[:1], buffer=buf, indices=ids)
+    with pytest.raises(ValueError):
+        p.learn(batch[:0], buffer=buf, indices=ids[:0])
+    assert p.learn(batch, buffer=buf, indices=ids) == {"loss": 4, **aux}
+    assert p.model_old.get_buffer("0.num_batches_tracked") == 0
+    bias = icm.predictor[-1].get_parameter("bias")
+    assert icm.optim.state[bias]["step"] == 1 and bias.abs().sum() > 0

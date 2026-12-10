@@ -1,7 +1,6 @@
 """Policy inference, device handling and finite-history evaluation."""
 
 from collections.abc import Callable
-from copy import deepcopy
 from functools import cache
 from operator import attrgetter
 from typing import Any, Self, cast
@@ -39,12 +38,10 @@ def index(x: Tensor, a: Tensor) -> Tensor:
     return x[torch.arange(len(a), device=x.device), a.long()]
 
 
-def frozen[M: nn.Module](m: M) -> M:
-    return deepcopy(m).requires_grad_(False)
-
-
 @torch.no_grad()
 def soft_update(target: nn.Module, source: nn.Module, tau: float) -> None:
+    if tau == 0:
+        return
     for t, p in zip(target.parameters(), source.parameters(), strict=True):
         t.lerp_(p, tau)
     for t, p in zip(target.buffers(), source.buffers(), strict=True):
@@ -154,10 +151,10 @@ class BasePolicy(nn.Module):
         self, sample_size: int | None, buffer: ReplayBuffer, *, history_len: int | None = None
     ) -> Metrics:
         """Sample once, then learn. None selects every row in stream order."""
-        batch = buffer.sample(sample_size, history_len=history_len)
-        return self.learn(batch, buffer=buffer)
+        batch, ids = buffer.sample(sample_size, history_len=history_len)
+        return self.learn(batch, buffer=buffer, indices=ids)
 
-    def learn(self, batch: Batch | Columns, *, buffer: ReplayBuffer) -> Metrics:
+    def learn(self, batch: Batch | Columns, *, buffer: ReplayBuffer, indices: Array) -> Metrics:
         raise NotImplementedError
 
     def _apply(self, fn: Callable[[Tensor], Tensor], recurse: bool = True) -> Self:
@@ -178,6 +175,7 @@ class BasePolicy(nn.Module):
         self,
         buffer: ReplayBuffer | None,
         batch: Batch | Columns,
+        indices: Array | None,
         tail: Obs | None = None,
         extra: Array | None = None,
         *,
@@ -193,9 +191,9 @@ class BasePolicy(nn.Module):
 
         @cache
         def load() -> tuple[list[tuple[Tensor, Obs, Tensor]], State]:
-            if buffer is None:
-                raise ValueError("a sampled history requires its replay buffer")
-            path = buffer.history(batch["buffer_indices"], length)
+            if buffer is None or indices is None:
+                raise ValueError("a sampled history requires its replay buffer and indices")
+            path = buffer.history(indices, length)
             before = None
             if state is not None:
                 starts = path[np.arange(len(path)), (path >= 0).argmax(1)]

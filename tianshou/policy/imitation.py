@@ -11,7 +11,7 @@ from torch.distributions import Categorical
 from torch.nn import functional as F
 from torch.optim import Adam
 
-from .._types import Columns, Input, OptimizerFactory, State
+from .._types import Array, Columns, Input, OptimizerFactory, State
 from ..data import Batch, ReplayBuffer
 from ..utils.net import MLP
 from ..utils.net.common import features, optimize
@@ -53,10 +53,18 @@ class ImitationPolicy(BasePolicy):
         return action, state
 
     def learn(
-        self, batch: Batch | Columns, *, buffer: ReplayBuffer | None = None
+        self,
+        batch: Batch | Columns,
+        *,
+        buffer: ReplayBuffer | None = None,
+        indices: Array | None = None,
     ) -> dict[str, float]:
+        if not len(batch["act"]):
+            raise ValueError("cannot learn from an empty batch")
         device = self.device
-        x, _ = self.inputs(buffer, batch)
+        if buffer is not None and indices is not None:
+            indices = buffer._check_indices(indices, len(batch["act"]))
+        x, _ = self.inputs(buffer, batch, indices)
         a = features(batch["act"], device)
         if self.continuous:
             loss = (_forward(self.model, x)[0].tanh() - a).square().mean(-1)

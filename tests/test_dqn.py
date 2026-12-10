@@ -43,14 +43,14 @@ def test_legal_actions_and_masked_huber_targets():
     p.set_eps(1)
     pytest.raises(ValueError, p.set_eps, -1)
     torch.manual_seed(7)
-    assert set(p(buf.sample(64)).act) == {0, 1}
+    assert set(p(buf.sample(64)[0]).act) == {0, 1}
     assert p.eval()(buf[:]).act.tolist() == [1, 1, 1]
     with pytest.raises(ValueError):
         p(Batch(obs=[[0]], info={"action_mask": [[0, 0, 0]]}))
     with pytest.raises(ValueError):
-        p.learn(buf[[2]], buffer=buf)
+        p.learn(buf[[2]], buffer=buf, indices=np.array([2]))
     # Only a true terminal can have no next action. Targets 5 and 1 give losses 2.5 and 0.5.
-    assert p.learn(buf[:2], buffer=buf)["loss"] == pytest.approx(1.5)
+    assert p.learn(buf[:2], buffer=buf, indices=np.arange(2))["loss"] == pytest.approx(1.5)
 
 
 def test_branching_dqn():

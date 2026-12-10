@@ -34,7 +34,7 @@ if __name__ == "__main__":
     torch.manual_seed(7)
     expert = demonstrations()
     bc = ImitationPolicy(MLP(4, 2))
-    pairs = expert.sample(32)
+    pairs, _ = expert.sample(32)
     print("BC from pairs", bc.learn({"obs": pairs.obs, "act": pairs.act}))
     print("BC from replay", OfflineTrainer(bc, expert, batch_size=32).run(10))
 

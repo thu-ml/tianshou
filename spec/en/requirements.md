@@ -29,7 +29,7 @@ The [use cases](#use-cases) give each user goal a stable number. Use the checkbo
 
 ### Replay and history
 
-- [ ] **16** Share bounded replay across interleaved trajectories. Draw random rows or read whole trajectories in order. Omit `stream` for independent transitions.
+- [ ] **16** Share bounded replay across interleaved trajectories. Draw random rows or read whole trajectories in order, with the replay indices returned separately. Omit `stream` for independent transitions.
 - [ ] **17** Use one-step TD returns by default. Choose a longer horizon or change the discount on existing data. Stop at the last available step of each segment.
 - [ ] **18** Choose uniform replay or PER. Adjust the importance weights during training. Update the correct anchors after duplication, shuffling or grouping by player.
 - [ ] **19** Train Atari agents under a memory budget. Store single-frame increments and reconstruct complete current and next stacks.
@@ -56,7 +56,7 @@ The [use cases](#use-cases) give each user goal a stable number. Use the checkbo
 - [ ] **34** Compare BCQ, CQL and TD3+BC on offline continuous-action data. Vary candidate counts, perturbation, conservative penalty and imitation trade-off.
 - [ ] **35** Compare Discrete BCQ, Discrete CQL and Discrete CRR on offline discrete-action data. Use quantile regression for Discrete CQL and control its conservative weight.
 - [ ] **36** Use HER to learn from achieved goals in unsuccessful episodes. Preserve the original trajectory.
-- [ ] **37** Choose an observation encoder for ICM and add its exploration bonus alone or with HER. Reusing a batch must never accumulate bonuses on top of earlier bonuses.
+- [ ] **37** Choose an observation encoder for ICM and add its exploration bonus alone or with HER. Inspect the return without training ICM. Reusing the batch must never accumulate bonuses.
 - [ ] **38** Add a TD loss or policy-gradient objective while reusing n-step, GAE or priority updates in the same family. Keep collection and scheduling unchanged.
 
 ### Multiple agents and models
@@ -78,7 +78,7 @@ The [use cases](#use-cases) give each user goal a stable number. Use the checkbo
 
 | Cases | Requirement | Minimum check | Specification |
 | --- | --- | --- | --- |
-| 01, 02 | Act, collect, sample and update independently. | Match a direct decision and memory with a collector call given the same inputs and random choices. Given identical samples in the same order, compare `update(64, buffer)`, `learn(batch, buffer=buffer)` and a trainer step. Check one draw and one priority write for a TD update. Direct learning must not resample. | [Usage](README.md#1-scope-and-usage) · [Actions](README.md#4-networks-actions-and-memory) |
+| 01, 02 | Act, collect, sample and update independently. | Match a direct decision and memory with a collector call given the same inputs and random choices. Given identical samples in the same order, compare `update(64, buffer)`, `learn(batch, buffer=buffer, indices=ids)` and a trainer step. Check one draw and one priority write for a TD update. Direct learning must not resample. | [Usage](README.md#1-scope-and-usage) · [Actions](README.md#4-networks-actions-and-memory) |
 | 10, 11 | Collect by step or episode and optionally prefill replay. | Resume policy decisions after random legal actions. Carry unfinished episodes across calls. By default, report all completions in the final batch with or without replay. Count steps once per environment and exclude resets. | [Collection](README.md#2-environments-collection-and-batches) |
 | 03 | Reuse data in `OffpolicyTrainer`. | Draw fresh rows for each update. Splitting the same completed steps across calls preserves the update count and the fractional remainder. | [Off-policy scheduling](README.md#6-three-training-loops) |
 | 04 | Use each policy version's data in a separate `OnpolicyTrainer` round. | Account for all feedback from the behavior policy, even with partial batches. Do not mix policy versions, silently overwrite unconsumed rows or report a failed update as successful. | [On-policy scheduling](README.md#6-three-training-loops) |
@@ -89,14 +89,14 @@ The [use cases](#use-cases) give each user goal a stable number. Use the checkbo
 | Cases | Requirement | Minimum check | Specification |
 | --- | --- | --- | --- |
 | 08, 09 | Use one collector for EnvPool and Python `SubprocVectorEnv`. | Check full Python batches and full or reordered partial EnvPool results. Pair actions and results per environment. Surface worker exceptions and stop collection after close. | [Environments](README.md#2-environments-collection-and-batches) |
-| 12 | Preserve nested observations and regular, copyable metadata. | `batch[rows]` must align strings, structured records and objects with `batch.obs` and `batch.buffer_indices`. Iteration yields `len(batch)` rows in order. `batch.keys()` gives column names. Construct two rows from lists and merge columns with `batch.update(batch=y)`. An integer selects one row and removes the batch axis. A one-element list or slice keeps it. Check repeated indices and empty masks. Mutate a nested input after `Batch(data, copy=True)` and check that the copy stays unchanged. Reuse environment buffers without corrupting history. Convert every observation leaf to a tensor and keep diagnostics in `info` on the host. | [Batches](README.md#2-environments-collection-and-batches) · [Inputs](README.md#4-networks-actions-and-memory) |
+| 12 | Preserve nested observations and regular, copyable metadata. | `batch[rows]` must align strings, structured records and objects with `batch.obs[rows]`. Iteration yields `len(batch)` rows in order. `batch.keys()` gives column names. Construct two rows from lists and merge columns with `batch.update(batch=y)`. An integer selects one row and removes the batch axis. A one-element list or slice keeps it. Check repeated indices and empty masks. Mutate a nested input after `Batch(data, copy=True)` and check that the copy stays unchanged. Reuse environment buffers without corrupting history. Convert every observation leaf to a tensor and keep diagnostics in `info` on the host. | [Batches](README.md#2-environments-collection-and-batches) · [Inputs](README.md#4-networks-actions-and-memory) |
 | 15 | Distinguish termination, external time limits and reset. | Switch each flag between booleans and integer `0/1`. Episode counts, hidden state resets, n-step targets and GAE must stay the same. Use different current and final masks. A true termination needs no final value. A time limit uses the real final observation. If a target needs a next action and none is legal, report the error. | [Counterexample](README.md#2-environments-collection-and-batches) · [Boundaries](README.md#returns-and-advantages) |
 
 ### Replay and multi-step learning
 
 | Cases | Requirement | Minimum check | Specification |
 | --- | --- | --- | --- |
-| 16 | Learn from interleaved trajectories or independent rows. | With no stream IDs, adjacent rows are independent. A full read covers every live row once. After wraparound, select slots by ID and verify both directions of each link. Complete learning and priority feedback on the original buffer before adding or resetting. Draw fresh samples after a write. | [Replay](README.md#3-replay-history-and-sampling) |
+| 16 | Learn from interleaved trajectories or independent rows. | With no stream IDs, adjacent rows are independent. A full read covers every live row once. After wraparound, compare `batch[rows]` from `batch, ids = buffer.sample()` with `buffer[ids[rows]]` and verify both directions of each link. Complete learning and priority feedback on the original buffer before adding or resetting. Draw fresh samples after a write. | [Replay](README.md#3-replay-history-and-sampling) |
 | 19, 20 | Store stacked observations incrementally. | After boundary frames, each additional continuous step costs about one frame. Recover both stacks pixel by pixel across life loss, resets and wraparound. | [Frames](README.md#3-replay-history-and-sampling) |
 | 17, 20 | Vary stack depth, training history and return horizon independently. | `sample` chooses the history length. The policy sets `estimation_step`. Both default to 1. At fixed anchors, varying history preserves raw frames, rewards and sampling weights. | [History](README.md#3-replay-history-and-sampling) · [Returns](README.md#returns-and-advantages) |
 | 18, 20 | Choose uniform sampling or PER. | Changing β affects subsequent weights and leaves sampling probabilities alone. Combine duplicate signals independently of order. Feed back unweighted errors at the sampled anchors even when returns end elsewhere. | [Priorities](README.md#3-replay-history-and-sampling) · [Feedback](README.md#5-policy-updates) |
@@ -124,11 +124,11 @@ The [use cases](#use-cases) give each user goal a stable number. Use the checkbo
 
 | Cases | Requirement | Minimum check | Specification |
 | --- | --- | --- | --- |
-| 26, 27, 28 | Compare DQN variants and handle branching actions. | Vary action selection, target evaluation, architecture or distribution representation independently. Check predictions and targets on a small fixed batch. | [Discrete Q-learning](algorithms.md#discrete-q-learning) |
+| 26, 27, 28 | Compare DQN variants and handle branching actions. | Vary action selection, target evaluation, architecture or distribution representation independently. Check predictions and targets on a small fixed batch. Separate targets keep their running statistics between synchronizations. | [Discrete Q-learning](algorithms.md#discrete-q-learning) |
 | 29 | Compare policy gradients under a common collection loop. | Use episodic returns, advantages with a baseline, clipping or trust regions, preserving the required behavior data. Vary the PPO clip and advantage normalization. Optionally recompute GAE between epochs. Keep the original action log probabilities and value clipping reference fixed. | [Policy gradients](algorithms.md#policy-gradients) |
 | 30 | Compare deterministic and stochastic policies and vary the number of critics. | Check targets, policy gradients, entropy and critic aggregation for the chosen algorithm. Exercise both directions of temperature adaptation and check the configured update schedule. | [Actor-critic](algorithms.md#off-policy-actor-critic) |
 | 38 | Add a loss or value estimate. | Reuse family-specific n-step, GAE and priority handling. Changing a target formula with the same inputs requires no recollection or replay format change. | [Updates](README.md#5-policy-updates) |
-| 36, 37 | Use HER, ICM or both on a trajectory. | Relabel goals, rewards and terminations together. With boolean flags in replay, switching the HER callback to equivalent integer flags must leave n-step targets unchanged. Give the ICM encoder the relabelled observations. Add bonuses on surviving steps only, once per use of the original data. | [Returns](README.md#returns-and-advantages) |
+| 36, 37 | Use HER, ICM or both on a trajectory. | Relabel goals, rewards and terminations together. With boolean flags in replay, switching the HER callback to equivalent integer flags must leave n-step targets unchanged. Give the ICM encoder the relabelled observations. Add bonuses on surviving steps only, once per use of the original data. Inspect returns without updating ICM, then fit it once per `learn`. | [Returns](README.md#returns-and-advantages) |
 
 ### Agents and dynamics
 

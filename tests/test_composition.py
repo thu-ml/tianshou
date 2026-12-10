@@ -23,10 +23,12 @@ def test_offline_bc_matches_manual_updates_on_pairs():
     assert (result.updates, result.samples, result.steps) == (2, 6, 0)
     np.random.seed(7)
     for _ in range(2):
-        sample = buf.sample(3)
+        sample, _ = buf.sample(3)
         ref.learn(Batch(obs=sample.obs, act=sample.act.astype(np.float32)))
     torch.testing.assert_close(p.state_dict(), ref.state_dict())
     np.testing.assert_array_equal(buf[:].act, data.act)
+    with pytest.raises(ValueError):
+        p.learn(buf[:0])
     with pytest.raises(ValueError):
         OfflineTrainer(p, buf, batch_size=0)
 
@@ -60,13 +62,18 @@ def test_per_feedback_uses_unweighted_error_and_skips_frozen_player():
     p = DQNPolicy(constant(0), target_update_freq=0)
     frozen = deepcopy(p).requires_grad_(False)
     team = MultiAgentPolicyManager([p, frozen, p])
+    team.eval().train()
+    assert p.model.training  # With no separate target, the online network must still train.
     rows = transitions(act=[0] * 3, rew=[2, 8, 3], terminated=[1] * 3)
     rows.info = {"players": {"id": [2, 1, 0]}}
     buf = replay(rows, alpha=1, beta=1)
-    sample = buf[[2, 1, 0]]
-    sample.weight = np.array([0.5, 1, 0.25], np.float32)
-    assert team.learn(sample, buffer=buf) == {"0": {"loss": (0.5 * 9 + 0.25 * 4) / 2}}
+    batch, ids = buf.sample()
+    take = [2, 1, 0, 2]
+    sample = batch[take]
+    sample.weight = np.array([0.5, 1, 0.25, 0.5], np.float32)
+    loss = (0.5 * 9 + 0.25 * 4 + 0.5 * 9) / 3
+    assert team.learn(sample, buffer=buf, indices=ids[take]) == {"0": {"loss": pytest.approx(loss)}}
     assert all(torch.count_nonzero(param) == 0 for param in frozen.parameters())
-    draws = buf.sample(64)
-    expected = np.array([1 / 2, 1, 1 / 3])[draws.buffer_indices]
+    draws, ids = buf.sample(64)
+    expected = np.array([1 / 2, 1, 1 / 3])[ids]
     np.testing.assert_allclose(draws.weight, expected, rtol=1e-5)

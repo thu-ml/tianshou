@@ -15,7 +15,6 @@ from ..utils.net.common import optimize
 from .base import (
     _forward,
     batch_size,
-    frozen,
     index,
     mask,
     masked,
@@ -50,7 +49,7 @@ class DQNPolicy(NStepPolicy):
         self.target_update_freq = 1 if target_update_freq is None else target_update_freq
         self.updates = 0
         self.model = model
-        self.model_old = frozen(model) if self.target_update_freq else model
+        self.model_old = self._target(model) if self.target_update_freq else model
         self.optim = optim(model.parameters())
         self.is_double, self.clip_loss_grad = is_double, clip_loss_grad
         self.set_eps(eps)

@@ -42,7 +42,8 @@ def test_recurrent_critic_uses_executed_actions(terminal):
     buf = replay(Batch(rows, stream=[0, 0, 0], truncated=[0, 0, 1]))
     actor = constant(np.arctanh(0.5))
     p = policy.DDPGPolicy(actor, [ActionSum()], gamma=0.5, estimation_step=2)
-    stats = p.learn(buf.sample(history_len=2)[[1]], buffer=buf)
+    batch, ids = buf.sample(history_len=2)
+    stats = p.learn(batch[[1]], buffer=buf, indices=ids[[1]])
     # Q = -1 + 1. At the time limit, bootstrap with Q = -1 + 1 + .25 + .5.
     target = 0 if terminal else 0.5**2 * 0.75
     assert stats["critic"] == pytest.approx(target**2)
@@ -57,11 +58,13 @@ def test_td3_noise_and_delay(noise, targets):
     actor = constant(np.arctanh(0.9), dim=3)
     critics = [critic(2, 1), critic(7)]
     p = policy.TD3Policy(actor, critics, policy_noise=noise, noise_clip=0.25, tau=1)
+    p.eval().train()
     torch.manual_seed(7)
     values = p.target_q(torch.from_numpy(rows.obs), None)
     # Q = 2 + a. Large noise hits the noise limit (-.25) or the action limit (1).
     torch.testing.assert_close(values.unique(), torch.tensor(targets))
     assert p.actor_old is not None
+    assert not any(m.training for m in (p.actor_old, *p.critics_old))
     delayed = (p.actor, p.actor_old, p.critics_old)
     before = deepcopy([m.state_dict() for m in delayed])
     p.update(None, buf)
@@ -122,7 +125,8 @@ def test_cql_multiplier_moves_toward_target_gap(threshold):
     p = policy.CQLPolicy(
         constant(0, 0, dim=3), [critic(0), critic(0)], lagrange_threshold=threshold
     )
-    first, second = [p.learn(buf[:], buffer=buf)["cql_alpha"] for _ in range(2)]
+    batch, ids = buf.sample()
+    first, second = [p.learn(batch, buffer=buf, indices=ids)["cql_alpha"] for _ in range(2)]
     assert second > first if threshold == 0 else second < first
 
 
@@ -204,7 +208,8 @@ def test_bcq_replays_observations_for_decoder_and_actions_for_actor_and_critic()
     np.testing.assert_array_equal(actor, expected)
     np.testing.assert_array_equal(critic, expected)
     # Replaying the prefix must not draw extra dropout masks in the latent head.
-    ret, _ = p.compute_nstep_return(buf.sample(history_len=2)[[1]], buf)
+    batch, ids = buf.sample(history_len=2)
+    ret, _ = p.compute_nstep_return(batch[[1]], buf, ids[[1]])
     torch.manual_seed(7)
     torch.testing.assert_close(p.target_q(ret.obs_next, None), torch.from_numpy(expected[:, 0]))
 

@@ -6,8 +6,8 @@ from torch import nn
 from torch.nn.functional import cross_entropy
 
 from examples.recurrent import Recurrent
-from tianshou.policy import DQNPolicy, ImitationPolicy
-from tianshou.utils.net import Atari, Dueling, NoisyLinear
+from tianshou.policy import C51Policy, DQNPolicy, ImitationPolicy
+from tianshou.utils.net import MLP, Atari, Dueling, NoisyLinear
 
 from .helpers import lake, replay
 
@@ -25,11 +25,11 @@ def test_recurrent_gradient_stops_at_window_or_episode_boundary(core, window, st
     expected = torch.autograd.grad(loss, tuple(model.parameters()))
     buf = replay(rows)
     p = ImitationPolicy(model)
-    batch = buf.sample(history_len=window)[[4]]
+    batch, ids = buf.sample(history_len=window)
     if window is not None:
         with pytest.raises(ValueError):
-            p.learn(batch)
-    p.learn(batch, buffer=buf)
+            p.learn(batch[[4]])
+    p.learn(batch[[4]], buffer=buf, indices=ids[[4]])
     torch.testing.assert_close(tuple(v.grad for v in model.parameters()), expected)
 
 
@@ -39,20 +39,24 @@ def test_stateless_history_preserves_dropout_and_running_stats():
             return super().forward(input.to(next(self.parameters()))), None
 
     torch.manual_seed(7)
-    p = DQNPolicy(Model(nn.Linear(4, 4), nn.BatchNorm1d(4), nn.Dropout()))
+    p = DQNPolicy(Model(nn.Linear(4, 4), nn.BatchNorm1d(4), nn.Dropout()), target_update_freq=2)
     ref = deepcopy(p)
     buf = replay(lake())
+    target = deepcopy(p.model_old.state_dict())
     ref.eval()(buf[:])  # Only the reference model has acted before learning.
     ref.train()
+    obs = torch.from_numpy(buf[:].obs)
     for policy, window in ((ref, 1), (p, 4)):
+        torch.testing.assert_close(policy.model_old(obs)[0], policy.model_old(obs)[0])
         torch.manual_seed(7)
         policy.update(None, buf, history_len=window)
+        torch.testing.assert_close(policy.model_old.state_dict(), target)
     torch.testing.assert_close(p.state_dict(), ref.state_dict())
-    torch.testing.assert_close(list(p.model_old.buffers()), list(p.model.buffers()))
 
     p.double()
     torch.testing.assert_close(p.optim.state_dict(), ref.optim.state_dict(), check_dtype=False)
     p.update(None, buf)  # Adam must be able to use the accumulated moments in the new dtype.
+    torch.testing.assert_close(p.model_old.state_dict(), p.model.state_dict())
 
 
 def test_atari_pixel_scale_and_noisy_dueling():
@@ -62,9 +66,14 @@ def test_atari_pixel_scale_and_noisy_dueling():
     scores, _ = net(pixels)
     torch.testing.assert_close(scores, net(pixels.float() / 255)[0])
     head = Dueling(3, 2, num_atoms=3, layer=NoisyLinear)
-    assert not torch.equal(head(scores), head(scores))
-    head.eval()
+    p = C51Policy(MLP(3, 3, (), head=lambda: head), num_atoms=3)
+    target = p.model_old
+    assert not torch.equal(target(scores)[0], target(scores)[0])
+    p.eval()
+    torch.testing.assert_close(target(scores)[0], target(scores)[0])
     q = head(scores).reshape(2, 2, 3)
     torch.testing.assert_close(q.mean(1), head.value(scores))
     adv = head.advantage(scores).reshape_as(q)
     torch.testing.assert_close(q[:, 0] - q[:, 1], adv[:, 0] - adv[:, 1])
+    p.train()
+    assert not torch.equal(target(scores)[0], target(scores)[0])

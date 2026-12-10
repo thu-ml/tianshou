@@ -3,8 +3,11 @@ from functools import partial
 import numpy as np
 import pytest
 import torch
+from torch import nn
 
+from examples.recurrent import Recurrent
 from tianshou.policy import GAILPolicy, NPGPolicy, PGPolicy, PPOPolicy, TRPOPolicy
+from tianshou.utils.net import IntrinsicCuriosityModule
 
 from .helpers import ActionSum, constant, lake, pendulum, replay, transitions
 
@@ -66,13 +69,41 @@ def test_ppo_recomputes_gapped_rollout_and_keeps_last_minibatch():
         optim=partial(torch.optim.SGD, lr=0.5),
     )
     with pytest.raises(ValueError):
-        p.learn(buf.sample(3), buffer=buf)
+        p.update(3, buf)
     # Three nonconsecutive moves with zero reward. Each bootstraps at V / 2.
-    p.learn(buf[[0, 2, 4]], buffer=buf)
+    ids = np.array([0, 2, 4])
+    p.learn(buf[ids], buffer=buf, indices=ids)
     assert (p.return_count, p.return_mean, p.return_var) == (3, 1, 0)
     # Only the bias learns. Target 1 gives 2 → 1.6 (clipped) → 1.3.
     # The next target is .65. Both minibatches contribute, giving .975 → .8125.
     assert critic.get_parameter("0.bias").item() == pytest.approx(0.8125)
+
+
+def test_ppo_shuffle_preserves_history_and_fits_icm_once():
+    torch.manual_seed(7)
+    np.random.seed(7)
+    rows = lake()
+    buf = replay(rows)
+    buf.add(rows[:2])  # The two episodes now occupy slots [2, 3, 4] and [0, 1].
+    icm = IntrinsicCuriosityModule(nn.Identity(), 4, 4, reward_scale=4)
+    for param in icm.predictor.parameters():
+        nn.init.zeros_(param)
+    p = PPOPolicy(
+        Recurrent(nn.GRU(4, 4), nn.Linear(4, 4)),
+        constant(0, dim=4),
+        icm=icm,
+        discount_factor=0.5,
+        gae_lambda=1,
+        batch_size=1,
+        recompute_advantage=True,
+        vf_coef=0,
+        ent_coef=0,
+        optim=partial(torch.optim.SGD, lr=0),
+    )
+    # One-hot next observations give a bonus of 1. Unchanged logits must give ratios of 1.
+    metrics = p.update(None, buf, history_len=3)
+    assert metrics["policy"] == pytest.approx(-np.mean([1.75, 1.5, 1, 2, 2]))
+    assert icm.optim.state[icm.predictor[-1].get_parameter("bias")]["step"] == 1
 
 
 def test_natural_gradient_and_trpo_backtracking():
@@ -88,7 +119,7 @@ def test_natural_gradient_and_trpo_backtracking():
         critic = constant(0)
         p = TRPOPolicy(constant(-5, 0), critic, max_kl=0.01, damping=1e-6, max_backtracks=tries)
         # Increasing the probability of the rare action violates the KL bound at full step.
-        result = p.learn(buf[:1], buffer=buf)
+        result = p.learn(buf[:1], buffer=buf, indices=np.array([0]))
         if tries:
             assert 0 < result["kl"] <= 0.01 and result["gain"] > 2
         else:
@@ -119,7 +150,8 @@ def test_gail_expert_and_policy_rewards(continuous):
         vf_coef=0,
         optim=partial(torch.optim.SGD, lr=0),
     )
-    metrics = p.learn(buf.sample(history_len=2)[[1]], buffer=buf)
+    batch, ids = buf.sample(history_len=2)
+    metrics = p.learn(batch[[1]], buffer=buf, indices=ids[[1]])
     # Expert score is 1. Add the policy's preceding action score (-.5 or -1).
     reward = np.logaddexp(0, 0.5 if continuous else 0)
     assert metrics["discriminator"] == pytest.approx(np.logaddexp(0, -1) + reward)

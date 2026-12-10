@@ -5,7 +5,7 @@ from torch import Tensor, nn
 from torch.nn import functional as F
 from torch.optim import Adam
 
-from tianshou._types import Columns, Metrics, Obs, OptimizerFactory, State
+from tianshou._types import Array, Columns, Metrics, Obs, OptimizerFactory, State
 from tianshou.data import Batch, ReplayBuffer, take
 from tianshou.policy import BasePolicy
 from tianshou.policy.base import masked
@@ -60,7 +60,11 @@ class Planner(BasePolicy):
         return masked(score.view(-1, n), valid).argmax(-1), None
 
     def learn(
-        self, batch: Batch | Columns, *, buffer: ReplayBuffer | None = None
+        self,
+        batch: Batch | Columns,
+        *,
+        buffer: ReplayBuffer | None = None,
+        indices: Array | None = None,
     ) -> dict[str, float]:
         return self.model.fit(batch)
 
@@ -104,12 +108,12 @@ class ShortRollout(BasePolicy):
             if not len(x):
                 break
 
-    def learn(self, batch: Batch | Columns, *, buffer: ReplayBuffer) -> Metrics:
+    def learn(self, batch: Batch | Columns, *, buffer: ReplayBuffer, indices: Array) -> Metrics:
         if buffer is self.model_buffer:
             raise ValueError("model rollouts need a separate replay buffer")
         fit = self.model.fit(batch)
         self.imagine(features(batch["obs"], self.device))
-        real = self.policy.learn(batch, buffer=buffer)
+        real = self.policy.learn(batch, buffer=buffer, indices=indices)
         return {
             "fit": fit,
             "real": real,

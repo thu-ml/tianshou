@@ -110,7 +110,7 @@ class ReplayBuffer:
 
     def add(self, batch: Batch | Columns, *, overwrite: bool = True) -> None:
         """Copy one batch. Rows from each stream must be in chronological order."""
-        for key in ("buffer_indices", "history_len", "end"):
+        for key in ("history_len", "end"):
             if key in batch:
                 raise ValueError(f"{key} is reserved for replay samples")
         if self.priorities is not None and "weight" in batch:
@@ -228,7 +228,6 @@ class ReplayBuffer:
 
     def _batch(self, ids: Array, length: int, *, with_end: bool) -> Batch:
         batch = self.read(ids)
-        batch["buffer_indices"] = ids
         if "stream" in self.data or "rew" in self.data:
             batch["history_len"] = length
             if with_end:
@@ -239,7 +238,7 @@ class ReplayBuffer:
         """Select live slots. As in 0.4.x, buffer[:] reads all rows in trajectory order."""
         if isinstance(index, slice):
             if index == slice(None) and len(self):
-                return self.sample()
+                return self.sample()[0]
             ids = np.arange(*index.indices(len(self)))
         else:
             ids = np.asarray(index.numpy(force=True) if isinstance(index, Tensor) else index)
@@ -255,10 +254,12 @@ class ReplayBuffer:
         batch = self._batch(ids.reshape(-1), 1, with_end=True)
         return batch[0] if ids.ndim == 0 else batch
 
-    def sample(self, batch_size: int | None = None, *, history_len: int | None = None) -> Batch:
-        """Draw with replacement, or read all rows in stream order.
+    def sample(
+        self, batch_size: int | None = None, *, history_len: int | None = None
+    ) -> tuple[Batch, Array]:
+        """Return rows and their slot indices. None reads all rows in stream order.
 
-        History includes the selected row and defaults to one step.
+        Random draws use replacement. History includes the selected row and defaults to one step.
         Use the indices with this buffer before its next add or reset, including PER feedback.
         """
         if not len(self) or (
@@ -280,24 +281,28 @@ class ReplayBuffer:
         batch = self._batch(ids, length, with_end=batch_size is None)
         if weight is not None:
             batch["weight"] = weight.astype(np.float32)
-        return batch
+        return batch, ids
 
     def set_beta(self, beta: float) -> None:
         if self.priorities is None or not 0 <= beta < np.inf:
             raise ValueError("set_beta requires PER and a finite nonnegative exponent")
         self.priorities.beta = beta
 
-    def update_weight(self, index: Array, new_weight: ArrayLike | Tensor | None) -> None:
-        """Pair the selected batch.buffer_indices with unweighted errors in the same order."""
-        if self.priorities is None or new_weight is None:
-            return
-        if not isinstance(index, np.ndarray) or index.ndim != 1 or index.dtype.kind not in "iu":
-            raise ValueError("pass batch.buffer_indices as a vector of integers")
+    def _check_indices(self, index: Array, size: int) -> Array:
+        index = np.asarray(index)
+        if index.shape != (size,) or index.dtype.kind not in "iu":
+            raise ValueError("expected one integer replay index per row")
         if ((index < 0) | (index >= len(self))).any():
             raise IndexError("replay index out of range")
+        return index.astype(np.intp, copy=False)
+
+    def update_weight(self, index: Array, new_weight: ArrayLike | Tensor | None) -> None:
+        """Pair sampled indices with unweighted errors in the same order."""
+        if self.priorities is None or new_weight is None:
+            return
         if isinstance(new_weight, Tensor):
             new_weight = new_weight.detach().cpu().numpy()
         errors = np.asarray(new_weight)
-        if errors.shape != index.shape or not np.isfinite(errors).all():
+        if errors.ndim != 1 or not np.isfinite(errors).all():
             raise ValueError("expected one finite error per sampled row")
-        self.priorities.set(index.astype(np.intp, copy=False), errors)
+        self.priorities.set(self._check_indices(index, len(errors)), errors)

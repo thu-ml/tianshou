@@ -35,8 +35,8 @@ collector.collect(n_step=256)
 metrics = policy.update(128, buffer)
 
 # 第二次更新时，自己挑选样本。
-batch = buffer.sample(256, history_len=8)
-metrics = policy.learn(batch[:128], buffer=buffer)
+batch, ids = buffer.sample(256, history_len=8)
+metrics = policy.learn(batch[:128], buffer=buffer, indices=ids[:128])
 
 # 不需要轨迹的离散行为克隆可直接学习一批示范。
 bc.learn({"obs": observations, "act": actions})
@@ -54,7 +54,7 @@ y, next_state = net(obs, state=None)
 
 创建 Collector 时传一次策略、环境和可选的回放池。省略回放池时，采集只返回统计结果。两个在线 Trainer 直接使用训练 Collector 的策略和回放池。手写同样的采集和更新步骤应得到相同结果。
 
-`policy.update(size, buffer, history_len=L)` 调用一次 `buffer.sample`，再把结果交给 `policy.learn(batch, buffer=buffer)`。On-policy 用 `buffer.sample()` 或 `policy.update(None, buffer)` 取整轮轨迹。直接调用 `learn` 就用传入的样本，不会再抽一次。回放池提供相邻记录并接收优先级反馈。BC 也能直接从示范对学习。
+`policy.update(size, buffer, history_len=L)` 调用一次 `buffer.sample`，再调用 `policy.learn(batch, buffer=buffer, indices=ids)`。On-policy 用 `batch, ids = buffer.sample()` 或 `policy.update(None, buffer)` 取整轮轨迹。直接调用 `learn` 就用传入的样本，不会再抽一次。回放池提供相邻记录并接收优先级反馈。BC 也能直接从示范对学习。
 
 ## 2. 环境、采集和批次
 
@@ -65,7 +65,7 @@ y, next_state = net(obs, state=None)
 | VecEnv | 沿用 [EnvPool](https://envpool.readthedocs.io/en/latest/content/python_interface.html) 的 `async_reset / recv / send(action, env_id) / close`。同一环境最多一个在途命令。终止后先交付真实末观测，下次重置只交付初态 | 给同一组确定性环境相同的逐环境动作，比较串行、整批和分批收发的逐环境结果。Python 子进程版覆盖启动、异常传播与关闭，失败不能变成一条成功经验 |
 | Collector | 按数据来源、环境和玩家身份配对。决策使用动作前的观测和信息，学习能取到真实反馈。重置占位不调用策略 | 固定各流的动作和反馈，只打乱流之间的到达顺序。逐流逐步与串行记录比较，检查每个动作恰好完成一次。把零奖励和非零计时器放在重置附近，仍应配对正确 |
 | 采集预算与统计 | 用正整数指定步数或回合数。达到下限时默认统计整批结果。`exact=True` 事先均分回合名额，同一个 Collector 下次从上次分完余数的下一个环境继续。只报告名额内的回报和长度。所有已完成的环境步都计数，绑定回放池时写入全部经验。未结束的回合跨调用延续 | 4 个环境每步同时结束一局，`n_episode=10` 共走 12 步。默认报告 12 局，`exact=True` 报告 10 局。连续两次的名额分别是 `[3,3,2,2]` 和 `[2,2,3,3]`。有无回放池都要验证，再测不同回合长度和分批返回。拒绝同时使用 `exact=True` 和 `n_step` |
-| Batch | 接收规整的字典。采样和推理返回 `Batch`。顶层用 `b.obs` 或 `b["obs"]` 取列，`b[ids]` 取行，`len(b)` 返回行数。字段与方法同名时用字符串键。嵌套字典和元组保持原结构，`info` 能携带可复制的附加信息 | 覆盖空批、单行、布尔掩码和重复索引。若 `b.obs.shape == (64, 4)`，`b[0].obs` 的形状是 `(4,)`，`b[:1].obs` 和 `b[[0]].obs` 的形状都是 `(1, 4)`。按 `[2, 0, 2]` 重排，逐行检查观测、记忆、掩码、权重和索引。窗口长度不变。环境复用数组后，已存的值保持不变 |
+| Batch | 接收规整的字典。抽出的样本和策略输出都用 `Batch` 表示。顶层用 `b.obs` 或 `b["obs"]` 取列，`b[rows]` 取行，`len(b)` 返回行数。字段与方法同名时用字符串键。嵌套字典和元组保持原结构，`info` 能携带可复制的附加信息 | 覆盖空批、单行、布尔掩码和重复索引。若 `b.obs.shape == (64, 4)`，`b[0].obs` 的形状是 `(4,)`，`b[:1].obs` 和 `b[[0]].obs` 的形状都是 `(1, 4)`。按 `[2, 0, 2]` 重排，逐行检查观测、记忆、掩码和权重。窗口长度不变。环境复用数组后，已存的值保持不变 |
 
 **[用例 11](requirements.md#接入和采集环境)是可选的随机预采集。** 例如回放池只有两条经验，有放回地抽 128 条也最多只有两条不同的记录。可以先在同一个 Collector 上用 `random=True` 收集更多经验，再交给 off-policy 算法继续训练。有现成数据或希望从第一步就用学习策略时可跳过。
 
@@ -83,7 +83,7 @@ y, next_state = net(obs, state=None)
 
 各列的首维对应行。`for row in b` 按顺序逐行取出 `b[i]`。用 `b.keys()` 取列名、`b.values()` 取整列、`b.items()` 取列名和对应的整列。`dict(b)` 保留各列的值，`print(b)` 显示列名和数据。三行两列时，`list(b)` 有三项，`list(b.keys())` 有两项。`len(Batch())` 为零，`Batch()[0]` 会抛出 `IndexError`。
 
-`buffer.sample(2)` 返回一个 `Batch`。沿用 0.4.x 的写法 `batch, ids = buffer.sample(2)`，第一行会赋给 `batch`，第二行会赋给 `ids`，不会报错。请写 `batch = buffer.sample(2)`，再用 `batch.buffer_indices` 取索引。
+沿用 0.4.x 的写法 `batch, ids = buffer.sample(2)`，得到一个两行的 `Batch` 和一个形状为 `(2,)` 的 NumPy 整数数组。`buffer.sample(2)[0]` 取出整批数据，`batch[0]` 取出其中的第一行。
 
 **跨模块反例。** 某步时间截断，当前只允许动作 0，末观测只允许动作 1。若奖励为 1、折扣为 0.5、末状态 Q 值为 `[2, 10]`，目标应为 6。回放没有下一行也要算对，还应能读回环境在末状态给出的额外信息。用初态或当前掩码代替末状态都会出错。
 
@@ -94,15 +94,17 @@ y, next_state = net(obs, state=None)
 | 模块 | 对外行为 | 需要验证的性质 |
 | --- | --- | --- |
 | `ReplayBuffer` | 各条轨迹共享容量，按写入顺序淘汰。只有来源、环境、玩家和回合都相同的连续记录才能相连。省略 `stream` 时每行独立 | 交错写入并循环覆盖后，对照最后 C 行。对于 `A0, B0, B1, A1`，A0 的下一步是 A1。去掉轨迹编号再请求多步回报和历史，每行应只使用自身这一步 |
-| 全量与随机采样 | 全量读取按流内时间顺序返回所有在池记录，每行一次。独立行按写入顺序返回。默认均匀、有放回地抽样。`batch.buffer_indices` 是各行在原池的位置 | 重排、重复和分组后位置仍对齐。写入时拒绝顶层的 `buffer_indices`、`history_len` 和 `end`。启用 PER 时另保留 `weight`，压缩帧栈时另保留 `frame`。用户的 `indices` 和 `version` 以及 `info` 里的上述同名字段都原样保留 |
+| 全量与随机采样 | `batch, ids = buffer.sample(n)` 分别返回样本和各行在池中的槽位。省略 `n` 或传 `None` 就取全池，每条流内按时间排序，独立行按写入顺序排列。`n` 为正整数时有放回地抽取 `n` 行，默认均匀采样 | 重排、重复或分组时，`batch[rows]` 对应 `ids[rows]`。写入时保留字段名 `history_len` 和 `end`，启用 PER 时另保留 `weight`，压缩帧栈时另保留 `frame`。用户的 `indices` 和 `version` 等列以及 `info` 里的上述同名字段都原样保留 |
 | 样本有效期 | 在原池中用完这批索引，完成学习和优先级回写后，才能往池里追加经验或清空它。调用方负责保证这个顺序。写入后复用旧索引或把索引用在别的池上，可能读写另一条经验而不报错 | 记录三个 Trainer 从采样到学习和回写的调用顺序。用 `A0, A1, B0, B1` 填满四个位置。完成更新后追加 `B2`，再采样。此时 `A1` 没有可见前驱，`B1` 的后继是 `B2` |
 | 帧栈 | 设置 `stack_num=K` 后按增量储存 Atari 画面。提供流编号和相邻时刻重叠的帧栈。除段首的帧外，连续轨迹每步只存一张新画面，可以还原当前和下一帧栈 | 掉命、重置、交错写入和覆盖时逐像素对照原始帧栈。额外的边界测试可取 K = 1、从回合中途开始或容量小于 K |
 | 训练历史 | 采样时选择回看长度 L，默认 1。窗口以抽中的这一步结尾，按时间顺序包含同一回合内最多 L 次连续观测。策略决定从这一步起最多取多少步奖励 | 同一网络和回放池先后取不同 L，与按流逆向查找的结果比较。独立改变 K、L、n，例如 `4, 8, 3`。固定起点时，改变 L 不应改变帧内容、奖励序列或起点权重 |
 | 优先回放 | 以起点为单位抽样和更新。只对有信号的起点回写本次未加权的误差。默认将同一批同一位置的信号按绝对值取最大 | 对照小表直接计算概率和权重。重排重复索引，结果不变。旧值为 9，本批收到 −2 与 3，合并值应为 3。改变末行位置不能将回写转移到末行 |
 
-按轨迹写入时始终提供 `stream`。同一个编号同时只对应一条连续轨迹，遇到 `terminated` 或 `truncated` 就结束当前段。手动写入的数据中间缺了几步时，续写要换一个新编号。
+`stream` 标明哪些经验来自同一数据源、同一环境里的同一名玩家。`Collector` 自动填写。手动导入单环境的连续经验时，可以填 `stream=np.zeros(n, dtype=int)`。遇到 `terminated` 或 `truncated` 就断开，下一局可以沿用同一编号。中间缺了几步时要换编号。例如向空池写入四步，`stream=[0, 1, 1, 0]`，中间没有回合结束，槽位 0 的下一步是 3，槽位 1 的下一步是 2。
 
-`buffer[ids]` 按给定的槽位顺序取行。槽位必须是池内有效的非负编号，允许重复。布尔掩码也按槽位选行。`buffer[i]` 取出单行，`buffer[[i]]` 保留批次维度，可直接传给 `learn`。沿用 0.4.x 的约定，`buffer[:]` 按轨迹顺序读全池，其余切片按槽位取行。循环覆盖后，`buffer[:1]` 仍取槽位 0。按轨迹顺序取第一行用 `buffer.sample()[:1]`。需要更长的历史时，从 `buffer.sample(history_len=L)` 的结果中选行。只取奖励可用 `buffer.read(ids, fields=("rew",))`，跳过观测还原和采样附加字段。
+`buffer[ids]` 只返回 `Batch`，按给定的槽位顺序取行，允许重复。布尔掩码也按槽位选行。`buffer[i]` 取出单行，`buffer[[i]]` 保留批次维度。沿用 0.4.x 的约定，`buffer[:]` 按轨迹顺序读全池，其余切片按槽位取行。循环覆盖后，`buffer[:1]` 仍取槽位 0。要按轨迹顺序取第一行并指定历史长度，可用 `batch, ids = buffer.sample(history_len=L)`，再取 `batch[:1]` 和 `ids[:1]`。只取奖励可用 `buffer.read(ids, fields=("rew",))`，跳过观测还原和采样附加字段。
+
+学习需要非空批次。从回放池学习时，用一维 NumPy 整数数组传入每行在原池里的有效槽位。第 `i` 行必须来自槽位 `ids[i]`，调用方负责保持二者顺序一致。如果槽位都有效却只打乱了 `ids`，训练目标和优先级可能悄悄算错。全量或按槽位读取经验时，`batch.end` 标明哪些行在池里没有后继。GAE 在这些行或选样造成的间断处停止递推。只有 `terminated` 会在边界取消末状态估值。
 
 `buffer.prev(ids)` 和 `buffer.next(ids)` 找不到相应方向的邻居时，返回槽位本身。`buffer.history(ids, L)` 把缺失的前驱记为 `-1`，避免把同一步作为网络输入重复计算。
 
@@ -145,9 +147,11 @@ On-policy 通常从窗口起点前保存的行为策略状态开始。Off-policy
 
 回放回答哪些步连续，策略决定怎样使用这些步。TD 族共享 n-step，策略梯度族共享回报和优势计算。一个新算法只需提供不同的动作分布、估值、目标或损失。共享可用函数或继承。`update` 采样一次后调用 `learn`。TD 族先计算回报，成功学习后回写一次优先级。PPO 先准备整轮数据，再按小批次优化。只改损失就能复用这些步骤。
 
-自己写 TD 更新时，用 `returns, metrics = policy.compute_nstep_return(batch, buffer)` 传入从该回放池抽取的样本。它从 `batch.buffer_indices` 出发，按采样时指定的历史长度构造输入，返回累计奖励、末状态估值的折扣、末状态的网络输入和动作掩码。启用 HER 时，这个函数会替换传入批次中的目标。启用 ICM 时还会更新好奇心模型。学习后调用 `buffer.update_weight(batch.buffer_indices, errors)`，每个选中的槽位对应一个有限、未加权的误差，顺序必须一致。均匀回放会忽略这次回写。内置 `learn` 包含这两步，重标前会复制观测字典。原批次和回放里的目标与奖励保持不变。
+用 `returns, metrics = policy.compute_nstep_return(batch, buffer, ids)` 检查 TD 回报。它从 `ids` 出发，沿轨迹读取回放里的奖励和终止标记，返回累计奖励、末状态估值的折扣、带指定历史的末状态输入和动作掩码。计算时会应用已启用的 HER 和 ICM，原样本、回放、模型参数、运行统计和优化器状态都保持不变。HER 每次可能抽到不同的目标。
 
-HER 读取 `achieved_goal`，在模型编码前替换 `desired_goal`。[目标任务示例](../../examples/goals.py)里的 `observation` 已经包含实际达到的目标，所以示例网络只拼接 `observation` 和 `desired_goal`。其他任务可以选用更多字段。对离散动作，用 `IntrinsicCuriosityModule(feature_net, feature_dim, action_dim)` 传入并训练编码器。`feature_net(obs)` 返回形状为 `[B, feature_dim]` 的 Tensor。图像输入可以用 `Atari.encoder()`，此时 `feature_dim=512`。
+`learn` 复用同一套回报计算。启用 ICM 时先训练好奇心模型一次，再按策略损失更新参数。随后调用 `buffer.update_weight(ids, errors)`，每行对应一个有限、未加权的误差，顺序与 `ids` 一致。均匀回放会忽略这次回写。原始目标和奖励保持不变。
+
+HER 读取 `achieved_goal`，在模型编码前替换 `desired_goal`。[目标任务示例](../../examples/goals.py)里的 `observation` 已经包含实际达到的目标，所以示例网络只拼接 `observation` 和 `desired_goal`。其他任务可以选用更多字段。对离散动作，用 `IntrinsicCuriosityModule(feature_net, feature_dim, action_dim)` 传入并训练编码器。`feature_net(obs)` 返回形状为 `[B, feature_dim]` 的 Tensor。图像输入可以用 `Atari.encoder()`，此时 `feature_dim=512`。`rewards, loss = icm(batch)` 把探索奖励加到当前奖励上，返回总奖励和可反向传播的损失。策略负责调用 ICM 优化器。
 
 ### 回报和优势
 
@@ -168,7 +172,7 @@ HER 读取 `achieved_goal`，在模型编码前替换 `desired_goal`。[目标�
 | n-step | 用逐流列表逐项求和，对照每个起点的奖励、折扣和末观测 | `γ=0.5`，奖励 `[1, 2]`，n=3，末价值 8。第二步终止得 2，截断或数据到头得 4。加入别的流或下一回合的奖励不改变结果。取消估值后，末价值即使为 NaN 也不应污染目标 |
 | GAE | 对每个起点独立求折扣残差之和，和整批结果对照 | `λ=0` 时只剩单步残差。`λ=1` 且相邻估值一致时，加回当前价值应得到带末端估值的分段回报。下一段的巨大值或 NaN 不能传回上一段 |
 | [HER](https://arxiv.org/abs/1707.01495) | 固定重新选中的目标，手算该任务下的奖励和终止，再对照整条学习路径 | 使用未来目标时限定同一回合、同一玩家的可达范围。历史、当前和末观测使用同一目标。HER 回调返回 `(reward, terminated)`。其中 `terminated` 是一维数组，可以用布尔值或整数 `0/1`，类型可以和回放里的不同。新终止可以缩短路径，重标不能跨越真实边界。用同一批数据再次调用 `learn`，检查原目标、奖励和其他字段保持不变 |
-| [ICM](https://arxiv.org/abs/1705.05363) | 固定辅助模型，逐项计算内在奖励。检查合并前后有效行和环境统计 | HER 改变终止后，后缀不再贡献内在奖励。复用同一批次不能在已增强的奖励上再次叠加。环境回报及回放原值不变 |
+| [ICM](https://arxiv.org/abs/1705.05363) | 奖励为 `[0, 1]`，每步加 1，γ = 0.5，两步回报应为 2。用含 BatchNorm 的编码器检查回报，核对参数、梯度、运行统计及优化器状态 | 每次 `learn` 只训练 ICM 一次，PPO 重复训练小批次或重算优势也一样。HER 提前终止时，后续步骤不参与。复用同一批次不能重复叠加奖励。环境回报和回放里的奖励保持不变 |
 | 学习与回写 | 固定抽中的起点、优化器初态、随机量和小批次顺序，与独立计算的一次更新对照 | 核对损失、梯度、参数、目标网络和优先级。目标分支按算法要求停止梯度。没有优先级信号时不改优先级。只有该次学习对应的数据来源能收到回写 |
 
 [用例 34 和 35](requirements.md#选择和改进算法)共用 `OfflineTrainer`。按算法需要复用回报计算和优先级回写。各方法的候选动作、估值和损失分别按[算法验收](algorithms.md#模仿学习与离线学习)核对。
@@ -184,7 +188,7 @@ HER 读取 `achieved_goal`，在模型编码前替换 `desired_goal`。[目标�
 | OfflineTrainer | 从给定数据按预算学习，无需训练环境。允许更新抽样元数据，保持原始示范不变 | 用没有环境的固定数据源，核对更新次数与手写循环。记录训练前后的原始数据，检查无需构造环境或伪造反馈 |
 | 评估与统计 | 评估可完全不写经验。评估过程与训练数据、记忆和计数隔离 | 使用单独的评估 Collector。核对训练池、未结束的回合、记忆、归一化统计量、优化器和计数器都未改变。在可控的测试中可以固定训练的随机选择，对照下一次更新 |
 
-PPO 先算 GAE，再打乱样本。调用 `policy.learn(buffer[ids], buffer=buffer)` 时，选中的轨迹行有间隔就停止递推。例如奖励为 `[1, 2, 4, 8]`，估值全为 0，γ = 0.5，λ = 1，按顺序取第 `[0, 1, 3]` 行得到原始优势 `[2, 2, 8]`。计算策略损失时，PPO 默认在每个小批次内对优势做归一化。最后一个不足整批的小批次也参与更新，只有一条时保留原始优势。
+PPO 先算 GAE，再把样本和槽位按相同顺序打乱。调用 `policy.learn(buffer[ids], buffer=buffer, indices=ids)` 时，选中的轨迹行有间隔就停止递推。例如奖励为 `[1, 2, 4, 8]`，估值全为 0，γ = 0.5，λ = 1，按顺序取第 `[0, 1, 3]` 行得到原始优势 `[2, 2, 8]`。计算策略损失时，PPO 默认在每个小批次内对优势做归一化。最后一个不足整批的小批次也参与更新，只有一条时保留原始优势。
 
 ## 7. 扩展与组合
 

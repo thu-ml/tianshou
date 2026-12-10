@@ -12,7 +12,7 @@ from torch.optim import Adam
 
 from .._types import Columns, Input, OptimizerFactory, State
 from ..utils.net.common import optimize
-from .base import _forward, frozen, index, mask, masked, soft_update, weighted
+from .base import _forward, index, mask, masked, soft_update, weighted
 from .returns import NStepArgs, NStepFields, NStepPolicy, NStepReturn, bootstrap
 
 
@@ -52,8 +52,8 @@ class _ActorCritic(NStepPolicy):
             raise ValueError(f"expected {self.critic_count} critics")
         if not n or len(set(self.critics)) != n or not 0 <= tau <= 1:
             raise ValueError("expected distinct critics and tau in [0, 1]")
-        self.critics_old = frozen(self.critics)
-        self.actor_old = frozen(actor) if self.use_actor_target else None
+        self.critics_old = self._target(self.critics)
+        self.actor_old = self._target(actor) if self.use_actor_target else None
         self.actor_optim = (actor_optim or optim)(actor.parameters())
         self.critic_optim = (critic_optim or optim)(self.critics.parameters())
         self.tau, self.updates = tau, 0
