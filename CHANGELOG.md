@@ -82,6 +82,8 @@
 * `Algorithm.value_mask` negates `terminated` logically instead of bitwise. Numeric 0/1
   flags, e.g. `uint8` or `float32` HDF5 datasets loaded with `ReplayBuffer.from_data`,
   used to give integer masks such as 254 for terminal transitions or raise `TypeError`.
+* `SACPolicy` clips noisy actions to `[-1, 1]` before scaling them to the environment's
+  bounds, avoiding an assertion in `map_action`. `action_scaling=False` leaves them unchanged.
 
 ## Documentation
 

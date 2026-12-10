@@ -12,9 +12,11 @@ from tianshou.algorithm.algorithm_base import (
     episode_mc_return_to_go,
 )
 from tianshou.algorithm.modelfree.reinforce import ProbabilisticActorPolicy
+from tianshou.algorithm.modelfree.sac import SACPolicy
 from tianshou.algorithm.multiagent.marl import MultiAgentPolicy
 from tianshou.algorithm.optim import AdamOptimizerFactory
 from tianshou.data import Batch
+from tianshou.exploration import GaussianNoise
 from tianshou.utils.net.common import Net
 from tianshou.utils.net.continuous import ContinuousActorProbabilistic, ContinuousCritic
 from tianshou.utils.net.discrete import DiscreteActor
@@ -148,6 +150,19 @@ class TestPolicyBasics:
         action_batch = policy(Batch(obs=np.zeros((10, 2))))
         assert action_batch.act.shape == (10, 3)
         assert len(set(map(_to_hashable, action_batch.act))) > 1
+
+
+@pytest.mark.parametrize("action_scaling", [True, False])
+@pytest.mark.parametrize(("noise", "scaled"), [(-1.5, -2.0), (0.5, 1.75), (1.5, 3.0)])
+def test_sac_maps_noisy_actions(action_scaling: bool, noise: float, scaled: float) -> None:
+    policy = SACPolicy(
+        actor=torch.nn.Identity(),
+        action_space=gym.spaces.Box(-2.0, 3.0, shape=(1,)),
+        action_scaling=action_scaling,
+        exploration_noise=GaussianNoise(mu=noise, sigma=0),
+    )
+    noisy = policy.add_exploration_noise(np.zeros((1, 1), dtype=np.float32), Batch())
+    np.testing.assert_array_equal(policy.map_action(noisy), [[scaled if action_scaling else noise]])
 
 
 @pytest.mark.parametrize("has_next_observation", [False, True])
