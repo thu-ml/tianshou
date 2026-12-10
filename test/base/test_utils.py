@@ -11,8 +11,12 @@ from torch import nn
 
 from tianshou.exploration import GaussianNoise, OUNoise
 from tianshou.utils import MovAvg, RunningMeanStd
-from tianshou.utils.net.common import MLP, BranchingNet, Net
-from tianshou.utils.net.continuous import RecurrentActorProb, RecurrentCritic
+from tianshou.utils.net.common import MLP, BranchingNet, Net, Recurrent
+from tianshou.utils.net.continuous import (
+    ContinuousActorProbabilistic,
+    RecurrentActorProb,
+    RecurrentCritic,
+)
 from tianshou.utils.torch_utils import create_uniform_action_dist, torch_train_mode
 
 
@@ -167,6 +171,21 @@ def test_net() -> None:
     data = torch.rand([bsz, 8, int(np.prod(state_shape))])
     act = torch.rand(expect_output_shape)
     assert list(net(data, act).shape) == [bsz, 1]
+
+
+def test_continuous_actor_probabilistic_passes_on_recurrent_state() -> None:
+    """Stepping through a sequence with the returned state matches running it all at once."""
+    actor = ContinuousActorProbabilistic(
+        preprocess_net=Recurrent(layer_num=1, state_shape=3, action_shape=4, hidden_layer_size=8),
+        action_shape=2,
+        conditioned_sigma=True,
+    )
+    obs = torch.rand(5, 4, 3)  # batch size 5, sequence length 4
+    expected, _ = actor(obs)
+    state = None
+    for frame in obs.unbind(1):
+        actual, state = actor(frame, state=state)
+    torch.testing.assert_close(actual, expected)
 
 
 @pytest.mark.parametrize("common_hidden_sizes", [None, []])
