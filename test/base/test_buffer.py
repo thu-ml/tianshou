@@ -1,6 +1,7 @@
 import os
 import pickle
 import tempfile
+from pathlib import Path
 from typing import Any, cast
 
 import h5py
@@ -10,6 +11,7 @@ import pytest
 import torch
 
 from test.base.env import MoveToRightEnv, MyGoalEnv
+from tianshou.algorithm import Algorithm
 from tianshou.data import (
     Batch,
     CachedReplayBuffer,
@@ -1713,7 +1715,46 @@ def test_from_data() -> None:
     next_obs = batch.obs_next
     assert isinstance(next_obs, np.ndarray)
     assert np.array_equal(next_obs, 4 * np.ones((3, 3), dtype="uint8"))
+    # the data is one unfinished episode that starts at index 0 and ends at index 9
+    assert np.array_equal(buf.next(np.arange(10)), [*range(1, 10), 9])
+    assert np.array_equal(buf.prev(np.arange(10)), [0, *range(9)])
+    assert np.array_equal(buf.unfinished_index(), [9])
     os.remove(path)
+
+
+@pytest.mark.parametrize("flag_dtype", ["bool", "float32"])
+def test_from_data_traverses_episodes_with_numeric_flags(
+    flag_dtype: str,
+    tmp_path: Path,
+) -> None:
+    # HDF5 datasets often store the flags as numbers; the last of the three rows ends an episode
+    done_data = np.array([0, 0, 1], dtype=flag_dtype)
+    with h5py.File(tmp_path / "buffer.hdf5", "w") as f:
+        buf = ReplayBuffer.from_data(
+            obs=f.create_dataset("obs", data=np.arange(3, dtype="float32")),
+            act=f.create_dataset("act", data=np.zeros(3, dtype="int32")),
+            rew=f.create_dataset("rew", data=np.ones(3, dtype="float32")),
+            terminated=f.create_dataset("terminated", data=done_data),
+            truncated=f.create_dataset("truncated", data=np.zeros(3, dtype=flag_dtype)),
+            done=f.create_dataset("done", data=done_data),
+            obs_next=f.create_dataset("obs_next", data=np.arange(1, 4, dtype="float32")),
+        )
+    assert buf.done.dtype == np.dtype(flag_dtype)
+    assert np.array_equal(buf.next(np.arange(3)), [1, 2, 2])
+    assert np.array_equal(buf.prev(np.arange(3)), [0, 0, 1])
+    assert buf.next(1) == 2
+    assert buf.prev(0) == 0
+    # the two-step return stops at the end of the episode
+    indices = np.arange(3)
+    returns = Algorithm.compute_nstep_return(
+        batch=buf[indices],
+        buffer=buf,
+        indices=indices,
+        target_q_fn=lambda _buffer, idx: torch.zeros(len(idx)),
+        gamma=0.5,
+        n_step=2,
+    ).returns
+    np.testing.assert_allclose(returns.flatten(), [1.5, 1.5, 1.0])
 
 
 def test_custom_key() -> None:

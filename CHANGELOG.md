@@ -82,6 +82,11 @@
 * `Algorithm.value_mask` negates `terminated` logically instead of bitwise. Numeric 0/1
   flags, e.g. `uint8` or `float32` HDF5 datasets loaded with `ReplayBuffer.from_data`,
   used to give integer masks such as 254 for terminal transitions or raise `TypeError`.
+* `ReplayBuffer.from_data` now records the last loaded transition as the newest one, so
+  `next()`, `prev()` and n-step returns stop at the end of the data. Before, they treated the
+  first transition as the end of an episode and ran on from the last transition into the first.
+  `next()` and `prev()` also accept numeric flags, such as `float32` `done` datasets in HDF5
+  files, which used to raise `TypeError`.
 
 ## Documentation
 

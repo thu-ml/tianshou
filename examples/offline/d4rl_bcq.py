@@ -10,7 +10,7 @@ import numpy as np
 import torch
 from torch.utils.tensorboard import SummaryWriter
 
-from examples.offline.utils import load_buffer_d4rl
+from examples.offline.utils import load_training_buffer
 from tianshou.algorithm import BCQ
 from tianshou.algorithm.algorithm_base import Algorithm
 from tianshou.algorithm.imitation.bcq import BCQPolicy
@@ -29,6 +29,12 @@ def get_args() -> argparse.Namespace:
     parser.add_argument("--task", type=str, default="HalfCheetah-v2")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--expert_data_task", type=str, default="halfcheetah-expert-v2")
+    parser.add_argument(
+        "--minari_dataset",
+        type=str,
+        default=None,
+        help="id of a Minari dataset (e.g. mujoco/halfcheetah/expert-v0) to use instead of D4RL",
+    )
     parser.add_argument("--buffer_size", type=int, default=1000000)
     parser.add_argument("--hidden_sizes", type=int, nargs="*", default=[256, 256])
     parser.add_argument("--actor_lr", type=float, default=1e-3)
@@ -81,6 +87,7 @@ def test_bcq() -> None:
     args.state_shape = space_info.observation_info.obs_shape
     args.action_shape = space_info.action_info.action_shape
     args.max_action = space_info.action_info.max_action
+    args.min_action = space_info.action_info.min_action
     print("device:", args.device)
     print("Observations shape:", args.state_shape)
     print("Actions shape:", args.action_shape)
@@ -104,9 +111,9 @@ def test_bcq() -> None:
         output_dim=args.action_dim,
         hidden_sizes=args.hidden_sizes,
     )
-    actor = Perturbation(preprocess_net=net_a, max_action=args.max_action, phi=args.phi).to(
-        args.device,
-    )
+    # the perturbation network and the VAE work in [-1, 1], the policy scales actions to the
+    # action space
+    actor = Perturbation(preprocess_net=net_a, max_action=1.0, phi=args.phi).to(args.device)
     actor_optim = AdamOptimizerFactory(lr=args.actor_lr)
 
     net_c1 = Net(
@@ -144,7 +151,7 @@ def test_bcq() -> None:
         decoder=vae_decoder,
         hidden_dim=args.vae_hidden_sizes[-1],
         latent_dim=args.latent_dim,
-        max_action=args.max_action,
+        max_action=1.0,
     ).to(args.device)
     vae_optim = AdamOptimizerFactory()
 
@@ -153,6 +160,7 @@ def test_bcq() -> None:
         action_space=env.action_space,
         critic=critic1,
         vae=vae,
+        action_scaling=True,
     )
     algorithm: BCQ = BCQ(
         policy=policy,
@@ -208,7 +216,8 @@ def test_bcq() -> None:
         collector.collect(n_episode=1, render=1 / 35)
 
     if not args.watch:
-        replay_buffer = load_buffer_d4rl(args.expert_data_task)
+        # D4RL and Minari store environment actions; the networks work in [-1, 1]
+        replay_buffer = load_training_buffer(policy, args.expert_data_task, args.minari_dataset)
         # train
         result = algorithm.run_training(
             OfflineTrainerParams(

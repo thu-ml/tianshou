@@ -17,6 +17,31 @@ Tianshou provides an `offline_trainer` for offline reinforcement learning. You c
 `ReplayBuffer` , and set it as the parameter `buffer` of `offline_trainer`.  `d4rl_bcq.py` is an example of offline RL
 using the d4rl dataset.
 
+### Minari datasets
+
+D4RL is no longer maintained, and its datasets are now distributed through
+[Minari](https://minari.farama.org), which works with current Gymnasium environments. `load_buffer_minari` in
+`utils.py` loads a Minari dataset (by id, or an already loaded `MinariDataset`) into a `ReplayBuffer`, keeping the
+`terminated`/`truncated` flags and the episode boundaries of the dataset (an episode that ends with neither flag set
+is marked as truncated). Tuple observation or action spaces are not supported. All continuous control examples accept
+`--minari_dataset` in place of `--expert_data_task`; set `--task` to the environment the dataset was recorded with:
+
+```bash
+pip install "minari[hdf5,hf]"
+python3 -m examples.offline.d4rl_td3_bc --task Hopper-v5 --minari_dataset mujoco/hopper/expert-v0
+```
+
+The [D4RL datasets on Minari](https://minari.farama.org/datasets/D4RL/) also cover robot manipulation
+(Adroit hand `D4RL/door/human-v2`, Franka kitchen) and navigation (`D4RL/pointmaze/umaze-v2`). Datasets with dict
+observations are loaded as nested batches, so they need a network that handles dict inputs or a flattened copy of
+the observations.
+
+D4RL and Minari store the actions that were sent to the environment. The examples train their networks on actions in
+[-1, 1]: `load_training_buffer` loads the Minari or D4RL dataset and converts the stored actions once with
+`map_actions_to_policy_range`, and the policy scales its output back to the environment's action space once, when
+acting. For action spaces that already are [-1, 1] (e.g. MuJoCo locomotion) this changes nothing. The two loaders
+themselves keep the actions in environment units.
+
 ## Results
 
 ### IL (Imitation Learning, aka, Behavior Cloning)

@@ -10,7 +10,7 @@ import numpy as np
 import torch
 from torch.utils.tensorboard import SummaryWriter
 
-from examples.offline.utils import load_buffer_d4rl, normalize_all_obs_in_replay_buffer
+from examples.offline.utils import load_training_buffer, normalize_all_obs_in_replay_buffer
 from tianshou.algorithm import TD3BC
 from tianshou.algorithm.algorithm_base import Algorithm
 from tianshou.algorithm.modelfree.ddpg import ContinuousDeterministicPolicy
@@ -30,6 +30,12 @@ def get_args() -> argparse.Namespace:
     parser.add_argument("--task", type=str, default="HalfCheetah-v2")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--expert_data_task", type=str, default="halfcheetah-expert-v2")
+    parser.add_argument(
+        "--minari_dataset",
+        type=str,
+        default=None,
+        help="id of a Minari dataset (e.g. mujoco/halfcheetah/expert-v0) to use instead of D4RL",
+    )
     parser.add_argument("--buffer_size", type=int, default=1000000)
     parser.add_argument("--hidden_sizes", type=int, nargs="*", default=[256, 256])
     parser.add_argument("--actor_lr", type=float, default=3e-4)
@@ -111,7 +117,8 @@ def test_td3_bc() -> None:
     actor = ContinuousActorDeterministic(
         preprocess_net=net_a,
         action_shape=args.action_shape,
-        max_action=args.max_action,
+        # the actor works in [-1, 1], the policy scales its output to the action space
+        max_action=1.0,
     ).to(args.device)
     actor_optim = AdamOptimizerFactory(lr=args.actor_lr)
 
@@ -196,7 +203,8 @@ def test_td3_bc() -> None:
         collector.collect(n_episode=1, render=1 / 35)
 
     if not args.watch:
-        replay_buffer = load_buffer_d4rl(args.expert_data_task)
+        # D4RL and Minari store environment actions; the networks work in [-1, 1]
+        replay_buffer = load_training_buffer(policy, args.expert_data_task, args.minari_dataset)
         if args.norm_obs:
             replay_buffer, obs_rms = normalize_all_obs_in_replay_buffer(replay_buffer)
             test_envs.set_obs_rms(obs_rms)
