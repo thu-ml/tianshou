@@ -20,7 +20,7 @@ Various implementations of the `ExperimentBuilder` are provided for each of the 
 import os
 import pickle
 from abc import ABC, abstractmethod
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import suppress
 from copy import deepcopy
 from dataclasses import asdict, dataclass
@@ -622,12 +622,21 @@ class ExperimentBuilder(ABC, Generic[TTrainingConfig]):
     def with_epoch_stop_callback(self, callback: EpochStopCallback) -> Self:
         """Allows to define a callback that decides whether training shall stop early.
 
-        The callback receives the undiscounted returns of the testing result.
+        The callback receives the test score, which defaults to the mean undiscounted return.
 
         :param callback: the callback
         :return: the builder
         """
         self._trainer_callbacks.epoch_stop_callback = callback
+        return self
+
+    def with_score_function(self, compute_score_fn: Callable[[CollectStats], float]) -> Self:
+        """Set the score used to select the best model and evaluate the stopping criterion.
+
+        The function receives the test collection statistics. Higher scores are better.
+        The default score is the mean undiscounted return.
+        """
+        self._trainer_callbacks.compute_score_fn = compute_score_fn
         return self
 
     def with_name(

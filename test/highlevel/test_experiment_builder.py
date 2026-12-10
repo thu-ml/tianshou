@@ -1,6 +1,7 @@
 import pytest
 
 from test.highlevel.env_factory import ContinuousTestEnvFactory, DiscreteTestEnvFactory
+from tianshou.data import CollectStats
 from tianshou.highlevel.config import (
     OffPolicyTrainingConfig,
     OnPolicyTrainingConfig,
@@ -22,6 +23,28 @@ from tianshou.highlevel.experiment import (
     TD3ExperimentBuilder,
     TRPOExperimentBuilder,
 )
+
+
+def _negative_mean_return(stats: CollectStats) -> float:
+    assert stats.returns_stat is not None
+    return -stats.returns_stat.mean
+
+
+@pytest.mark.parametrize("builder_cls", [PPOExperimentBuilder, DQNExperimentBuilder])
+def test_custom_score(builder_cls: type[ExperimentBuilder]) -> None:
+    config = create_training_config(
+        builder_cls, epoch_num_steps=16, num_training_envs=1, num_test_envs=1
+    )
+    config.collection_step_num_env_steps = 16
+    builder = builder_cls(
+        experiment_config=ExperimentConfig(persistence_enabled=False, watch=False, device="cpu"),
+        env_factory=DiscreteTestEnvFactory(),
+        training_config=config,
+    )
+    experiment = builder.with_score_function(_negative_mean_return).build()
+    result = experiment.run().trainer_result
+    assert result is not None
+    assert result.best_score == -result.best_reward
 
 
 def create_training_config(
