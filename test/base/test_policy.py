@@ -152,27 +152,17 @@ class TestPolicyBasics:
         assert len(set(map(_to_hashable, action_batch.act))) > 1
 
 
-def test_sac_policy_bounds_noisy_actions() -> None:
-    torch.manual_seed(0)
-    np.random.seed(0)
-    action_space = gym.spaces.Box(low=-2.0, high=2.0, shape=(3,))
-    actor = ContinuousActorProbabilistic(
-        preprocess_net=Net(state_shape=obs_shape, hidden_sizes=[64]),
-        action_shape=action_space.shape,
-        unbounded=True,
-    )
+@pytest.mark.parametrize("action_scaling", [True, False])
+@pytest.mark.parametrize(("noise", "scaled"), [(-1.5, -2.0), (0.5, 1.75), (1.5, 3.0)])
+def test_sac_maps_noisy_actions(action_scaling: bool, noise: float, scaled: float) -> None:
     policy = SACPolicy(
-        actor=actor,
-        exploration_noise=GaussianNoise(sigma=1.0),
-        action_space=action_space,
+        actor=torch.nn.Identity(),
+        action_space=gym.spaces.Box(-2.0, 3.0, shape=(1,)),
+        action_scaling=action_scaling,
+        exploration_noise=GaussianNoise(mu=noise, sigma=0),
     )
-    batch = Batch(obs=np.zeros((100, *obs_shape), dtype=np.float32), info=Batch())
-    act = policy(batch).act.detach().numpy()
-    noisy_act = policy.add_exploration_noise(act, batch)
-    assert np.abs(noisy_act).max() > 1.0
-
-    mapped_act = policy.map_action(noisy_act)
-    assert all(action_space.contains(a) for a in mapped_act.astype(np.float32))
+    noisy = policy.add_exploration_noise(np.zeros((1, 1), dtype=np.float32), Batch())
+    np.testing.assert_array_equal(policy.map_action(noisy), [[scaled if action_scaling else noise]])
 
 
 @pytest.mark.parametrize("has_next_observation", [False, True])
