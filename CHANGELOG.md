@@ -82,6 +82,9 @@
 * `Algorithm.value_mask` negates `terminated` logically instead of bitwise. Numeric 0/1
   flags, e.g. `uint8` or `float32` HDF5 datasets loaded with `ReplayBuffer.from_data`,
   used to give integer masks such as 254 for terminal transitions or raise `TypeError`.
+* `SACPolicy` clips actions to `[-1, 1]` after adding exploration noise and before scaling
+  them to the action space. With `exploration_noise` set, noisy actions outside this range
+  failed the assertion in `map_action`, e.g. on the first collection of `examples/box2d/mcc_sac.py`.
 
 ## Documentation
 

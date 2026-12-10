@@ -99,8 +99,8 @@ class SACPolicy(ContinuousPolicyWithExplorationNoise):
             action_space=action_space,
             observation_space=observation_space,
             action_scaling=action_scaling,
-            # actions already squashed by tanh
-            action_bound_method=None,
+            # actions are squashed by tanh, but exploration noise can push them out of [-1, 1]
+            action_bound_method="clip",
         )
         self.actor = actor
         self.deterministic_eval = deterministic_eval

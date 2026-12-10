@@ -12,9 +12,11 @@ from tianshou.algorithm.algorithm_base import (
     episode_mc_return_to_go,
 )
 from tianshou.algorithm.modelfree.reinforce import ProbabilisticActorPolicy
+from tianshou.algorithm.modelfree.sac import SACPolicy
 from tianshou.algorithm.multiagent.marl import MultiAgentPolicy
 from tianshou.algorithm.optim import AdamOptimizerFactory
 from tianshou.data import Batch
+from tianshou.exploration import GaussianNoise
 from tianshou.utils.net.common import Net
 from tianshou.utils.net.continuous import ContinuousActorProbabilistic, ContinuousCritic
 from tianshou.utils.net.discrete import DiscreteActor
@@ -148,6 +150,29 @@ class TestPolicyBasics:
         action_batch = policy(Batch(obs=np.zeros((10, 2))))
         assert action_batch.act.shape == (10, 3)
         assert len(set(map(_to_hashable, action_batch.act))) > 1
+
+
+def test_sac_policy_bounds_noisy_actions() -> None:
+    torch.manual_seed(0)
+    np.random.seed(0)
+    action_space = gym.spaces.Box(low=-2.0, high=2.0, shape=(3,))
+    actor = ContinuousActorProbabilistic(
+        preprocess_net=Net(state_shape=obs_shape, hidden_sizes=[64]),
+        action_shape=action_space.shape,
+        unbounded=True,
+    )
+    policy = SACPolicy(
+        actor=actor,
+        exploration_noise=GaussianNoise(sigma=1.0),
+        action_space=action_space,
+    )
+    batch = Batch(obs=np.zeros((100, *obs_shape), dtype=np.float32), info=Batch())
+    act = policy(batch).act.detach().numpy()
+    noisy_act = policy.add_exploration_noise(act, batch)
+    assert np.abs(noisy_act).max() > 1.0
+
+    mapped_act = policy.map_action(noisy_act)
+    assert all(action_space.contains(a) for a in mapped_act.astype(np.float32))
 
 
 @pytest.mark.parametrize("has_next_observation", [False, True])
