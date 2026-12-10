@@ -323,10 +323,9 @@ class ActorCriticOffPolicyAlgorithm(
         :param buffer: the replay buffer
         :param indices: the indices within the buffer to compute the target Q-value for
         """
-        obs_next_batch = Batch(
-            obs=buffer[indices].obs_next,
-            info=[None] * len(indices),
-        )  # obs_next: s_{t+n}
+        transitions = buffer[indices]
+        info = transitions.info if len(transitions.info) else [None] * len(indices)
+        obs_next_batch = Batch(obs=transitions.obs_next, info=info)
         act_batch = self._target_q_compute_action(obs_next_batch)
         return self._target_q_compute_value(obs_next_batch, act_batch)
 
