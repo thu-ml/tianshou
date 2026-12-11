@@ -9,12 +9,11 @@ import torch
 from torch import Tensor, nn
 from typing_extensions import TypedDict
 
-from .._tree import tree_leaves
 from .._types import Array, Columns, Input
 from ..data import Batch, ReplayBuffer, take
 from ..utils.net import IntrinsicCuriosityModule, NoisyLinear
 from ..utils.net.common import features, optimize
-from .base import BasePolicy, mask
+from .base import BasePolicy, bootstrap_obs, mask
 
 type GoalReward = Callable[[Batch], tuple[Array, Array]]
 
@@ -165,13 +164,7 @@ class NStepPolicy(BasePolicy):
                 rewards, loss = self.icm(path)
         reward = np.bincount(col, self.gamma**t * rewards, minlength=len(ids))
         device = self.device
-        data = features(tail["obs_next"], device)
-        # Distribution constructors can reject NaNs even before the bootstrap
-        # is masked out. Only sanitize the local copy of suppressed inputs.
-        if suppressed.any():
-            for x in tree_leaves(data):
-                if x.is_floating_point():
-                    x[suppressed] = torch.nan_to_num(x[suppressed], posinf=0, neginf=0)
+        data = bootstrap_obs(features(tail["obs_next"], device), suppressed)
         extra = None
         if "history_len" in batch and self.n_step > 1:
             extra = np.where(np.arange(1, self.n_step) < k[:, None], links[1:].T, -1)

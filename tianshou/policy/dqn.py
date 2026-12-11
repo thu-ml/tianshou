@@ -60,14 +60,14 @@ class DQNPolicy(NStepPolicy):
             raise ValueError("eps must be in [0, 1]")
         self.eps = eps
 
-    def _compute_q_value(
+    def _action_scores(
         self, net: nn.Module, obs: Input, state: State = None, valid: Tensor | None = None
     ) -> tuple[Tensor, State]:
         q, state = _forward(net, obs, state)
         return masked(q, valid), state
 
     def act(self, obs: Input, state: State, valid: Tensor | None) -> tuple[Tensor, State]:
-        q, state = self._compute_q_value(self.model, obs, state, valid)
+        q, state = self._action_scores(self.model, obs, state, valid)
         greedy = q.argmax(-1)
         if self.training and self.eps:
             random = masked(torch.rand_like(q), valid).argmax(-1)
@@ -76,9 +76,7 @@ class DQNPolicy(NStepPolicy):
         return greedy, state
 
     def greedy(self, y: Input, valid: Tensor | None) -> Tensor:
-        q, _ = self._compute_q_value(
-            self.model if self.is_double else self.model_old, y, valid=valid
-        )
+        q, _ = self._action_scores(self.model if self.is_double else self.model_old, y, valid=valid)
         return q.argmax(-1)
 
     def objective(
@@ -86,7 +84,10 @@ class DQNPolicy(NStepPolicy):
     ) -> tuple[Tensor, Tensor]:
         y, valid = returns.obs_next, returns.mask_next
         with torch.no_grad():
-            v = index(_forward(self.model_old, y)[0], self.greedy(y, valid))
+            if self.is_double:
+                v = index(_forward(self.model_old, y)[0], self.greedy(y, valid))
+            else:
+                v = self._action_scores(self.model_old, y, valid=valid)[0].amax(-1)
             target = bootstrap(returns.reward, returns.discount, v)
         q = _forward(self.model, x)[0]
         chosen = index(q, a)
@@ -126,26 +127,33 @@ class BranchingDQNPolicy(DQNPolicy):
         super().__init__(model, **opts)
         self.num_branches = num_branches
 
-    def _compute_q_value(
+    def _advantages(self, z: Tensor) -> Tensor:
+        return z[:, 1:].reshape(len(z), self.num_branches, -1)
+
+    def _action_scores(
         self, net: nn.Module, obs: Input, state: State = None, valid: Tensor | None = None
     ) -> tuple[Tensor, State]:
         z, state = _forward(net, obs, state)
-        adv = z[:, 1:].reshape(len(z), self.num_branches, -1)
-        q = z[:, :1, None] + adv - adv.mean(-1, keepdim=True)
-        return masked(q, valid), state
+        # A large offset shared by the branch can round distinct advantages to a tie.
+        return masked(self._advantages(z), valid), state
+
+    def _values(self, z: Tensor, action: Tensor) -> Tensor:
+        adv = self._advantages(z)
+        return z[:, :1] + adv.gather(-1, action[..., None]).squeeze(-1) - adv.mean(-1)
 
     def objective(
         self, x: Input, a: Tensor, returns: NStepReturn, current: Tensor | None = None
     ) -> tuple[Tensor, Tensor]:
         y, valid = returns.obs_next, returns.mask_next
         with torch.no_grad():
-            action = self.greedy(y, valid)
-            v = self._compute_q_value(self.model_old, y)[0].gather(-1, action[..., None])
-            target = bootstrap(returns.reward, returns.discount, v.squeeze(-1).mean(-1))
-        error = (
-            self._compute_q_value(self.model, x)[0].gather(-1, a[..., None]).squeeze(-1)
-            - target[:, None]
-        )
+            z, _ = _forward(self.model_old, y)
+            action = (
+                self.greedy(y, valid)
+                if self.is_double
+                else masked(self._advantages(z), valid).argmax(-1)
+            )
+            target = bootstrap(returns.reward, returns.discount, self._values(z, action).mean(-1))
+        error = self._values(_forward(self.model, x)[0], a) - target[:, None]
         return error.square().mean(-1), error.abs().mean(-1)
 
 
@@ -175,7 +183,7 @@ class C51Policy(DQNPolicy):
         z, state = _forward(net, x, state)
         return z.view(len(z), -1, len(self.support)), state
 
-    def _compute_q_value(
+    def _action_scores(
         self, net: nn.Module, obs: Input, state: State = None, valid: Tensor | None = None
     ) -> tuple[Tensor, State]:
         logits, state = self.logits(net, obs, state)
@@ -186,7 +194,12 @@ class C51Policy(DQNPolicy):
     ) -> tuple[Tensor, Tensor]:
         y, valid = returns.obs_next, returns.mask_next
         with torch.no_grad():
-            prob = index(self.logits(self.model_old, y)[0], self.greedy(y, valid)).softmax(-1)
+            logits, _ = self.logits(self.model_old, y)
+            if self.is_double:
+                prob = index(logits, self.greedy(y, valid)).softmax(-1)
+            else:
+                dist = logits.softmax(-1)
+                prob = index(dist, masked(dist @ self.support, valid).argmax(-1))
             r, d = returns.reward, returns.discount
             z = self.support
             prob = torch.where(d[:, None] == 0, 1 / len(z), prob)
@@ -214,7 +227,7 @@ class _QuantilePolicy(DQNPolicy):
     ) -> tuple[Quantiles, State]:
         raise NotImplementedError
 
-    def _compute_q_value(
+    def _action_scores(
         self, net: nn.Module, obs: Input, state: State = None, valid: Tensor | None = None
     ) -> tuple[Tensor, State]:
         out, state = self.distribution(net, obs, state)
@@ -226,7 +239,11 @@ class _QuantilePolicy(DQNPolicy):
         y, valid = returns.obs_next, returns.mask_next
         with torch.no_grad():
             old, _ = self.distribution(self.model_old, y)
-            v = index(old["q"], self.greedy(y, valid))
+            if self.is_double:
+                action = self.greedy(y, valid)
+            else:
+                action = masked((old["q"] * old["mass"]).sum(-1), valid).argmax(-1)
+            v = index(old["q"], action)
             target = bootstrap(returns.reward[:, None], returns.discount[:, None], v)
         out, _ = self.distribution(self.model, x)
         return self.quantile_loss(out, a, target, current)

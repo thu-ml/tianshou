@@ -10,7 +10,7 @@ from torch.optim import Adam
 
 from ..._types import Array, Columns, OptimizerFactory, State
 from ...data import Batch
-from .common import _mlp, features
+from .common import _mlp, discrete_action, features
 
 
 class _AtariEncoder(nn.Sequential):
@@ -125,7 +125,7 @@ class IntrinsicCuriosityModule(nn.Module):
         device = next(self.parameters()).device
         x = self.encoder(features(batch["obs"], device))
         y = self.encoder(features(batch["obs_next"], device))
-        a = torch.as_tensor(batch["act"], device=device).long()
+        a = discrete_action(torch.as_tensor(batch["act"], device=device))
         logits = self.inverse(torch.cat([x, y], -1))
         pred = self.predictor(torch.cat([x, F.one_hot(a, self.action_dim).float()], -1))
         intrinsic = (pred - y.detach()).square().mean(-1)

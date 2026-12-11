@@ -10,7 +10,7 @@ from tianshou.data import Batch, ReplayBuffer, take
 from tianshou.policy import BasePolicy
 from tianshou.policy.base import masked
 from tianshou.utils.net import MLP
-from tianshou.utils.net.common import features, optimize
+from tianshou.utils.net.common import discrete_action, features, optimize
 
 
 class Dynamics(nn.Module):
@@ -23,7 +23,7 @@ class Dynamics(nn.Module):
         self.optim = optim(self.net.parameters())
 
     def forward(self, x: Tensor, a: Tensor) -> tuple[Tensor, Tensor, Tensor]:
-        raw, _ = self.net(torch.cat([x, F.one_hot(a.long(), self.actions).float()], -1))
+        raw, _ = self.net(torch.cat([x, F.one_hot(discrete_action(a), self.actions).float()], -1))
         return x + raw[:, :-2], raw[:, -2], raw[:, -1]
 
     def fit(self, batch: Batch | Columns) -> dict[str, float]:
@@ -31,8 +31,8 @@ class Dynamics(nn.Module):
         y, r, logit = self(
             features(batch["obs"], device), torch.as_tensor(batch["act"], device=device)
         )
-        loss = F.mse_loss(y, features(batch["obs_next"], device)) + F.mse_loss(
-            r, torch.as_tensor(batch["rew"], device=device)
+        loss = F.mse_loss(y, features(batch["obs_next"], device).to(y)) + F.mse_loss(
+            r, torch.as_tensor(batch["rew"], device=device, dtype=r.dtype)
         )
         loss += F.binary_cross_entropy_with_logits(
             logit,

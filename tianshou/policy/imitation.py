@@ -14,7 +14,7 @@ from torch.optim import Adam
 from .._types import Array, Columns, Input, OptimizerFactory, State
 from ..data import Batch, ReplayBuffer
 from ..utils.net import MLP
-from ..utils.net.common import features, optimize
+from ..utils.net.common import discrete_action, features, optimize
 from .actor_critic import (
     DiscreteSACPolicy,
     SACPolicy,
@@ -37,6 +37,14 @@ from .base import (
 )
 from .dqn import DQNPolicy, QRDQNPolicy, Quantiles, _DQNArgs, _QFields
 from .returns import NStepFields, NStepReturn
+
+
+def _action_mse(pred: Tensor, action: Tensor) -> Tensor:
+    if pred.shape != action.shape:
+        raise ValueError(
+            f"expected actions of shape {tuple(pred.shape)}, got {tuple(action.shape)}"
+        )
+    return (pred - action.to(pred)).square().mean(-1)
 
 
 class ImitationPolicy(BasePolicy):
@@ -67,11 +75,11 @@ class ImitationPolicy(BasePolicy):
         x, _ = self.inputs(buffer, batch, indices)
         a = features(batch["act"], device)
         if self.continuous:
-            loss = (_forward(self.model, x)[0].tanh() - a).square().mean(-1)
+            loss = _action_mse(_forward(self.model, x)[0].tanh(), a)
         else:
             loss = F.cross_entropy(
                 masked(_forward(self.model, x)[0], mask(batch.get("info", {}))),
-                a.long(),
+                discrete_action(a),
                 reduction="none",
             )
         return {"bc": optimize(self.optim, weighted(loss, batch.get("weight")))}
@@ -95,7 +103,7 @@ class TD3BCPolicy(TD3Policy):
         pred = _forward(self.actor, x)[0].tanh()
         q = _forward(self.critics[0], x, action=pred)[0]
         scale = self.alpha / q.detach().abs().mean().clamp_min(1e-6)
-        return F.mse_loss(pred, a.to(pred)) - scale * q.mean()
+        return _action_mse(pred, a).mean() - scale * q.mean()
 
 
 class _BCQArgs(NStepFields, total=False, closed=True):
@@ -263,7 +271,7 @@ class BCQPolicy(_ActorCritic):
         z = mu + log_std.exp() * torch.randn_like(mu)
         kl = (mu.square() + (2 * log_std).exp() - 1 - 2 * log_std).mean(-1) / 2
         raw, _ = _forward(self.decoder, x, action=z, history_action=None)
-        mse = (raw.tanh() - a).square().mean(-1)
+        mse = _action_mse(raw.tanh(), a)
         vae = optimize(self.vae_optim, weighted(mse + self.kl_weight * kl, batch.get("weight")))
         metrics, error = super().optimize_batch(batch, x, returns)
         return dict(metrics, vae=vae), error
@@ -289,7 +297,7 @@ class DiscreteBCQPolicy(DQNPolicy):
         self.imitation_logits_penalty = imitation_logits_penalty
         self.imitator, self.imitator_optim = imitator, optim(imitator.parameters())
 
-    def _compute_q_value(
+    def _action_scores(
         self, net: nn.Module, obs: Input, state: State = None, valid: Tensor | None = None
     ) -> tuple[Tensor, State]:
         behavior, q = split_state(state)
@@ -302,7 +310,7 @@ class DiscreteBCQPolicy(DQNPolicy):
     def optimize_batch(
         self, batch: Columns, x: Input, returns: NStepReturn
     ) -> tuple[dict[str, float], Tensor]:
-        a = batch["act"].long()
+        a = discrete_action(batch["act"])
         logits = masked(_forward(self.imitator, x)[0], mask(batch.get("info", {})))
         ce = F.cross_entropy(logits, a, reduction="none")
         if self.imitation_logits_penalty:
@@ -334,7 +342,9 @@ class DiscreteCQLPolicy(QRDQNPolicy):
         loss, priority = super().quantile_loss(out, a, target, current)
         if self.min_q_weight:
             q = masked(out["q"].mean(-1), current)
-            loss = loss + self.min_q_weight * (q.logsumexp(-1) - index(q, a))
+            loss = loss + self.min_q_weight * F.cross_entropy(
+                q, discrete_action(a), reduction="none"
+            )
         return loss, priority
 
 
@@ -360,6 +370,7 @@ class DiscreteCRRPolicy(DiscreteSACPolicy):
         self.beta, self.ratio_upper_bound = beta, ratio_upper_bound
 
     def actor_loss(self, x: Input, a: Tensor, valid: Tensor | None) -> Tensor:
+        a = discrete_action(a)
         dist = Categorical(logits=masked(_forward(self.actor, x)[0], valid))
         if self.policy_improvement_mode == "all":
             return -dist.log_prob(a).mean()

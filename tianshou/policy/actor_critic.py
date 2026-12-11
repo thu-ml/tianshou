@@ -12,7 +12,7 @@ from torch.optim import Adam
 
 from .._types import Columns, Input, OptimizerFactory, State
 from ..utils.net.common import optimize
-from .base import _forward, index, mask, masked, soft_update, weighted
+from .base import _forward, index, mask, masked, soft_update, tanh_log_det, weighted
 from .returns import NStepArgs, NStepFields, NStepPolicy, NStepReturn, bootstrap
 
 
@@ -223,7 +223,7 @@ class SACPolicy(_ActorCritic):
         dist = Normal(mu, log_std.clamp(-5, 2).exp())
         raw = dist.rsample()
         a = raw.tanh()
-        logp = (dist.log_prob(raw) - torch.log(1 - a.square() + 1e-6)).sum(-1)
+        logp = dist.log_prob(raw).sum(-1) - tanh_log_det(raw, a)
         return a, logp, state
 
     def act(self, obs: Input, state: State, valid: Tensor | None) -> tuple[Tensor, State]:

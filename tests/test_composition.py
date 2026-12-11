@@ -5,6 +5,7 @@ import pytest
 import torch
 from torch import nn
 
+from examples.modelbased import Dynamics, Planner
 from examples.recurrent import Recurrent
 from tianshou.data import Batch
 from tianshou.policy import A2CPolicy, DQNPolicy, ImitationPolicy, MultiAgentPolicyManager
@@ -27,6 +28,8 @@ def test_offline_bc_matches_manual_updates_on_pairs():
         ref.learn(Batch(obs=sample.obs, act=sample.act.astype(np.float32)))
     torch.testing.assert_close(p.state_dict(), ref.state_dict())
     np.testing.assert_array_equal(buf[:].act, data.act)
+    with pytest.raises(ValueError, match="shape"):
+        p.learn(Batch(data, act=data.act.ravel()))
     with pytest.raises(ValueError):
         p.learn(buf[:0])
     with pytest.raises(ValueError):
@@ -59,12 +62,16 @@ def test_shared_recurrent_policy_matches_independent_update():
 
 def test_per_feedback_uses_unweighted_error_and_skips_frozen_player():
     p = DQNPolicy(constant(0), target_update_freq=0)
-    frozen = deepcopy(p).requires_grad_(False)
+    q = constant(0, 1)
+    q.append(nn.BatchNorm1d(2))
+    frozen = DQNPolicy(q, eps=1).requires_grad_(False).eval()
+    before = deepcopy(frozen.state_dict())
     team = MultiAgentPolicyManager([p, frozen, p])
     team.eval().train()
     assert p.model.training  # With no separate target, the online network must still train.
     rows = transitions(act=[0] * 3, rew=[2, 8, 3], terminated=[1] * 3)
     rows.info = {"players": {"id": [2, 1, 0]}}
+    assert team(rows).act.tolist() == [0, 1, 0]
     buf = replay(rows, alpha=1, beta=1)
     batch, ids = buf.sample()
     take = [2, 1, 0, 2]
@@ -72,7 +79,18 @@ def test_per_feedback_uses_unweighted_error_and_skips_frozen_player():
     sample.weight = np.array([0.5, 1, 0.25, 0.5], np.float32)
     loss = (0.5 * 9 + 0.25 * 4 + 0.5 * 9) / 3
     assert team.learn(sample, buffer=buf, indices=ids[take]) == {"0": {"loss": pytest.approx(loss)}}
-    assert all(torch.count_nonzero(param) == 0 for param in frozen.parameters())
+    torch.testing.assert_close(frozen.state_dict(), before)
     draws, ids = buf.sample(64)
     expected = np.array([1 / 2, 1, 1 / 3])[ids]
     np.testing.assert_allclose(draws.weight, expected, rtol=1e-5)
+
+
+def test_dynamics_fits_integer_rewards():
+    rows = lake()
+    model = Dynamics(4, 4)
+    for p in model.parameters():
+        nn.init.zeros_(p)
+    Planner(model).update(None, replay(rows))
+    # FrozenLake rewards one of the five steps. The reward head initially predicts zero.
+    grad = model.net[-1].get_parameter("bias").grad
+    assert grad is not None and grad[-2].item() == pytest.approx(-2 / 5)

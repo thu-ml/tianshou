@@ -1,6 +1,7 @@
 """Route simultaneous players to independent or shared policies."""
 
 from collections.abc import Iterator, Sequence
+from typing import Self
 
 import numpy as np
 from torch import Tensor, nn
@@ -18,6 +19,14 @@ class MultiAgentPolicyManager(BasePolicy):
         self.policies = nn.ModuleList(unique)
         self.save_state = any(p.save_state for p in unique)
         self.route = np.array([unique.index(p) for p in policies])
+
+    def train(self, mode: bool = True) -> Self:
+        super().train(mode)
+        if mode:
+            for policy in self.policies:
+                if not any(p.requires_grad for p in policy.parameters()):
+                    policy.eval()
+        return self
 
     def groups(self, batch: Batch | Columns) -> Iterator[tuple[int, BasePolicy, Array]]:
         groups = self.route[batch["info"]["players"]["id"]]

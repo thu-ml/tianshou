@@ -38,8 +38,16 @@ def test_nstep_and_gae_at_goal_and_time_limit(dtype):
     torch.testing.assert_close(adv, torch.tensor([3.125, -7.0, 3.0625, -7.5, 4.0]))
 
 
+def test_zero_gae_coefficients_ignore_unused_values():
+    batch = replay(lake()[2:])[:]
+    value, tail = torch.ones(3), torch.tensor([4.0, 4.0, torch.nan])
+    assert gae(batch, value, tail, 0, 1).tolist() == [-1, -1, -1]
+    assert gae(batch, value, tail, 0.5, 0)[:2].tolist() == [1, 1]
+
+
 def test_her_stops_intrinsic_rewards_without_changing_samples():
     rows = lake()
+    rows.act = rows.act[:, None]
     rows.terminated = rows.terminated.astype(bool)
     # All futures of an episode reach the same subgoal. Every new target ends after one step.
     goal = np.array([[1], [1], [2], [2], [2]])

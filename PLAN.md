@@ -15,7 +15,7 @@ python -m pip install numpy optree torch 'typing-extensions>=4.10' 'gymnasium>=1
 python -B -c "import tianshou as ts; print(ts.__file__)"
 ```
 
-For the full checks install the development tools and EnvPool with `IntersectionMultiAgent-v0`. The `--group` option requires pip 25.1 or later.
+For the full checks install the development tools and EnvPool with `IntersectionMultiAgent-v0` and `InvertedPendulum-v5`. The `--group` option requires pip 25.1 or later.
 
 ```sh
 python -m pip install --group dev envpool
@@ -34,7 +34,7 @@ python -m examples.cartpole --model lstm --rounds 2
 
 Both online trainers use the policy and buffer of their training collector. For random warm-up, start with `collector.collect(n_step=128, random=True)`. By default `n_step` and `n_episode` are minimums. The collector finishes the batch that meets the budget.
 
-For evaluation, construct `test = Collector(policy, test_env)` on separate environments. Call `policy.eval()` and `test.collect(n_episode=10, exact=True)`. The collector divides the scored episodes in advance to limit bias from short episodes. Reuse it to rotate any remainder across calls. All completed steps count, and an attached buffer stores every transition. Call `policy.train()` before resuming training.
+To evaluate a new policy version, call `policy.eval()`, create `test = Collector(policy, test_env)` on separate environments and run `test.collect(n_episode=10, exact=True)`. Reuse the collector only for the same version. Before handing an asynchronous pool to a new collector, use `drain=True` on the last collection. Restore training mode afterwards.
 
 A custom PyTorch module implements `y, state = net(obs, state=None)`. Memory tensors, including both LSTM tensors, have a leading batch dimension. For a reset row, zero memory must mean the same as `None`. The [Pong example](examples/atari.py) uses the Atari encoder with and without a GRU.
 
@@ -60,7 +60,7 @@ python -m tests.check_coverage
 
 ## CartPole DQN convergence
 
-After changing the [CartPole example](examples/cartpole.py) or DQN training, run the [three-seed check](spec/en/README.md#cartpole-dqn-convergence) separately. It uses Gymnasium and the example's default training budget.
+After changing the [CartPole example](examples/cartpole.py) or DQN training, run the [DQN check](tests/test_dqn.py) separately on CPU. Train the default MLP for 100 rounds with each of seeds 7, 2 and 3. Evaluate the final greedy policy in fresh Gymnasium environments for exactly 100 episodes. The [acceptance criterion](spec/en/README.md#cartpole-dqn-convergence) uses the environment's reward threshold (475 for CartPole-v1).
 
 ```sh
 OMP_NUM_THREADS=1 python -m pytest -qs -m convergence tests/test_dqn.py
@@ -68,11 +68,19 @@ OMP_NUM_THREADS=1 python -m pytest -qs -m convergence tests/test_dqn.py
 
 ## EnvPool convergence
 
-Run the [PPO integration test](tests/test_envpool.py) separately after changes to the online training loop. It trains from scratch on CartPole-v1. The default pytest run omits tests marked `convergence`. See the [acceptance criteria](spec/en/README.md#envpool-convergence) for the training budget and the two evaluation points.
+Run the [continuous PPO test](tests/test_envpool.py) on CPU after changing online training. For each of seeds 0, 1 and 2, train on MuJoCo `InvertedPendulum-v5` with 16 EnvPool environments returning batches of 8. The actor predicts a mean and a log standard deviation for one action. The collector scales it to the environment's range of [−3, 3]. Train for 50 rounds of at least 1,024 completed steps each.
+
+Score 100 fresh episodes before training and after rounds 40 and 50. For [each seed](spec/en/README.md#envpool-convergence), the mean return must start below the task threshold (950) and reach it at both later checks. Routine tests omit both convergence checks.
 
 ```sh
 OMP_NUM_THREADS=1 python -m pytest -qs -m convergence tests/test_envpool.py
 ```
+
+## Proposed GitHub checks
+
+Use one Linux CPU job on pull requests and pushes to `master`. Give it read-only access to the repository and cancel superseded runs for the same pull request. Start with Python 3.12, CPU PyTorch and the dependencies above. Set `OMP_NUM_THREADS=1`.
+
+Run Ruff, ty and the [CPU tests](#cpu-tests) first. Enforce at least 95% for lines and branches separately. Then run `python -m pytest -qs -m convergence tests` without coverage. Require all three seeds for discrete DQN and all three for continuous PPO to pass. Report each score and fail the run if an environment is unavailable.
 
 ## Implementation milestones
 
@@ -88,14 +96,11 @@ OMP_NUM_THREADS=1 python -m pytest -qs -m convergence tests/test_envpool.py
 
 ## Decisions that affect results
 
-- **Time.** `stack_num=4` stores four-frame observations incrementally. `buffer.sample(32)` defaults to `history_len=1`. Request a longer window for gradients through earlier observations. TD policies default to `estimation_step=1`. Use `DQNPolicy(q, estimation_step=3)` for up to three rewards. The collection budget `n_step` counts environment steps independently.
-- **Ownership.** `policy.update(32, buffer)` samples once. `policy.update(None, buffer)` uses every live row. To select rows first, call `policy.learn(batch[rows], buffer=buffer, indices=ids[rows])`. Inspect one row with `batch[0]` or select one for training with `batch[:1]` and `ids[:1]`. BC can learn from unordered pairs via `bc.learn({"obs": x, "act": a})`.
-- **Trajectories.** Use `buffer.add(batch)` for independent rows. Use `buffer.add(batch, env_id=env_ids)` to link consecutive rows by environment and, when present, `info["players"]["id"]`. Termination or truncation ends the segment. Assign a new environment ID after a gap. A new collector starts fresh trajectories for the environments it resets and preserves existing replay. At a time limit, bootstrap from the true final observation. Reject an empty action mask if that estimate needs a legal action.
-- **Sample lifetime.** Use the sampled indices only with their source buffer. Finish learning and priority updates before the next `add` or `reset` on that buffer. The caller enforces this ordering. Draw a new batch after writing.
-- **Updates.** A family can share a prepared learning step internally. Trainers invoke only `update`. For instance, overriding `DQNPolicy.td_loss` preserves sampling, return construction and priority feedback. On-policy data is cleared after a successful update. Size the rollout for actual completions, including overshoot while draining.
-- **Models.** Call `result = policy(batch, state=h)`. Use `result.act` and carry `result.state` into the next decision. Stored `batch.state`, when present, holds the memory before each action. A feedforward model returns `(prediction, None)`. Use `policy.to(device)` to move targets and optimizer state too. The MLP takes vectors. For structured observations, the [task model and ICM encoder](examples/goals.py) choose their input fields. `Atari.encoder` scales byte pixels to `[0, 1]`. Other models receive integer inputs unchanged.
-- **Continuous control.** Critics accept `action=` alongside the observation and optional state. The policy computes actions and log densities in normalized coordinates. The buffer retains these actions. Recurrent critics replay each past `act` before scoring the current action or candidates. The collector maps `[-1, 1]` to the environment's finite action bounds when sending a command.
-- **Composition.** [Rainbow](examples/discrete.py) combines a categorical policy with Double selection, dueling noisy heads, multi-step targets and PER. For [simultaneous players](examples/multiagent.py), pass the same policy object twice to share weights. A frozen opponent can use `requires_grad_(False).eval()`.
+- The four counts are independent. `n_step` sets the collection budget, `stack_num` the number of frames in an observation, `history_len` the learning window, and `estimation_step` the TD reward horizon.
+- When writing a manual loop, check the [inputs by field](spec/en/README.md#inputs-to-learning) and [sampling rules](spec/en/README.md#3-replay-history-and-sampling). Keep each row paired with its slot until learning and feedback finish.
+- Size on-policy replay for all completions, including those received while draining. See the [boundary rules](spec/en/README.md#returns-and-advantages) before using episodic PG.
+- Use `policy.to(device)` to move targets and optimizer state too. See [network inputs and memory](spec/en/README.md#4-networks-actions-and-memory) and the [structured observation example](examples/goals.py).
+- [Rainbow](examples/discrete.py) combines C51 with Double selection, dueling noisy heads, n-step and PER. For [simultaneous players](examples/multiagent.py), pass the same policy twice to share weights or use `opponent.requires_grad_(False).eval()` for a fixed opponent.
 
 ## Choosing algorithm settings
 
@@ -118,7 +123,7 @@ For REDQ, use a single environment to reproduce the paper's order of one transit
 | --- | --- |
 | DQN | Training starts at `eps=0.1`. Change it with `set_eps`. For targets, choose `tau` for soft updates (default 0.05) or `target_update_freq` for periodic copies. Frequency zero uses the online network. Use `clip_loss_grad` for scalar Huber loss. |
 | HER and ICM | `her` evaluates rewards and terminations for substituted goals. `her_ratio` controls their probability. Set `reward_scale` and `forward_loss_weight` on the curiosity module. |
-| PPO and GAIL | The defaults are `eps_clip=0.2` and `advantage_normalization=True`. Dual and value clipping, advantage recomputation and running return normalization are opt-in. Keep the behavior statistics with the actions. For manually supplied rollouts without them, use an unchanged, reproducible behavior policy. |
+| PPO and GAIL | Adjust `eps_clip`, `advantage_normalization`, dual and value clipping, advantage recomputation and return normalization. Keep behavior statistics with the corresponding actions. |
 | DDPG, TD3 and TD3+BC | Supply one critic for DDPG and two for TD3. Choose the exploration noise standard deviation or disable it with `None`. TD3 adds `policy_noise`, `noise_clip` and `update_actor_freq`. TD3+BC uses `alpha` for the normalized Q term. Use `actor_optim` and `critic_optim` to override the common optimizer factory separately. |
 | BCQ | Set `forward_sampled_times`, `num_sampled_action`, `phi`, `lmbda`, `kl_weight`, `latent_dim` and `latent_clip`. Discrete BCQ has a relative action threshold and an imitation logit penalty. |
 | CQL | Continuous CQL adds `temperature`, `num_repeat_actions` and `cql_weight`. A `lagrange_threshold` enables a separate multiplier with `cql_alpha_lr`, `alpha_min` and `alpha_max`. Discrete CQL defaults to 200 quantiles and `min_q_weight=10`. Zero conservative weight recovers the matching base objective. |
@@ -129,6 +134,6 @@ See the paired [English](spec/en/algorithms.md#changing-algorithm-settings) and 
 
 The initial checks exercised 25 algorithms with MLP, GRU and LSTM networks at the default window and explicit lengths 1, 4 and 8. Separate checks compared replay, returns, advantages, PER and recurrent gradients to direct calculations. Short environment runs included Python CartPole, asynchronous EnvPool CartPole, Pendulum and GPU Pong with frame stacking, recurrent history, n-step and PER.
 
-1. **Finish independent algorithm checks.** A finite loss and a changed parameter show that a path runs. Verify every numerical example in both specifications, including distributional gradients, constrained optimization and continuous-action transformations. Supply complete trajectories when using PG for episodic Monte Carlo returns.
+1. **Finish independent algorithm checks.** Compare losses and gradients on fixed data. Before release, run the [network substitutions and manual-loop comparisons](spec/en/README.md#acceptance-procedure) separately from the convergence checks.
 2. **Check resumption for each experiment.** Save after a completed update. Include target parameters, all active optimizers, running statistics, counters and any fractional update credit. Restarted environments begin new trajectories. Exact continuation with environment snapshots, pending actions and random states is optional.
 3. **Measure learning quality.** Compare multiple seeds and throughput with fixed workloads on control, Atari and offline tasks. Record completed steps, sampled rows, policy updates, optimizer steps and hardware. Check maintenance cost with a new loss and a network swap before considering smaller implementations.

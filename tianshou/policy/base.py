@@ -14,7 +14,7 @@ from .._tree import tree_leaves, tree_map
 from .._types import Array, Columns, History, Input, Metrics, Obs, State, Tree
 from ..data import Batch, ReplayBuffer
 from ..utils.net import MLP, Atari
-from ..utils.net.common import features
+from ..utils.net.common import discrete_action, features
 
 
 def mask(info: Columns, *, allow_empty: bool = False) -> Tensor | None:
@@ -35,7 +35,7 @@ def masked(q: Tensor, valid: Tensor | None) -> Tensor:
 
 
 def index(x: Tensor, a: Tensor) -> Tensor:
-    return x[torch.arange(len(a), device=x.device), a.long()]
+    return x[torch.arange(len(a), device=x.device), discrete_action(a)]
 
 
 @torch.no_grad()
@@ -52,6 +52,26 @@ def weighted(errors: Tensor, weight: Array | Tensor | None) -> Tensor:
     if weight is not None:
         errors = errors * torch.as_tensor(weight, device=errors.device)
     return errors.mean()
+
+
+def tanh_log_det(raw: Tensor, action: Tensor) -> Tensor:
+    """Log Jacobian before tanh rounds a bounded action to an endpoint."""
+    return torch.distributions.TanhTransform().log_abs_det_jacobian(raw, action).sum(-1)
+
+
+def bootstrap_obs(obs: Obs, suppressed: Array) -> Obs:
+    """Keep nonfinite terminal inputs out of batch statistics. Preserve the stored observations."""
+    if not suppressed.any():
+        return obs
+    rows = np.flatnonzero(suppressed)
+
+    def clean(x: Tensor) -> Tensor:
+        if not x.is_floating_point():
+            return x
+        i = torch.as_tensor(rows, device=x.device)
+        return x.index_copy(0, i, x.index_select(0, i).nan_to_num_(posinf=0, neginf=0))
+
+    return tree_map(clean, obs)
 
 
 def as_state(state: Any, device: torch.device) -> State:
@@ -98,6 +118,10 @@ def split_history(obs: Obs, act: Tensor, sizes: Array) -> list[tuple[Tensor, Obs
 _stateful: WeakKeyDictionary[nn.Module, bool] = WeakKeyDictionary()
 
 
+def _stateless(net: nn.Module | None) -> bool:
+    return net is None or type(net) in (MLP, Atari) or _stateful.get(net) is False
+
+
 def _forward(
     net: nn.Module,
     obs: Input,
@@ -114,7 +138,7 @@ def _forward(
             _stateful[net] = h is not None
         return y, h
     load, obs = obs.load, obs.obs
-    if type(net) in (MLP, Atari):
+    if _stateless(net):
         return net(obs, state, **kwargs)
     if net not in _stateful:
         # An offline model may never have acted. Probe once without advancing
@@ -125,8 +149,8 @@ def _forward(
             buffers = {name: v.clone() for name, v in net.named_buffers()}
             _, h = torch.func.functional_call(net, buffers, (obs, state), kwargs)
         _stateful[net] = h is not None
-    if not _stateful[net]:
-        return net(obs, state, **kwargs)
+        if h is None:
+            return net(obs, state, **kwargs)
     for rows, x, a in load()[0]:
         before = select(state, rows)
         if action is None or history_action is None:

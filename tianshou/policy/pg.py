@@ -3,7 +3,7 @@
 import math
 from collections.abc import Callable
 from contextlib import nullcontext
-from typing import Unpack
+from typing import Self, Unpack
 
 import numpy as np
 import torch
@@ -17,23 +17,44 @@ from typing_extensions import TypedDict
 from .._types import Array, Columns, Input, OptimizerFactory, State
 from ..data import Batch, ReplayBuffer, take
 from ..utils.net import IntrinsicCuriosityModule
-from ..utils.net.common import features, optimize
-from .base import BasePolicy, _forward, mask, masked, split_state, states
+from ..utils.net.common import discrete_action, features, optimize
+from .base import (
+    BasePolicy,
+    _forward,
+    _stateless,
+    bootstrap_obs,
+    mask,
+    masked,
+    split_state,
+    states,
+    tanh_log_det,
+)
 
 
 def gae(
     batch: Batch | Columns, value: Tensor, tail: Tensor, gamma: float, gae_lambda: float
 ) -> Tensor:
-    terminated = torch.as_tensor(batch["terminated"], device=value.device, dtype=torch.bool)
-    tail = tail.masked_fill(terminated, 0)
     reward = torch.as_tensor(batch["rew"], device=value.device, dtype=value.dtype)
-    td = reward + gamma * tail - value
+    if gamma == 0:
+        return reward - value
+    terminated = torch.as_tensor(batch["terminated"], device=value.device, dtype=torch.bool)
+    td = reward + gamma * tail.masked_fill(terminated, 0) - value
+    if gae_lambda == 0:
+        return td
     out = td if td.requires_grad or td.dtype == torch.bfloat16 else td.cpu().numpy()
     decay = gamma * gae_lambda
     for i in reversed(range(len(td) - 1)):
         if not batch["end"][i]:
             out[i] += decay * out[i + 1]
     return torch.as_tensor(out, device=td.device)
+
+
+def _pre_tanh(action: Tensor, raw: Tensor | Array | None) -> Tensor:
+    if raw is not None:
+        return torch.as_tensor(raw, device=action.device)
+    if (action.abs() >= 1).any():
+        raise ValueError("saturated actions require the original pre-tanh samples in act_raw")
+    return action.atanh()
 
 
 class PGPolicy(BasePolicy):
@@ -107,25 +128,25 @@ class PGPolicy(BasePolicy):
         self, obs: Input, state: State, valid: Tensor | None
     ) -> tuple[Tensor, State] | tuple[Tensor, State, Columns]:
         dist, value, state = self.evaluate(obs, state, valid)
-        a = dist.sample() if self.training else dist.mode
-        if self.continuous:
-            a = a.tanh()
+        raw = dist.sample() if self.training else dist.mode
+        a = raw.tanh() if self.continuous else raw
+        extra: Columns = {}
+        if self.continuous and (self.training or self.save_behavior):
+            extra["act_raw"] = raw.detach().cpu().numpy()
         if self.save_behavior:
             assert value is not None
-            logp = self.likelihood(dist, {"act": a})
-            return (
-                a,
-                state,
-                {"logp": logp.detach().cpu().numpy(), "value_old": value.detach().cpu().numpy()},
-            )
-        return a, state
+            logp = self.likelihood(dist, {"act": a, "act_raw": raw})
+            extra.update(logp=logp.detach().cpu().numpy(), value_old=value.detach().cpu().numpy())
+        return (a, state, extra) if extra else (a, state)
 
     def likelihood(self, dist: Distribution, batch: Columns) -> Tensor:
         a = torch.as_tensor(batch["act"])
         if self.continuous:
-            a = a.clamp(-1 + 1e-6, 1 - 1e-6)
-            return dist.log_prob(a.atanh()) - torch.log(1 - a.square()).sum(-1)
-        return dist.log_prob(a)
+            raw = _pre_tanh(a, batch.get("act_raw"))
+            if a.shape != dist.batch_shape + dist.event_shape or raw.shape != a.shape:
+                raise ValueError("expected one continuous action vector per observation")
+            return dist.log_prob(raw) - tanh_log_det(raw, a)
+        return dist.log_prob(discrete_action(a))
 
     def prepare(self, batch: Columns, x: tuple[Input, State]) -> dict[str, float]:
         return {}
@@ -134,17 +155,16 @@ class PGPolicy(BasePolicy):
     def compute_returns(self, batch: Columns, value: Tensor | None, state: State) -> Tensor:
         device = self.device
         has_value = value is not None
-        if value is None:
-            value = tail = torch.zeros(len(batch["act"]), device=device)
-            gae_lambda = 1.0
+        if value is None or self.gamma == 0:
+            tail = next(self.parameters()).new_zeros(len(batch["act"]))
         else:
-            tail = self.value(features(batch["obs_next"], device), state)
-            value = value.to(tail)
-            gae_lambda = self.gae_lambda
+            obs = features(batch["obs_next"], device)
+            tail = self.value(bootstrap_obs(obs, np.asarray(batch["terminated"])), state)
+        value = tail if value is None else value.to(tail)
         if self.reward_normalization:
             scale = self.return_var.clamp_min(1e-8).sqrt()
             value, tail = value * scale, tail * scale
-        adv = gae(batch, value, tail, self.gamma, gae_lambda)
+        adv = gae(batch, value, tail, self.gamma, self.gae_lambda if has_value else 1.0)
         raw = adv + value
         if self.reward_normalization and not has_value:
             adv = (raw - self.return_mean) / scale
@@ -176,16 +196,34 @@ class PGPolicy(BasePolicy):
         end[:-1] |= buffer.next(ids[:-1]) != ids[1:]
         end[-1] = True
         batch["end"] = end
+        with torch.no_grad():
+            old = v = state = None
+            saved = self.save_behavior and "logp" in batch and "value_old" in batch
+            if not (saved and _stateless(self.actor) and _stateless(self.critic)):
+                old, v, state = self.evaluate(*x, mask(batch["info"]))
+                if v is None:
+                    done = np.logical_or(batch["terminated"], batch.get("truncated", False))
+                    if (end & ~done).any():
+                        raise ValueError("PG requires rewards through the end of each episode")
+                if state is not None:
+                    before = (x[1],) if self.critic is None else split_state(x[1])
+                    after = (state,) if self.critic is None else split_state(state)
+                    missing = any(
+                        h0 is None and h1 is not None for h0, h1 in zip(before, after, strict=True)
+                    )
+                    length = batch.get("history_len", 1)
+                    if missing and (buffer.history(ids, length + 1)[:, 0] >= 0).any():
+                        raise ValueError(
+                            "provide pre-action state or history from the episode start"
+                        )
+        batch["act"] = features(batch["act"], device)
+        if self.continuous:
+            batch["act_raw"] = _pre_tanh(batch["act"], batch.get("act_raw")).float()
         extra = self.prepare(batch, x)
         if self.icm is not None:
             batch["rew"], loss = self.icm(batch)
             extra["icm"] = optimize(self.icm.optim, loss)
-        batch["act"] = features(batch["act"], device)
         with torch.no_grad():
-            old = v = state = None
-            saved = self.save_behavior and "logp" in batch and "value_old" in batch
-            if not saved or x[1] is not None:
-                old, v, state = self.evaluate(*x, mask(batch["info"]))
             if self.save_behavior and "logp" in batch:
                 batch["logp"] = torch.as_tensor(batch["logp"], device=device)
             else:
@@ -340,7 +378,9 @@ class PPOPolicy(A2CPolicy):
 
 
 def flatgrad(y: Tensor, params: list[nn.Parameter], graph: bool = False) -> Tensor:
-    grads = torch.autograd.grad(y, params, create_graph=graph, retain_graph=graph)
+    grads = torch.autograd.grad(
+        y, params, create_graph=graph, retain_graph=graph, materialize_grads=True
+    )
     return parameters_to_vector(grads)
 
 
@@ -408,26 +448,28 @@ class NPGPolicy(A2CPolicy):
         assert old is not None
         obs, state = x
         h = split_state(state)[0]
-        params = list(self.actor.parameters())
+        params = [p for p in self.actor.parameters() if p.requires_grad]
         adv = batch["adv"]
         if self.advantage_normalization and len(adv) > 1:
             adv = (adv - adv.mean()) / adv.std(correction=0).clamp_min(1e-8)
 
+        cuda_rnn = adv.is_cuda and any(isinstance(m, nn.RNNBase) for m in self.actor.modules())
+        valid = mask(batch["info"])
+
         def objective() -> tuple[Tensor, Tensor]:
-            dist = self.distribution(_forward(self.actor, obs, h)[0], mask(batch["info"]))
+            # Native RNNs support both eval-mode gradients and the Fisher product.
+            with torch.backends.cudnn.flags(enabled=False) if cuda_rnn else nullcontext():
+                dist = self.distribution(_forward(self.actor, obs, h)[0], valid)
             ratio = (self.likelihood(dist, batch) - batch["logp"]).exp()
             gain = (ratio * adv).mean()
             return gain, kl_divergence(old, dist).mean()
 
         gain, _ = objective()
         gradient = flatgrad(gain, params)
-        cuda_rnn = gradient.is_cuda and any(isinstance(m, nn.RNNBase) for m in self.actor.modules())
 
         def fisher(v: Tensor) -> Tensor:
-            # cuDNN's RNN backward cannot be differentiated for the Fisher product.
-            with torch.backends.cudnn.flags(enabled=False) if cuda_rnn else nullcontext():
-                slope = flatgrad(objective()[1], params, True)
-                return flatgrad(slope.dot(v), params) + self.damping * v
+            slope = flatgrad(objective()[1], params, True)
+            return flatgrad(slope.dot(v), params) + self.damping * v
 
         step = conjugate_gradient(fisher, gradient, self.cg_iters)
         start = parameters_to_vector(params).detach()
@@ -465,12 +507,23 @@ class TRPOPolicy(NPGPolicy):
         max_backtracks: int = 10,
         **opts: Unpack[_TRPOArgs],
     ) -> None:
+        trained = {p for p in actor.parameters() if p.requires_grad}
+        for net in (critic, opts.get("icm")):
+            if net is not None and not trained.isdisjoint(net.parameters()):
+                raise ValueError("TRPO actor cannot share trainable parameters with critic or ICM")
         super().__init__(actor, critic, **opts)
         if not (0 < max_kl < math.inf and 0 < backtrack_coeff < 1):
             raise ValueError("invalid KL bound or backtracking coefficient")
         if type(max_backtracks) is not int or max_backtracks < 0:
             raise ValueError("expected a nonnegative number of backtracks")
         self.max_kl, self.backtrack_coeff, self.backtracks = max_kl, backtrack_coeff, max_backtracks
+        self.actor.eval()
+
+    def train(self, mode: bool = True) -> Self:
+        super().train(mode)
+        # Compare the same action distributions during collection and line search.
+        self.actor.eval()
+        return self
 
 
 class GAILPolicy(PPOPolicy):
@@ -494,7 +547,7 @@ class GAILPolicy(PPOPolicy):
         self.disc_optim = optim(disc_net.parameters())
 
     def _disc_action(self, a: Tensor) -> Tensor:
-        return a if self.continuous else F.one_hot(a.long(), self.actions).float()
+        return a if self.continuous else F.one_hot(discrete_action(a), self.actions).float()
 
     def score(self, batch: Batch | Columns, x: Input) -> Tensor:
         a = self._disc_action(features(batch["act"], self.device))

@@ -4,7 +4,7 @@ import torch
 
 from tianshou import policy
 from tianshou.data import Batch
-from tianshou.utils.net import MLP, QuantileHead
+from tianshou.utils.net import MLP, NoisyLinear, QuantileHead
 
 from .helpers import constant, lake, replay, transitions
 
@@ -50,17 +50,26 @@ def test_legal_actions_and_masked_huber_targets():
     with pytest.raises(ValueError):
         p.learn(buf[[2]], buffer=buf, indices=np.array([2]))
     # Only a true terminal can have no next action. Targets 5 and 1 give losses 2.5 and 0.5.
-    assert p.learn(buf[:2], buffer=buf, indices=np.arange(2))["loss"] == pytest.approx(1.5)
+    batch = buf[:2]
+    batch.rew[:] = 99  # One-step targets still read the stored rewards.
+    assert p.learn(batch, buffer=buf, indices=np.arange(2))["loss"] == pytest.approx(1.5)
 
 
-def test_branching_dqn():
-    p = policy.BranchingDQNPolicy(constant(1, 0, 2, 0, 4), 2, discount_factor=0.5)
+@pytest.mark.parametrize("double", [False, True])
+def test_branching_dqn(double):
+    p = policy.BranchingDQNPolicy(constant(1, 0, 2, 0, 4), 2, discount_factor=0.5, is_double=double)
     rows = transitions(act=[[0, 1]], rew=[1], terminated=[0])
     rows.info = {"action_mask": [[[1, 0], [0, 1]]]}
     rows.info_next = {"action_mask": [[[0, 1], [1, 0]]]}
     assert p(rows).act.tolist() == [[0, 1]]
     # Current values 0 and 3, next values 2 and -1. Both targets are 1.25.
     assert p.update(None, replay(rows))["loss"] == pytest.approx((1.25**2 + 1.75**2) / 2)
+
+
+def test_illegal_advantage_cannot_change_branch_choice():
+    p = policy.BranchingDQNPolicy(constant(0, 0, 1, 2e9, 2, 0, 0), 2).eval()
+    rows = Batch(obs=[[0]], info={"action_mask": [[[1, 1, 0], [1, 1, 0]]]})
+    assert p(rows).act.tolist() == [[1, 0]]
 
 
 def test_c51_projection_gradient():
@@ -73,10 +82,28 @@ def test_c51_projection_gradient():
     torch.testing.assert_close(q.get_parameter("0.weight").grad, (1 / 3 - mass.T) / 4)
 
 
+def test_noisy_c51_selects_and_values_the_same_draw():
+    rows = lake()[:1]
+    torch.manual_seed(7)
+    net = MLP(4, 4, (), head=lambda: NoisyLinear(4, 8, noisy_std=1))
+    p = policy.C51Policy(net, 2, discount_factor=1, is_double=False)
+    for param in net.parameters():
+        torch.nn.init.zeros_(param)
+    torch.manual_seed(3)
+    probs = p.model_old(torch.tensor(rows.obs_next))[0].reshape(4, 2).softmax(-1)
+    torch.manual_seed(3)
+    p.update(None, replay(rows))
+    # Reward zero, γ = 1. Uniform prediction minus its gradient gives the target mass.
+    grad = net[-1].get_parameter("bias").grad
+    assert grad is not None
+    mass = 0.5 - grad.reshape(4, 2)[rows.act[0]]
+    torch.testing.assert_close(mass @ p.support, (probs @ p.support).max())
+
+
 @pytest.mark.parametrize(
     ("cls", "options"),
     [
-        (policy.QRDQNPolicy, {}),
+        (policy.QRDQNPolicy, {"is_double": False}),
         (policy.DiscreteCQLPolicy, {"min_q_weight": 0}),
         (policy.DiscreteCQLPolicy, {"min_q_weight": 1}),
     ],
@@ -99,6 +126,13 @@ def test_quantile_huber_and_discrete_cql(cls, options):
     torch.testing.assert_close(bias.grad, bias.new_tensor(grad))
 
 
+def test_cql_penalty_is_invariant_to_a_shared_offset():
+    p = policy.DiscreteCQLPolicy(constant(1e8, 1e8), num_quantiles=1, min_q_weight=1)
+    rows = transitions([[1]], [1e8], [1])
+    assert p.update(None, replay(rows))["loss"] == pytest.approx(np.log(2))
+    torch.testing.assert_close(p.model.get_parameter("0.bias").grad, torch.tensor([0.5, -0.5]))
+
+
 def test_learned_and_sampled_fractions():
     torch.manual_seed(7)
     rows = lake()
@@ -112,7 +146,8 @@ def test_learned_and_sampled_fractions():
     with torch.no_grad():
         net.proposal.weight.zero_()
         net.proposal.bias.copy_(torch.tensor([0.0, np.log(3)]))
-    pytest.raises(TypeError, policy.FQFPolicy, net, num_fractions=3)
+    with pytest.raises(TypeError):
+        policy.FQFPolicy(net, num_fractions=3)  # ty: ignore[unknown-argument]
     fqf = policy.FQFPolicy(net)
     out, _ = fqf.distribution(net, x)
     # Widths 1/4 and 3/4 place the midpoints at 1/8 and 5/8.

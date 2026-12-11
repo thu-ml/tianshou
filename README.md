@@ -93,7 +93,7 @@ The [Atari example](examples/atari.py) requires EnvPool. It uses the same collec
 
 ## Development
 
-See the [use cases](spec/en/requirements.md) and [algorithm checks](spec/en/algorithms.md) for expected behavior. The [development guide](PLAN.md#run-the-core) covers setup, Ruff, ty and [CPU tests](PLAN.md#cpu-tests). Separate convergence tests train [DQN with Gymnasium](PLAN.md#cartpole-dqn-convergence) and [PPO with EnvPool](PLAN.md#envpool-convergence).
+See the [use cases](spec/en/requirements.md) and [algorithm checks](spec/en/algorithms.md) for expected behavior. The [development guide](PLAN.md#run-the-core) covers setup, Ruff, ty and [CPU tests](PLAN.md#cpu-tests). Separate convergence tests train [DQN on Gymnasium CartPole](PLAN.md#cartpole-dqn-convergence) and [continuous PPO on MuJoCo InvertedPendulum with EnvPool](PLAN.md#envpool-convergence).
 
 ## Citation
 

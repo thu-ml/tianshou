@@ -99,6 +99,14 @@ def test_sac_squashed_density():
     assert (p(rows).act != 0).any()
     assert (p.eval()(rows).act == 0).all()
 
+    bias = p.actor.get_parameter("0.bias")
+    with torch.no_grad():
+        bias.copy_(torch.tensor([10, -5]))
+    action, logp, _ = p.draw(torch.from_numpy(rows.obs))
+    # Even when tanh rounds to 1, d(log density)/d(mu) is 2 * tanh(raw).
+    assert (action == 1).all()
+    assert torch.autograd.grad(logp.mean(), bias)[0][0].item() == pytest.approx(2)
+
 
 def test_action_lists_match_float32_and_zero_cql_recovers_sac():
     rows = pendulum()

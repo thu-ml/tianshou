@@ -11,6 +11,11 @@ from ..._tree import tree_map
 from ..._types import Array, Obs, State
 
 
+def discrete_action(a: Tensor) -> Tensor:
+    """Return one index per row, retaining the batch axis when B = 1."""
+    return (a if a.ndim == 1 else a.reshape(len(a))).long()
+
+
 @overload
 def features(x: Array | Tensor, device: torch.device | str | None = None) -> Tensor: ...
 
