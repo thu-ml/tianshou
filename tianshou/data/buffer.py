@@ -1,7 +1,7 @@
-"""Columnar batches and a shared FIFO replay with per-stream links."""
+"""A shared FIFO replay with links between consecutive steps."""
 
 from collections import deque
-from collections.abc import Collection, Hashable, Iterable
+from collections.abc import Collection
 
 import numpy as np
 from numpy.typing import ArrayLike
@@ -53,13 +53,13 @@ class Priorities:
         return i - self.base, (self.low[1] / self.total[i]) ** self.beta
 
 
-class ReplayBuffer:
-    """One ring shared by all streams.
+def _id_columns(info: Columns) -> tuple[Array, ...]:
+    player = info.get("players", {}).get("id")
+    return (info["env_id"],) if player is None else (info["env_id"], player)
 
-    Each stream ID identifies a source, environment and player. A terminal or
-    truncated transition closes its segment. Without stream IDs each row
-    stands alone, including transitions with rewards and demonstration pairs.
-    """
+
+class ReplayBuffer:
+    """Share capacity across environments, keeping each player's trajectory separate."""
 
     def __init__(
         self,
@@ -80,7 +80,8 @@ class ReplayBuffer:
         self._prev = np.full(size, -1, np.intp)
         self.succ = self._prev.copy()
         self.data: Columns = {}
-        self.tail: dict[Hashable, int] = {}
+        self.tail: dict[tuple[int, ...], int] = {}
+        self._ordered = False
         self.prefix: dict[int, deque[Array]] = {}
         self.count = 0
 
@@ -91,12 +92,17 @@ class ReplayBuffer:
         # Older v3 pickles stored an array under the name of the prev() method.
         if "prev" in state:
             state["_prev"] = state.pop("prev")
+        state.setdefault("_ordered", "stream" in state["data"])
         self.__dict__.update(state)
+        if "stream" in self.data:
+            info = self.data.setdefault("info", {})
+            info.setdefault("env_id", self.data.pop("stream"))
+            cols = _id_columns(info)
+            self.tail = {tuple(c[i] for c in cols): i for i in self.tail.values()}
 
-    def _end_streams(self, streams: Iterable[Hashable]) -> None:
-        """Detach unfinished trajectories for the IDs a new collector resets."""
-        for stream in streams:
-            self.tail.pop(stream, None)
+    def _reset_envs(self, num_envs: int) -> None:
+        """Detach unfinished trajectories only for the environments being reset."""
+        self.tail = {key: i for key, i in self.tail.items() if not 0 <= key[0] < num_envs}
 
     def reset(self) -> None:
         self.count = 0
@@ -108,34 +114,53 @@ class ReplayBuffer:
             p = self.priorities
             self.priorities = Priorities(self.maxsize, p.alpha, p.beta)
 
-    def add(self, batch: Batch | Columns, *, overwrite: bool = True) -> None:
-        """Copy one batch. Rows from each stream must be in chronological order."""
+    def add(
+        self, batch: Batch | Columns, *, env_id: ArrayLike | None = None, overwrite: bool = True
+    ) -> None:
+        """Copy independent rows, or pass one env_id per row to link consecutive steps.
+
+        For multiple players, info["players"]["id"] distinguishes players in the same
+        environment. Either termination or truncation ends the trajectory.
+        """
+        if "stream" in batch:
+            raise ValueError("replace the stream column with add(batch, env_id=...)")
         for key in ("history_len", "end"):
             if key in batch:
                 raise ValueError(f"{key} is reserved for replay samples")
         if self.priorities is not None and "weight" in batch:
             raise ValueError("weight is reserved for prioritized samples")
-        if self.data and ("stream" in batch) != ("stream" in self.data):
-            raise ValueError("expected a consistent stream column")
+        if self.data and (env_id is not None) != self._ordered:
+            raise ValueError("pass env_id on every write or omit it on every write")
         if isinstance(batch, Batch):
             batch = dict(batch)
         n = len(batch["act"])
         if not overwrite and len(self) + n > self.maxsize:
             raise OverflowError("rollout would overwrite unlearned rows")
+        if env_id is not None:
+            info = batch.get("info", {})
+            if "env_id" not in info:
+                batch = dict(batch, info=dict(info, env_id=np.asarray(env_id)))
+            elif info["env_id"] is not env_id and not np.array_equal(info["env_id"], env_id):
+                raise ValueError("env_id must match info['env_id']")
+            cols = _id_columns(batch["info"])
+            if any(col.shape != (n,) or col.dtype.kind not in "iu" for col in cols):
+                raise ValueError("expected one integer per row in each ID column")
         if n > self.maxsize:
             for start in range(0, n, self.maxsize):
-                self.add(take(batch, slice(start, start + self.maxsize)))
+                part = take(batch, slice(start, start + self.maxsize))
+                self.add(part, env_id=None if env_id is None else part["info"]["env_id"])
             return
         if self.stack_num:
-            if "stream" not in batch or "frame" in batch:
-                raise ValueError("frame compression needs stream IDs and reserves the frame column")
+            if env_id is None or "frame" in batch:
+                raise ValueError("frame compression needs env_id and reserves the frame column")
             obs = batch["obs"]
             c, remainder = divmod(obs.shape[1], self.stack_num)
             if not c or remainder or obs.shape != batch["obs_next"].shape:
                 raise ValueError("expected matching K-frame stacks")
         ids = (self.count + np.arange(n)) % self.maxsize
-        if "stream" in batch:
-            self._link(batch, ids)
+        if env_id is not None:
+            self._link(batch, ids, cols)
+            self._ordered = True
         else:
             self.count += n
         if self.stack_num:
@@ -146,16 +171,21 @@ class ReplayBuffer:
         if self.priorities is not None:
             self.priorities.set(ids)
 
-    def _link(self, rows: Columns, ids: Array) -> None:
+    def _link(self, rows: Columns, ids: Array, cols: tuple[Array, ...]) -> None:
         end = np.logical_or(rows["terminated"], rows["truncated"])
-        for j, (i, key) in enumerate(zip(ids.tolist(), rows["stream"].tolist(), strict=True)):
+        stored = _id_columns(self.data["info"]) if self.data else ()
+        if stored and len(stored) != len(cols):
+            raise ValueError("provide player IDs consistently across writes")
+        keys = zip(*(c.tolist() for c in cols), strict=True)
+        for j, (i, key) in enumerate(zip(ids.tolist(), keys, strict=True)):
             if self.count >= self.maxsize:
-                old = self.data["stream"][i]
-                if self.tail.get(old) == i:
-                    del self.tail[old]
                 nxt = self.succ[i]
                 if nxt >= 0:
                     self._prev[nxt] = -1
+                else:
+                    old = tuple(c[i] for c in stored)
+                    if self.tail.get(old) == i:
+                        del self.tail[old]
                 if self.stack_num:
                     history = self.prefix.pop(i)
                     if nxt >= 0:
@@ -228,7 +258,7 @@ class ReplayBuffer:
 
     def _batch(self, ids: Array, length: int, *, with_end: bool) -> Batch:
         batch = self.read(ids)
-        if "stream" in self.data or "rew" in self.data:
+        if self._ordered or "rew" in self.data:
             batch["history_len"] = length
             if with_end:
                 batch["end"] = self.succ[ids] < 0
@@ -257,7 +287,7 @@ class ReplayBuffer:
     def sample(
         self, batch_size: int | None = None, *, history_len: int | None = None
     ) -> tuple[Batch, Array]:
-        """Return rows and their slot indices. None reads all rows in stream order.
+        """Return rows and their slot indices. None reads all rows in trajectory order.
 
         Random draws use replacement. History includes the selected row and defaults to one step.
         Use the indices with this buffer before its next add or reset, including PER feedback.
@@ -272,8 +302,9 @@ class ReplayBuffer:
         weight = None
         if batch_size is None:
             ids = np.arange(self.count - len(self), self.count) % self.maxsize
-            if "stream" in self.data:
-                ids = ids[self.data["stream"][ids].argsort(kind="stable")]
+            if self._ordered:
+                cols = _id_columns(self.data["info"])
+                ids = ids[np.lexsort([col[ids] for col in reversed(cols)])]
         elif self.priorities is not None:
             ids, weight = self.priorities.draw(batch_size)
         else:

@@ -14,7 +14,7 @@ def lake():
     obs, act, rew, nxt, term, trunc = np.loadtxt(DATA / "lake.csv", delimiter=",", dtype=int).T
     eye = np.eye(4, dtype=np.float32)
     return Batch(
-        stream=np.zeros_like(act),
+        info={"env_id": np.zeros_like(act)},
         obs=eye[obs],
         obs_next=eye[nxt],
         act=act,
@@ -28,7 +28,7 @@ def pendulum():
     """Pendulum-v1, limit 4, seed 17. Commands were twice the recorded actions."""
     x = np.loadtxt(DATA / "pendulum.csv", delimiter=",", dtype=np.float32)
     return Batch(
-        stream=np.zeros(len(x), int),
+        info={"env_id": np.zeros(len(x), int)},
         obs=x[:, :3],
         obs_next=x[:, 5:8],
         act=x[:, 3:4],
@@ -46,7 +46,7 @@ def transitions(act, rew, terminated):
 
 def replay(rows, **kwargs):
     buf = ReplayBuffer(len(rows), **kwargs)
-    buf.add(rows)
+    buf.add(rows, env_id=rows.get("info", {}).get("env_id"))
     return buf
 
 

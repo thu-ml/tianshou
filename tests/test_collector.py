@@ -111,14 +111,20 @@ def test_envpool_partial_batches_with_int64_players():
     buf = ReplayBuffer(64)
     with closing(Intersection(num_envs=3, batch_size=2, duration=3, seats=(1, 0))) as env:
         stats = Collector(team, env, buf).collect(n_step=17, drain=True)
-    data = buf[:]
+    data, ids = buf.sample()
     assert stats.n_collected_steps >= 17
     assert len(data) == 2 * stats.n_collected_steps
     done = np.logical_or(data.terminated, data.truncated)
     assert stats.n_collected_episodes == done.sum() // 2
     np.testing.assert_array_equal(data.act, data.info_next["players"]["id"])
     np.testing.assert_array_equal(data.info["env_id"], data.info_next["env_id"])
+    np.testing.assert_array_equal(data.info["env_id"], data.info["players"]["env_id"])
     np.testing.assert_array_equal(data.info_next["elapsed_step"], data.info["elapsed_step"] + 1)
+    players = list(zip(data.info["env_id"], data.act, strict=True))
+    assert players == sorted(players)
+    for j, i in enumerate(ids[:-1]):
+        continues = players[j] == players[j + 1] and not done[j]
+        assert buf.next(i) == (ids[j + 1] if continues else i)
 
 
 @pytest.mark.parametrize(("seats", "width"), [((0, 0), 2), ((0, 1), 3)])

@@ -35,8 +35,8 @@ def test_double_selection_and_periodic_copy(double, target):
 
 def test_legal_actions_and_masked_huber_targets():
     rows = transitions(act=[0] * 3, rew=[1] * 3, terminated=[0, 1, 0])
-    rows.update(stream=[0] * 3, truncated=[1] * 3)
-    rows.info = {"action_mask": [[1, 1, 0]] * 3}
+    rows.truncated = [1] * 3
+    rows.info = {"env_id": [0] * 3, "action_mask": [[1, 1, 0]] * 3}
     rows.info_next = {"action_mask": [[0, 1, 0], [0, 0, 0], [0, 0, 0]]}
     buf = replay(rows)
     p = policy.DQNPolicy(constant(2, 8, 90), discount_factor=0.5, clip_loss_grad=True)

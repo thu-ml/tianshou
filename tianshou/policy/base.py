@@ -150,7 +150,7 @@ class BasePolicy(nn.Module):
     def update(
         self, sample_size: int | None, buffer: ReplayBuffer, *, history_len: int | None = None
     ) -> Metrics:
-        """Sample once, then learn. None selects every row in stream order."""
+        """Sample once, then learn. None selects every row in trajectory order."""
         batch, ids = buffer.sample(sample_size, history_len=history_len)
         return self.learn(batch, buffer=buffer, indices=ids)
 

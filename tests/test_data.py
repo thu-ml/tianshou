@@ -6,7 +6,7 @@ import torch
 
 from tianshou.data import Batch, ReplayBuffer
 
-from .helpers import lake, replay
+from .helpers import lake
 
 
 def test_batch_rows_and_ownership():
@@ -39,7 +39,6 @@ def test_wrapped_stacks_match_full_frames():
     first = np.array([0, 10, 11, 0, 1, 20, 2], np.uint8)
     last = np.array([0, 11, 12, 1, 2, 21, 3], np.uint8)
     rows = Batch(
-        stream=[0, 1, 1, 0, 0, 1, 0],
         obs=np.stack([first, last], 1),
         obs_next=np.stack([last, last + 1], 1),
         act=np.zeros(7),
@@ -48,12 +47,14 @@ def test_wrapped_stacks_match_full_frames():
         info={"tag": np.array([{"t": i} for i in range(7)], dtype=object)},
     )
     buf = ReplayBuffer(5, stack_num=2, alpha=1)
-    buf.add(rows)
+    env_ids = np.array([0, 1, 1, 0, 0, 1, 0])
+    buf.add(rows, env_id=env_ids)
     rows.info["tag"][3]["t"] = -1
     buf = pickle.loads(pickle.dumps(buf))
     sample, ids = buf.sample()
     order = [3, 4, 6, 2, 5]
     assert [r.info["tag"]["t"] for r in sample] == order
+    np.testing.assert_array_equal(sample.info["env_id"], env_ids[order])
     np.testing.assert_array_equal(sample.obs, rows.obs[order])
     np.testing.assert_array_equal(sample.obs_next, rows.obs_next[order])
     np.testing.assert_array_equal(ids, np.array(order) % len(buf))
@@ -63,14 +64,16 @@ def test_wrapped_stacks_match_full_frames():
     assert buf[ids[0]].info["tag"]["t"] == 3
     mask = np.isin(np.arange(5), ids[:2])
     np.testing.assert_array_equal(buf.read(mask, ["obs"]).obs, buf[mask].obs)
-    # Evict unfinished streams without linking the new ones to their last frames.
-    buf.add(Batch(rows, stream=rows.stream + 2))
+    # New environments must not inherit frames from unfinished episodes.
+    buf.add(rows, env_id=env_ids + 2)
     np.testing.assert_array_equal(buf[:].obs_next, rows.obs_next[order])
 
 
 def test_priority_feedback_and_sampling():
     rows = lake()[:3]
-    buf = replay(rows, alpha=1)
+    buf = ReplayBuffer(len(rows), alpha=1)
+    buf.add(rows)  # Keep env_id as metadata. These rows need not be consecutive.
+    assert buf[:].end.all()
     buf.update_weight(np.array([0, 1, 0]), torch.tensor([5, -2, 3]))
     buf.set_beta(1)
     assert not hasattr(buf[:], "weight")  # Only random draws carry importance weights.
@@ -96,15 +99,20 @@ def test_priority_feedback_and_sampling():
 def test_replay_rejects_ambiguous_or_destructive_writes():
     rows = lake()
     buf = ReplayBuffer(len(rows) + 1, alpha=1)
-    buf.add(rows)
+    buf.add(rows, env_id=rows.info["env_id"])
     with pytest.raises(OverflowError):
-        buf.add(rows[:2], overwrite=False)  # Only one row fits. Neither should be written.
+        buf.add(rows[:2], env_id=[0, 0], overwrite=False)  # Only one row fits.
     for invalid in (buf[:1], Batch(rows, weight=[1] * 5), Batch(act=[0])):
         with pytest.raises(ValueError):
             buf.add(invalid)
-    for invalid in (Batch(act=[0]), rows):
+    with pytest.raises(ValueError):
+        buf.add(rows[:1], env_id=[1])
+    for players in ([0], [0, 1]):
         with pytest.raises(ValueError):
-            ReplayBuffer(5, stack_num=3).add(invalid)
+            buf.add(Batch(rows[:2], info={"players": {"id": players}}), env_id=[0, 0])
+    for env_ids in (None, rows.info["env_id"]):
+        with pytest.raises(ValueError):
+            ReplayBuffer(5, stack_num=3).add(rows, env_id=env_ids)
     for ids in ([False], [[0]], [len(buf)]):
         with pytest.raises(IndexError):
             _ = buf[np.asarray(ids)]

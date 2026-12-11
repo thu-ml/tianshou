@@ -84,7 +84,7 @@ def test_ppo_shuffle_preserves_history_and_fits_icm_once():
     np.random.seed(7)
     rows = lake()
     buf = replay(rows)
-    buf.add(rows[:2])  # The two episodes now occupy slots [2, 3, 4] and [0, 1].
+    buf.add(rows[:2], env_id=[0, 0])  # Episodes now occupy [2, 3, 4] and [0, 1].
     icm = IntrinsicCuriosityModule(nn.Identity(), 4, 4, reward_scale=4)
     for param in icm.predictor.parameters():
         nn.init.zeros_(param)

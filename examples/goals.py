@@ -40,13 +40,10 @@ if __name__ == "__main__":
         act=(np.diff(x[:, 0]) > 0).astype(np.int32),
         obs_next={"observation": x[1:], "achieved_goal": x[1:], "desired_goal": goal},
         truncated=np.array([False, False, False, False, True]),
-        stream=np.zeros(5, np.int32),  # Consecutive steps of one walker.
-        info={},
-        info_next={},
     )
     data.rew, data.terminated = reward(data)
     buffer = ReplayBuffer(size=5)
-    buffer.add(data)
+    buffer.add(data, env_id=np.zeros(len(data), np.int32))  # One walk.
 
     # Accumulate up to three rewards, stopping early if the new goal is reached.
     model = GoalNet(MLP(2, 2))

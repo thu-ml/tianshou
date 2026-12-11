@@ -23,7 +23,7 @@ python -m examples.cartpole
 | [`python -m examples.checkpoint`](checkpoint.py) | Save and reload a local replay, resume BC from 10 updates and evaluate with frozen observation statistics. Only unpickle trusted files. | 保存并读回本地回放，恢复 BC 模型和优化器，从第 10 次更新继续训练。评估时冻结观测统计量。只用 pickle 读取可信文件。 |
 | [`python -m examples.offline`](offline.py) | Discrete BCQ, CQL and CRR on CartPole. Continuous BCQ, CQL and TD3+BC on Pendulum. | 先生成两份固定数据并关闭环境。六个策略各自更新 10 次，训练时环境步数为零。 |
 | [`python -m examples.goals`](goals.py) | Choose input fields for the Q network and ICM encoder after HER relabels a five-step walk. The original rewards stay zero. | 在五步轨迹上用 HER 重标目标，由 Q 网络和 ICM 编码器选择输入字段。回放里的奖励仍为零。 |
-| [`python -m examples.multiagent`](multiagent.py) | Map names to player IDs. Red and blue share a Branching DQN policy. Each game is one turn. | 把玩家名字映射到策略编号。红方和蓝方共享策略。各局都是独立的单步经验，可以省略 `stream`。 |
+| [`python -m examples.multiagent`](multiagent.py) | Map names to player IDs. Red and blue share a Branching DQN policy. Each game is one turn, so use `buffer.add(batch)`. | 把玩家名字映射到策略编号。红方和蓝方共享策略。各局都是独立的单步经验，直接用 `buffer.add(batch)`。 |
 | [`python -m examples.atari`](atari.py) | Pong with partial EnvPool batches, four-frame stacks, three-step returns and PER. | 每次接收四个环境中的两个结果。加 `--gru` 使用自定义网络，采样时最多回看八步。 |
 
 Only Pong requires EnvPool. It uses CUDA when available and otherwise runs on CPU.

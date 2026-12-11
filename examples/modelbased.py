@@ -84,7 +84,7 @@ class ShortRollout(BasePolicy):
 
     @torch.no_grad()
     def imagine(self, x: Tensor) -> None:
-        stream = torch.arange(len(x), device=x.device)
+        env_ids = torch.arange(len(x), device=x.device)
         state = None
         for t in range(self.horizon):
             a, state = self.policy.act(x, state, None)[:2]
@@ -98,12 +98,10 @@ class ShortRollout(BasePolicy):
                     "obs_next": y.cpu().numpy(),
                     "terminated": done.cpu().numpy(),
                     "truncated": ((t + 1 == self.horizon) & ~done).cpu().numpy(),
-                    "stream": stream.cpu().numpy(),
-                    "info": {},
-                    "info_next": {},
-                }
+                },
+                env_id=env_ids.cpu().numpy(),
             )
-            x, stream = y[~done], stream[~done]
+            x, env_ids = y[~done], env_ids[~done]
             state = take(state, ~done)
             if not len(x):
                 break

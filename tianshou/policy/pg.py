@@ -171,7 +171,7 @@ class PGPolicy(BasePolicy):
         batch = dict(batch)
         batch.setdefault("info", {})
         x = self.inputs(buffer, batch, ids)
-        # A row selection can remove a successor or put a different stream next.
+        # A selection can skip a step or switch to another trajectory.
         end = batch["end"].copy()
         end[:-1] |= buffer.next(ids[:-1]) != ids[1:]
         end[-1] = True

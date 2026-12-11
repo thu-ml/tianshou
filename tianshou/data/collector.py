@@ -28,7 +28,7 @@ if TYPE_CHECKING:
         def send(self, action: Any, env_id: Array, /) -> None: ...
 
 
-def receive(env: _Env) -> tuple[Array, Columns, Columns]:
+def receive(env: _Env) -> tuple[Array, Array, Columns, Columns]:
     obs, rew, term, trunc, info = env.recv()
     ids = info["env_id"]
     if len(np.unique(ids)) != len(ids) or (ids < 0).any() or (ids >= len(env)).any():
@@ -37,8 +37,10 @@ def receive(env: _Env) -> tuple[Array, Columns, Columns]:
     pe = players["env_id"]
     width = env.config["max_num_players"]
     if width == 1 and np.array_equal(pe, ids):
-        frame = {"obs": obs, "info": dict(info, players=players), "stream": ids}
-        return ids, frame, {"rew": rew, "terminated": term, "truncated": trunc}
+        frame = {"obs": obs, "info": dict(info, players=players)}
+        return ids, ids, frame, {"rew": rew, "terminated": term, "truncated": trunc}
+    if width > 1 and "id" not in players:
+        raise ValueError("provide stable info['players']['id'] for multi-player environments")
     agent = players["id"] if width > 1 else np.zeros_like(pe)
     slots = pe * width + agent
     if (
@@ -55,9 +57,9 @@ def receive(env: _Env) -> tuple[Array, Columns, Columns]:
     if (rows < 0).any() or len(slots) != width * len(ids):
         raise ValueError("expected all simultaneous players for each returned environment")
     shared = take({k: v for k, v in info.items() if k != "players"}, rows)
-    frame = {"obs": obs, "info": dict(shared, players=players), "stream": slots}
+    frame = {"obs": obs, "info": dict(shared, players=players)}
     feedback = {"rew": rew, "terminated": term[rows], "truncated": trunc[rows]}
-    return ids, frame, feedback
+    return ids, slots, frame, feedback
 
 
 def check_budget(n_step: int | None, n_episode: int | None) -> None:
@@ -105,11 +107,10 @@ class Collector:
         self._quota_start = 0
         env.async_reset()
         if buffer is not None:
-            buffer._end_streams(range(self.size))
+            buffer._reset_envs(n)
 
     def _receive(self, stats: CollectStats, overwrite: bool, remaining: Array | None) -> Array:
-        ids, frame, feedback = receive(self.env)
-        slots = frame["stream"]
+        ids, slots, frame, feedback = receive(self.env)
         owner = frame["info"]["env_id"]
         live = self.active[slots]
         done = np.logical_or(feedback["terminated"], feedback["truncated"])
@@ -118,7 +119,7 @@ class Collector:
             rows = take(self.frame | self.sent, pending)
             received = dict(feedback, obs_next=frame["obs"], info_next=frame["info"])
             rows.update(take(received, np.flatnonzero(live)))
-            self.buffer.add(rows, overwrite=overwrite)
+            self.buffer.add(rows, env_id=rows["info"]["env_id"], overwrite=overwrite)
         self.returns[pending] += feedback["rew"][live]
         stepped = np.unique(owner[live])
         stats.n_collected_steps += len(stepped)
@@ -145,7 +146,7 @@ class Collector:
     def _random_action(self, batch: Columns) -> Columns:
         info = batch["info"]
         valid = info["players"].get("action_mask", info.get("action_mask"))
-        n = len(batch["stream"])
+        n = len(info["env_id"])
         if valid is not None:
             if not valid.any(-1).all():
                 raise ValueError("no legal action at a decision")

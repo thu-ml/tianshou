@@ -39,7 +39,7 @@ def test_ddpg_target_and_action_gradient():
 @pytest.mark.parametrize("terminal", [True, False])
 def test_recurrent_critic_uses_executed_actions(terminal):
     rows = transitions([[-1.0], [1.0], [0.25]], [0, 0, 0], [0, terminal, 0])
-    buf = replay(Batch(rows, stream=[0, 0, 0], truncated=[0, 0, 1]))
+    buf = replay(Batch(rows, info={"env_id": [0, 0, 0]}, truncated=[0, 0, 1]))
     actor = constant(np.arctanh(0.5))
     p = policy.DDPGPolicy(actor, [ActionSum()], gamma=0.5, estimation_step=2)
     batch, ids = buf.sample(history_len=2)

@@ -44,8 +44,7 @@ def test_shared_recurrent_policy_matches_independent_update():
     first.info = {"players": {"id": [2, 1, 0]}}
     # Each player takes the next step from its own trajectory in a different arrival order.
     rows = data[[4, 1, 3]]
-    rows.stream = [0, 2, 1]
-    rows.info = {"players": {"id": rows.stream}}
+    rows.info = dict(rows.info, players={"id": [0, 2, 1]})
     rows.state = team(first)[[2, 0, 1]].state
     out = team(rows, state=rows.state)
     direct = rows[:2]
