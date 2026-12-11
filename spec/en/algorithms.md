@@ -48,6 +48,8 @@ Exercise the real policy. Fix initial parameters, data, samples, noise and optim
 | [Discrete SAC](https://arxiv.org/abs/1910.07207) | Give two legal actions distinct probabilities and values. Add an illegal action. | Enumerate `Σ π(a) [Q(a) − α log π(a)]` over legal actions. Zero-probability terms contribute zero. Illegal values cannot affect the result or gradients. |
 | [REDQ](https://arxiv.org/pdf/2101.05982#page=3) | Hold a random subset fixed. Give an excluded target critic a lower Q. Count critic, target, actor and temperature updates. | Only the sampled critics influence the target. The actor uses the mean of all online critics. Synchronize target critics after every critic step, including steps without an actor update. |
 
+**Custom SAC actor loss.** Add `θ²/2` for one nonzero actor parameter θ by overriding `actor_loss(q, logp)` in SAC, Discrete SAC, REDQ or continuous CQL. Both arguments have one value per row. Discrete SAC averages over actions. For losses using the observation or demonstration, `update_actor(x, a, valid)` also has those inputs. Compare against the unmodified policy with identical draws and initial temperature. The loss increases by `θ²/2` and its derivative by θ in both temperature modes. Automatic tuning must reuse the same log probability without another policy draw or actor update.
+
 ## Imitation and offline learning
 
 [Cases 34 and 35](requirements.md#choosing-and-extending-algorithms) share one offline loop. Continuous BCQ generates and perturbs candidate actions. Discrete BCQ filters them by behavior probability. Continuous CQL uses sampled actions with density correction. Discrete CQL can enumerate legal actions directly. Verify the actor objectives of TD3+BC and Discrete CRR separately.

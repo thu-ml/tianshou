@@ -16,11 +16,12 @@ from ..data import Batch, ReplayBuffer
 from ..utils.net import MLP
 from ..utils.net.common import discrete_action, features, optimize
 from .actor_critic import (
-    DiscreteSACPolicy,
     SACPolicy,
     TD3Policy,
     _ACArgs,
     _ActorCritic,
+    _categorical_action,
+    _categorical_terms,
     _SACArgs,
     _TD3Args,
 )
@@ -262,6 +263,9 @@ class BCQPolicy(_ActorCritic):
         actions, _, _ = self.perturb(self.actor, x)
         return -_forward(self.critics[0], x, action=actions)[0].mean()
 
+    def update_actor(self, x: Input, a: Tensor, valid: Tensor | None) -> dict[str, float]:
+        return {"actor": optimize(self.actor_optim, self.actor_loss(x, a, valid))}
+
     def optimize_batch(
         self, batch: Columns, x: Input, returns: NStepReturn
     ) -> tuple[dict[str, float], Tensor]:
@@ -348,7 +352,8 @@ class DiscreteCQLPolicy(QRDQNPolicy):
         return loss, priority
 
 
-class DiscreteCRRPolicy(DiscreteSACPolicy):
+class DiscreteCRRPolicy(_ActorCritic):
+    use_actor_target = False
     critic_count = None
 
     def __init__(
@@ -361,13 +366,25 @@ class DiscreteCRRPolicy(DiscreteSACPolicy):
         ratio_upper_bound: float = 20.0,
         **opts: Unpack[_ACArgs],
     ) -> None:
-        super().__init__(actor, critics, alpha=0, **opts)
+        super().__init__(actor, critics, **opts)
         if policy_improvement_mode not in ("binary", "exp", "all"):
             raise ValueError("unknown CRR policy improvement mode")
         if not (0 < beta < math.inf and 0 < ratio_upper_bound < math.inf):
             raise ValueError("invalid CRR temperature or weight bound")
         self.policy_improvement_mode = policy_improvement_mode
         self.beta, self.ratio_upper_bound = beta, ratio_upper_bound
+
+    def act(self, obs: Input, state: State, valid: Tensor | None) -> tuple[Tensor, State]:
+        return _categorical_action(self.actor, obs, state, valid, self.training)
+
+    def values(self, nets: Iterable[nn.Module], x: Input, a: Tensor) -> Tensor:
+        return torch.stack([index(_forward(net, x)[0], a) for net in nets])
+
+    def target_q(self, y: Input, valid: Tensor | None) -> Tensor:
+        return _categorical_terms(self.actor, self.critics_old, y, valid)[0]
+
+    def update_actor(self, x: Input, a: Tensor, valid: Tensor | None) -> dict[str, float]:
+        return {"actor": optimize(self.actor_optim, self.actor_loss(x, a, valid))}
 
     def actor_loss(self, x: Input, a: Tensor, valid: Tensor | None) -> Tensor:
         a = discrete_action(a)
@@ -376,9 +393,8 @@ class DiscreteCRRPolicy(DiscreteSACPolicy):
             return -dist.log_prob(a).mean()
         with torch.no_grad():
             q = _forward(self.critics[0], x)[0]
-            if valid is not None:
-                q = q.masked_fill(~valid.to(q.device), 0)
-            advantage = index(q, a) - (dist.probs * q).sum(-1)
+            expected = (dist.probs * q.masked_fill(dist.probs == 0, 0)).sum(-1)
+            advantage = index(q, a) - expected
             if self.policy_improvement_mode == "binary":
                 weight = advantage > 0
             else:

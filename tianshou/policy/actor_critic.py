@@ -64,11 +64,8 @@ class _ActorCritic(NStepPolicy):
     def target_q(self, y: Input, valid: Tensor | None) -> Tensor:
         raise NotImplementedError
 
-    def actor_loss(self, x: Input, a: Tensor, valid: Tensor | None) -> Tensor:
-        raise NotImplementedError
-
     def update_actor(self, x: Input, a: Tensor, valid: Tensor | None) -> dict[str, float]:
-        return {"actor": optimize(self.actor_optim, self.actor_loss(x, a, valid))}
+        raise NotImplementedError
 
     def update_critic(
         self, batch: Columns, x: Input, y: Input, q: Tensor, td: Tensor
@@ -128,6 +125,9 @@ class DDPGPolicy(_ActorCritic):
     def actor_loss(self, x: Input, a: Tensor, valid: Tensor | None) -> Tensor:
         action = _forward(self.actor, x)[0].tanh()
         return -_forward(self.critics[0], x, action=action)[0].mean()
+
+    def update_actor(self, x: Input, a: Tensor, valid: Tensor | None) -> dict[str, float]:
+        return {"actor": optimize(self.actor_optim, self.actor_loss(x, a, valid))}
 
 
 class _DDPGFields(_ACFields, total=False):
@@ -247,16 +247,14 @@ class SACPolicy(_ActorCritic):
     def target_q(self, y: Input, valid: Tensor | None) -> Tensor:
         return self.soft_value(self.critics_old, y, valid)
 
-    def actor_loss(self, x: Input, a: Tensor, valid: Tensor | None) -> Tensor:
-        q, logp = self.policy_terms(self.critics, x, valid, self.actor_mode)
+    def actor_loss(self, q: Tensor, logp: Tensor) -> Tensor:
         return (self.alpha * logp - q).mean()
 
     def update_actor(self, x: Input, a: Tensor, valid: Tensor | None) -> dict[str, float]:
-        if self.target_entropy is None:
-            return super().update_actor(x, a, valid)
         q, logp = self.policy_terms(self.critics, x, valid, self.actor_mode)
-        loss = (self.alpha * logp - q).mean()
-        actor = optimize(self.actor_optim, loss)
+        actor = optimize(self.actor_optim, self.actor_loss(q, logp))
+        if self.target_entropy is None:
+            return {"actor": actor}
         dual = -self.log_alpha * (logp.detach().mean() + self.target_entropy)
         alpha_loss = optimize(self.alpha_optim, dual)
         return {"actor": actor, "alpha_loss": alpha_loss, "alpha": float(self.alpha)}
@@ -290,12 +288,29 @@ class REDQPolicy(SACPolicy):
         return self.soft_value((self.critics_old[i] for i in ids), y, valid)
 
 
+def _categorical_action(
+    actor: nn.Module, obs: Input, state: State, valid: Tensor | None, sample: bool
+) -> tuple[Tensor, State]:
+    logits, state = _forward(actor, obs, state)
+    logits = masked(logits, valid)
+    return (Categorical(logits=logits).sample() if sample else logits.argmax(-1)), state
+
+
+def _categorical_terms(
+    actor: nn.Module, nets: Iterable[nn.Module], x: Input, valid: Tensor | None
+) -> tuple[Tensor, Tensor]:
+    q = torch.stack([_forward(net, x)[0] for net in nets]).amin(0).detach()
+    logp = masked(_forward(actor, x)[0], valid).log_softmax(-1)
+    prob = logp.exp()
+    zero = prob == 0
+    q = q.masked_fill(zero, 0)
+    logp = logp.masked_fill(zero, 0)
+    return (prob * q).sum(-1), (prob * logp).sum(-1)
+
+
 class DiscreteSACPolicy(SACPolicy):
     def act(self, obs: Input, state: State, valid: Tensor | None) -> tuple[Tensor, State]:
-        logits, state = _forward(self.actor, obs, state)
-        logits = masked(logits, valid)
-        action = Categorical(logits=logits).sample() if self.training else logits.argmax(-1)
-        return action, state
+        return _categorical_action(self.actor, obs, state, valid, self.training)
 
     def values(self, nets: Iterable[nn.Module], x: Input, a: Tensor) -> Tensor:
         return torch.stack([index(_forward(net, x)[0], a) for net in nets])
@@ -303,11 +318,4 @@ class DiscreteSACPolicy(SACPolicy):
     def policy_terms(
         self, nets: Iterable[nn.Module], x: Input, valid: Tensor | None, mode: str
     ) -> tuple[Tensor, Tensor]:
-        q = torch.stack([_forward(net, x)[0] for net in nets]).amin(0).detach()
-        logp = masked(_forward(self.actor, x)[0], valid).log_softmax(-1)
-        prob = logp.exp()
-        if valid is not None:
-            illegal = ~valid.to(q.device)
-            logp = logp.masked_fill(illegal, 0)
-            q = q.masked_fill(illegal, 0)
-        return (prob * q).sum(-1), (prob * logp).sum(-1)
+        return _categorical_terms(self.actor, nets, x, valid)

@@ -108,6 +108,34 @@ def test_sac_squashed_density():
     assert torch.autograd.grad(logp.mean(), bias)[0][0].item() == pytest.approx(2)
 
 
+@pytest.mark.parametrize("target", [None, -1.0])
+def test_sac_uses_custom_actor_loss_with_either_temperature(target):
+    class Regularized(policy.SACPolicy):
+        def actor_loss(self, q, logp):
+            return super().actor_loss(q, logp) + self.actor.get_parameter("0.bias")[0].square() / 2
+
+    def update(cls):
+        torch.manual_seed(7)
+        actor = constant(1, 0, dim=3)
+        p = cls(
+            actor,
+            [critic(1), critic(2)],
+            target_entropy=target,
+            critic_optim=partial(torch.optim.SGD, lr=0),
+        )
+        stats = p.update(None, replay(pendulum()))
+        return stats, actor.get_parameter("0.bias").grad
+
+    plain, grad = update(policy.SACPolicy)
+    custom, other = update(Regularized)
+    assert custom["actor"] - plain["actor"] == pytest.approx(0.5)
+    torch.testing.assert_close(other - grad, torch.tensor([1.0, 0]))
+    if target is not None:
+        # With min Q fixed at 1, recover the log density used by the actor.
+        logp = (plain["actor"] + 1) / 0.2
+        assert custom["alpha_loss"] == pytest.approx(-np.log(0.2) * (logp + target))
+
+
 def test_action_lists_match_float32_and_zero_cql_recovers_sac():
     rows = pendulum()
 
@@ -148,7 +176,8 @@ def test_redq_samples_distinct_targets_and_updates_all_critics(mode, possible):
     x = torch.from_numpy(rows.obs)
     np.random.seed(7)
     assert {p.target_q(x, None)[0].item() for _ in range(32)} == possible
-    assert p.actor_loss(x, torch.from_numpy(rows.act), None).item() == pytest.approx(-11 / 3)
+    q, logp = p.policy_terms(p.critics, x, None, p.actor_mode)
+    assert p.actor_loss(q, logp).item() == pytest.approx(-11 / 3)
     assert "actor" not in p.update(None, buf)
     assert all(
         q.get_parameter("0.bias").item() != v for q, v in zip(p.critics, (1, 3, 7), strict=True)
@@ -229,19 +258,19 @@ def test_bcq_replays_observations_for_decoder_and_actions_for_actor_and_critic()
 @pytest.mark.parametrize("entropy", [0.1, 0.8])
 def test_discrete_sac_legal_entropy_and_temperature(entropy):
     rows = transitions(act=[1], rew=[1], terminated=[0])
-    rows.info = rows.info_next = {"action_mask": [[1, 1, 0]]}
-    actor = constant(0, 0, 90)
-    critics = [constant(0, 3, 90), constant(1, 2, 90)]
+    rows.info = rows.info_next = {"action_mask": [[1, 1, 0, 1]]}
+    actor = constant(0, 0, 90, -torch.inf)
+    critics = [constant(0, 3, 90, 7), constant(1, 2, 90, 7)]
     p = policy.DiscreteSACPolicy(actor, critics, target_entropy=entropy, gamma=1)
     assert p(rows).act.item() in (0, 1)
     old = float(p.alpha)
     result = p.update(None, replay(rows))
-    # The legal actions have minimum Q values 0 and 2, hence a mean of 1.
+    # Only the first two legal actions have positive mass, giving a mean Q of 1.
     target = 2 + old * np.log(2)
     assert result["critic"] == pytest.approx(((3 - target) ** 2 + (2 - target) ** 2) / 2)
     assert (float(p.alpha) - old) * (entropy - np.log(2)) > 0
     grad = actor.get_parameter("0.bias").grad
-    assert grad is not None and grad[2] == 0
+    assert grad is not None and torch.isfinite(grad).all() and (grad[2:] == 0).all()
 
 
 @pytest.mark.parametrize("masked", [False, True])
