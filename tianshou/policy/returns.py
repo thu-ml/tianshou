@@ -123,6 +123,13 @@ class NStepPolicy(BasePolicy):
     def _nstep(
         self, batch: Columns, buffer: ReplayBuffer, ids: Array, *, preview: bool = False
     ) -> tuple[NStepReturn, Tensor | None]:
+        if self.n_step == 1 and self.her is None and self.icm is None:
+            rows = buffer.read(ids, ("rew", "terminated", "obs_next", "info_next"))
+            discount = self.gamma * np.logical_not(rows.terminated)
+            d, y, valid_actions = self._bootstrap_inputs(batch, buffer, ids, rows, discount)
+            reward = torch.as_tensor(rows.rew, dtype=torch.float32, device=d.device)
+            return NStepReturn(reward, d, y, valid_actions), None
+
         chain = [ids]
         for _ in range(1, self.n_step):
             chain.append(buffer.next(chain[-1]))
@@ -144,6 +151,31 @@ class NStepPolicy(BasePolicy):
         discount = self.gamma**k * (stop == self.n_step)
         last = links[k - 1, np.arange(len(ids))]
         tail = buffer.read(last, ("obs_next", "info_next"))
+        extra = None
+        if "history_len" in batch and self.n_step > 1:
+            extra = np.where(np.arange(1, self.n_step) < k[:, None], links[1:].T, -1)
+        d, y, valid_actions = self._bootstrap_inputs(batch, buffer, ids, tail, discount, extra)
+        rewards, loss = path.rew, None
+        if self.icm is not None:
+            if preview:
+                # no_grad alone would still change a BatchNorm encoder's running statistics.
+                buffers = {k: v.clone() for k, v in self.icm.named_buffers()}
+                rewards, loss = torch.func.functional_call(self.icm, buffers, (path,))
+            else:
+                rewards, loss = self.icm(path)
+        total = np.bincount(col, self.gamma**t * rewards, minlength=len(ids))
+        reward = torch.as_tensor(total, dtype=torch.float32, device=d.device)
+        return NStepReturn(reward, d, y, valid_actions), loss
+
+    def _bootstrap_inputs(
+        self,
+        batch: Columns,
+        buffer: ReplayBuffer,
+        ids: Array,
+        tail: Batch,
+        discount: Array,
+        extra: Array | None = None,
+    ) -> tuple[Tensor, Input, Tensor | None]:
         goal = batch["obs"]["desired_goal"] if self.her else None
         if goal is not None:
             tail["obs_next"]["desired_goal"] = goal
@@ -154,28 +186,10 @@ class NStepPolicy(BasePolicy):
             if empty[~suppressed].any():
                 raise ValueError("no legal action at a state that requires bootstrapping")
             valid_actions = valid_actions | empty
-        rewards, loss = path.rew, None
-        if self.icm is not None:
-            if preview:
-                # no_grad alone would still change a BatchNorm encoder's running statistics.
-                buffers = {k: v.clone() for k, v in self.icm.named_buffers()}
-                rewards, loss = torch.func.functional_call(self.icm, buffers, (path,))
-            else:
-                rewards, loss = self.icm(path)
-        reward = np.bincount(col, self.gamma**t * rewards, minlength=len(ids))
         device = self.device
         data = bootstrap_obs(features(tail["obs_next"], device), suppressed)
-        extra = None
-        if "history_len" in batch and self.n_step > 1:
-            extra = np.where(np.arange(1, self.n_step) < k[:, None], links[1:].T, -1)
         y, _ = self.inputs(buffer, batch, ids, data, extra, goal=goal)
-        target = NStepReturn(
-            reward=torch.as_tensor(reward, dtype=torch.float32, device=device),
-            discount=torch.as_tensor(discount, dtype=torch.float32, device=device),
-            obs_next=y,
-            mask_next=valid_actions,
-        )
-        return target, loss
+        return torch.as_tensor(discount, dtype=torch.float32, device=device), y, valid_actions
 
     def optimize_batch(
         self, batch: Columns, x: Input, returns: NStepReturn
