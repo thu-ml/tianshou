@@ -1,250 +1,44 @@
-[build-system]
-requires = ["poetry-core>=1.0.0"]
-build-backend = "poetry.core.masonry.api"
+[dependency-groups]
+dev = ["ruff==0.17.5", "ty==1.1.0", "pytest>=8", "coverage>=7.10"]
 
-[tool.poetry]
-name = "tianshou"
-version = "2.1.0"
-description = "A Library for Deep Reinforcement Learning"
-authors = ["TSAIL <trinkle23897@gmail.com>"]
-license = "MIT"
-readme = "README.md"
-homepage = "https://github.com/thu-ml/tianshou"
-classifiers = [
-    #   3 - Alpha
-    #   4 - Beta
-    #   5 - Production/Stable
-    "Development Status :: 4 - Beta",
-    "Intended Audience :: Science/Research",
-    "Topic :: Scientific/Engineering :: Artificial Intelligence",
-    "Topic :: Software Development :: Libraries :: Python Modules",
-    "License :: OSI Approved :: MIT License",
-    "Programming Language :: Python :: 3.11",
-]
-exclude = ["test/*", "examples/*", "docs/*"]
+[tool.pytest.ini_options]
+addopts = ["-m", "not convergence"]
+markers = ["convergence: train from scratch and evaluate on independent environments"]
 
-[tool.poetry.dependencies]
-python = "^3.11"
-deepdiff = "^7.0.1"
-gymnasium = ">=0.28.0"
-h5py = "^3.9.0"
-matplotlib = ">=3.0.0"
-numba = ">=0.60.0"
-numpy = ">=1.24.4"
-overrides = "^7.4.0"
-packaging = "*"
-pandas = ">=2.0.0,<3"
-pettingzoo = "^1.22"
-sensai-utils = ">=1.6.0"
-tensorboard = "^2.5.0"
-# Torch 2.0.1 causes problems, see https://github.com/pytorch/pytorch/issues/100974
-torch = "^2.0.0, !=2.0.1, !=2.1.0"
-tqdm = "*"
-virtualenv = [
-    # special sauce b/c of a flaky bug in poetry on windows
-    # see https://github.com/python-poetry/poetry/issues/7611#issuecomment-1466478926
-    { version = "^20.4.3,!=20.4.5,!=20.4.6" },
-    { version = "<20.16.4", markers = "sys_platform == 'win32'" },
-]
+[tool.coverage.run]
+source = ["tianshou"]
+branch = true
 
-
-# Atari, box2d, classic-control, and mujoco environments are all optional dependencies of gymnasium.
-# Unfortunately, we cannot have extras relying on (multiple) optionals of other packages due to a poetry issue (see e.g.
-# https://github.com/python-poetry/poetry/issues/7911) and therefore have to maintain our own list of dependencies.
-# This requires attention and monitoring of gymnasium's dependencies and their version numbers!
-ale-py = { version = "~=0.8.1", optional = true }
-# We have to pin arch explicitly, the lowest version pinned by rliable can't be installed on python 3.11
-# and poetry doesn't seem to be able to resolve this properly.
-arch = { version = ">=5.4.0", optional = true }
-autorom = { version = "~=0.4.2", extras = ["accept-rom-license"], optional = true }
-box2d_py = { version = "2.3.5", optional = true }
-cython = { version = ">=0.27.2", optional = true }
-docstring-parser = { version = "^0.15", optional = true }
-envpool = { version = "^0.8.2", optional = true,  markers = "sys_platform != 'darwin'"}
-gymnasium-robotics = { version = "*", optional = true }
-imageio = { version = ">=2.14.1", optional = true }
-joblib = { version = "*", optional = true }
-jsonargparse = {version = "^4.24.1", optional = true}
-# we need <3 b/c of https://github.com/Farama-Foundation/Gymnasium/issues/749
-mujoco = { version = ">=2.1.5, <3", optional = true }
-opencv_python = { version = "*", optional = true }
-pybullet = { version = "*", optional = true }
-pygame = { version = ">=2.1.3", optional = true }
-rliable = {optional = true, version="1.2.0"}
-scipy = { version = "*", optional = true }
-shimmy = { version = ">=0.1.0,<1.0", optional = true }
-swig = { version = "4.*", optional = true }
-vizdoom = { version = "*", optional = true }
-[tool.poetry.extras]
-argparse = ["docstring-parser", "jsonargparse"]
-atari = ["ale-py", "autorom", "opencv-python", "shimmy"]
-box2d = ["box2d-py", "pygame", "swig"]
-classic_control = ["pygame"]
-mujoco = ["mujoco", "imageio"]
-pybullet = ["pybullet"]
-envpool = ["envpool"]
-robotics = ["gymnasium-robotics"]
-vizdoom = ["vizdoom"]
-eval = ["rliable", "arch", "joblib", "scipy", "jsonargparse", "docstring-parser"]
-
-
-[tool.poetry.group.dev]
-optional = true
-
-[tool.poetry.group.dev.dependencies]
-altair = { version = "^6.3.0", extras = ["save"] }
-docutils = "0.20.1"
-jinja2 = "*"
-jupyter = "^1.0.0"
-jupyter-book = "^1.0.0"
-mypy = "^1.4.1"
-nbqa = "^1.7.1"
-nbstripout = "^0.6.1"
-# networkx is used in a test
-networkx = "*"
-poethepoet = "^0.20.0"
-pre-commit = "^3.3.3"
-pygame = "^2.1.0"
-pymunk = "^6.2.1"
-pytest = "*"
-pytest-cov = "*"
-# Ray currently causes issues when installed on windows server 2022 in CI
-# If users want to use ray, they should install it manually.
-ray = { version = ">=2.10, <3", markers = "sys_platform != 'win32'" }
-ruff = "0.14.1"
-scipy = "*"
-sphinx = "^7"
-sphinx-book-theme = "^1.0.1"
-sphinx-comments = "^0.0.3"
-sphinx-copybutton = "^0.5.2"
-sphinx-jupyterbook-latex = "^1.0.0"
-sphinx-togglebutton = "^0.3.2"
-sphinx-toolbox = "^3.5.0"
-sphinxcontrib-bibtex = "*"
-sphinxcontrib-spelling = "^8.0.0"
-sphinxcontrib-mermaid = "^1.0.0"
-types-requests = "^2.31.0.20240311"
-types-tabulate = "^0.9.0.20240106"
-# this is needed for wandb only (undisclosed dependency)
-typing-extensions = ">=4.10"
-wandb = ">=0.16.0"
-
-[tool.mypy]
-allow_redefinition = true
-check_untyped_defs = true
-disallow_incomplete_defs = true
-disallow_untyped_defs = true
-ignore_missing_imports = true
-no_implicit_optional = true
-pretty = true
-show_error_codes = true
-show_error_context = true
-show_traceback = true
-strict_equality = true
-strict_optional = true
-warn_no_return = true
-warn_redundant_casts = true
-warn_unreachable = true
-warn_unused_configs = true
-warn_unused_ignores = true
-exclude = "^build/|^docs/"
-
-[tool.doc8]
-max-line-length = 1000
-
-
-[tool.nbqa.exclude]
-ruff = "\\.jupyter_cache|jupyter_execute"
-mypy = "\\.jupyter_cache|jupyter_execute"
+[tool.coverage.report]
+precision = 2
+fail_under = 95
 
 [tool.ruff]
-target-version = "py311"
+target-version = "py312"
 line-length = 100
 
 [tool.ruff.lint]
+preview = true
+explicit-preview-rules = true
 select = [
-    "ASYNC", "B", "C4", "C90", "COM", "D", "DTZ", "E", "F", "FLY", "G", "I", "ISC", "PIE", "PLC", "PLE", "PLW", "RET", "RUF", "RSE", "SIM", "TID", "UP", "W", "YTT",
+    "E", "F", "W", "I", "B", "C4", "PIE", "NPY", "PLE", "UP",
+    "ANN0", "ANN2", "PGH003", "RUF045", "RUF100",
 ]
 ignore = [
-    "RUF003", # custom (greek) letters
-    "SIM118", # Needed b/c iter(batch) != iter(batch.keys()). See https://github.com/thu-ml/tianshou/issues/922
-    "E501", # line too long. ruff does a good enough job
-    "E741", # variable names like "l". this isn't a huge problem
-    "B008", # do not perform function calls in argument defaults. we do this sometimes
-    "B011", # assert false. we don't use python -O
-    "B028", # we don't need explicit stacklevel for warnings
-    "D100", "D101", "D102", "D104", "D105", "D107", "D203", "D213", "D401", "D402", # docstring stuff
-    "DTZ005", # we don't need that
-    # remaining rules from https://github.com/psf/black/blob/main/.flake8 (except W503)
-    # this is a simplified version of config, making vscode plugin happy
-    "E402", "E501", "E701", "E731", "C408", "E203",
-    # Logging statement uses f-string warning
-    "G004",
-    # Unnecessary `elif` after `return` statement
-    "RET505",
-    "D106", # undocumented public nested class
-    "D205", # blank line after summary (prevents summary-only docstrings, which makes no sense)
-    "D212", # no blank line after """. This clashes with sphinx for multiline descriptions of :param: that start directly after """
-    "PLW2901", # overwrite vars in loop
-    "B027", # empty and non-abstract method in abstract class
-    "D404", # It's fine to start with "This" in docstrings
-    "D407", "D408", "D409", # Ruff rules for underlines under 'Example:' and so clash with Sphinx
-    "COM812", # missing trailing comma: With this enabled, re-application of "poe format" chain can cause additional commas and subsequent reformatting
-    "B023",  # forbids function using loop variable without explicit binding
-    "RUF059", # unused name after unpacking
-    "RUF005", # concatenation
-    "PLC0415", # local imports
-    "SIM108", # if else is fine instead of ternary
-    "PLW1641", # weird thing requiring __hash__ for Protocol
-    "PLC0206", # extracting value from dictionary without calling `.items()`
-    "SIM103", # forces returning of conditions instead of booleans
-    "E721", # forbids use of equality for type checks
-    "RET504",  # sometimes we want to assign before return (e.g. for debugging)
+    "E501",   # Leave line wrapping to the formatter.
+    "NPY002", # Replay and exploration share the stream seeded by np.random.seed.
 ]
-unfixable = [
-    "F841", # unused variable. ruff keeps the call, but mostly we want to get rid of it all
-    "F601", # automatic fix might obscure issue
-    "F602", # automatic fix might obscure issue
-    "B018", # automatic fix might obscure issue
-]
-extend-fixable = [
-    "F401", # unused import
-    "B905", # bugbear
-]
-
-[tool.ruff.lint.mccabe]
-max-complexity = 20
+unfixable = ["F841"]
 
 [tool.ruff.lint.per-file-ignores]
-"test/**" = ["D103"]
-"docs/**" = ["D103"]
-"examples/**" = ["D103"]
-"__init__.py" = ["F401"]  # do not remove "unused" imports (F401) from __init__.py files
+"tests/**" = ["ANN0", "ANN2"]
 
-[tool.poetry-sort]
-move-optionals-to-bottom = true
+[tool.ty.environment]
+python-version = "3.12"
 
-[tool.poe.env]
-PYDEVD_DISABLE_FILE_VALIDATION="1"
-# keep relevant parts in sync with pre-commit
-[tool.poe.tasks]  # https://github.com/nat-n/poethepoet
-test = "pytest test"
-test-nocov = "pytest -p no:cov test"
-test-reduced = "pytest test/base test/continuous --cov=tianshou --durations=0 -v --color=yes"
-_ruff_fix = "ruff check --fix ."
-_ruff_fix_check = "ruff check ."
-_ruff_format = "ruff format ."
-_ruff_format_check = "ruff format --check ."
-lint = ["_ruff_format_check", "_ruff_fix_check"]
-clean-nbs = "python docs/nbstripout.py"
-format = ["_ruff_fix", "_ruff_format"]
-_autogen_rst = "python docs/autogen_rst.py"
-_sphinx_build = "sphinx-build -b html docs docs/_build -W --keep-going"
-_jb_generate_toc = "python docs/create_toc.py"
-_jb_generate_config = "jupyter-book config sphinx docs/"
-doc-clean = "rm -rf docs/_build docs/03_api"
-doc-generate-files = ["_autogen_rst", "_jb_generate_toc", "_jb_generate_config"]
-doc-build = ["doc-clean", "doc-generate-files", "_sphinx_build"]
-_mypy = "mypy tianshou test examples"
-_mypy_nb = "nbqa mypy docs"
-type-check = ["_mypy"]
+[tool.ty.rules]
+missing-type-argument = "error"
+blanket-ignore-comment = "error"
+
+[tool.ty.terminal]
+error-on-warning = true

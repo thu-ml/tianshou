@@ -1,478 +1,105 @@
-<div align="center">
-  <a href="https://tianshou.readthedocs.io"><img width="300px" height="auto" src="https://github.com/thu-ml/tianshou/raw/master/docs/_static/images/tianshou-logo.png"></a>
-</div>
-
----
-
-[![PyPI](https://img.shields.io/pypi/v/tianshou)](https://pypi.org/project/tianshou/) [![Read the Docs](https://readthedocs.org/projects/tianshou/badge/?version=master)](https://tianshou.org/en/master/) [![Pytest](https://github.com/thu-ml/tianshou/actions/workflows/pytest.yml/badge.svg)](https://github.com/thu-ml/tianshou/actions) [![codecov](https://img.shields.io/codecov/c/gh/thu-ml/tianshou)](https://codecov.io/gh/thu-ml/tianshou) [![GitHub issues](https://img.shields.io/github/issues/thu-ml/tianshou)](https://github.com/thu-ml/tianshou/issues) [![GitHub stars](https://img.shields.io/github/stars/thu-ml/tianshou)](https://github.com/thu-ml/tianshou/stargazers) [![GitHub forks](https://img.shields.io/github/forks/thu-ml/tianshou)](https://github.com/thu-ml/tianshou/network) [![GitHub license](https://img.shields.io/github/license/thu-ml/tianshou)](https://github.com/thu-ml/tianshou/blob/master/LICENSE)
-
-> [!NOTE]
-> **Tianshou version 2 is here!**  
-> 
-> We have released the new major version of Tianshou on PyPI.  
-> Version 2 is a complete overhaul of the software design of the procedural API, in which
->   * we establish a clear separation between learning algorithms and policies (via the separate abstractions `Algorithm` and `Policy`).
->   * we provide more well-defined, more usable interfaces with extensive documentation of all algorithm and trainer parameters,
->     renaming some parameters to make their names more consistent and intuitive.
->   * the class hierarchy is fully revised, establishing a clear separation between on-policy, off-policy and offline algorithms
->     at the type level and ensuring that all inheritance relationships are meaningful.
-> 
-> Because of the extent of the changes, this version is not backwards compatible with previous versions of Tianshou.
-> For migration information, see the [change log](https://github.com/thu-ml/tianshou/blob/master/CHANGELOG.md).
-
-**Tianshou** ([天授](https://baike.baidu.com/item/%E5%A4%A9%E6%8E%88)) is a reinforcement learning (RL) library based on pure PyTorch and [Gymnasium](https://github.com/Farama-Foundation/Gymnasium). Tianshou's main features at a glance are:
-
-1. Modular low-level interfaces for algorithm developers (RL researchers) that are both flexible, hackable and type-safe.
-1. Convenient high-level interfaces for applications of RL (training an implemented algorithm on a custom environment).
-1. Large scope: online (on- and off-policy) and offline RL, experimental support for multi-agent RL (MARL), experimental support for model-based RL, and more
-
-Unlike other reinforcement learning libraries, which may have complex codebases,
-unfriendly high-level APIs, or are not optimized for speed, Tianshou provides a high-performance, modularized framework
-and user-friendly interfaces for building deep reinforcement learning agents. One more aspect that sets Tianshou apart is its
-generality: it supports online and offline RL, multi-agent RL, and model-based algorithms.
-
-Tianshou aims at enabling concise implementations, both for researchers and practitioners, without sacrificing flexibility.
-
-Supported algorithms include:
-
-- [Deep Q-Network (DQN)](https://storage.googleapis.com/deepmind-media/dqn/DQNNaturePaper.pdf)
-- [Double DQN](https://arxiv.org/pdf/1509.06461.pdf)
-- [Dueling DQN](https://arxiv.org/pdf/1511.06581.pdf)
-- [Branching DQN](https://arxiv.org/pdf/1711.08946.pdf)
-- [Categorical DQN (C51)](https://arxiv.org/pdf/1707.06887.pdf)
-- [Rainbow DQN (Rainbow)](https://arxiv.org/pdf/1710.02298.pdf)
-- [Quantile Regression DQN (QRDQN)](https://arxiv.org/pdf/1710.10044.pdf)
-- [Implicit Quantile Network (IQN)](https://arxiv.org/pdf/1806.06923.pdf)
-- [Fully-parameterized Quantile Function (FQF)](https://arxiv.org/pdf/1911.02140.pdf)
-- [Policy Gradient (PG)](https://papers.nips.cc/paper/1713-policy-gradient-methods-for-reinforcement-learning-with-function-approximation.pdf)
-- [Natural Policy Gradient (NPG)](https://proceedings.neurips.cc/paper/2001/file/4b86abe48d358ecf194c56c69108433e-Paper.pdf)
-- [Advantage Actor-Critic (A2C)](https://openai.com/blog/baselines-acktr-a2c/)
-- [Trust Region Policy Optimization (TRPO)](https://arxiv.org/pdf/1502.05477.pdf)
-- [Proximal Policy Optimization (PPO)](https://arxiv.org/pdf/1707.06347.pdf)
-- [Deep Deterministic Policy Gradient (DDPG)](https://arxiv.org/pdf/1509.02971.pdf)
-- [Twin Delayed DDPG (TD3)](https://arxiv.org/pdf/1802.09477.pdf)
-- [Soft Actor-Critic (SAC)](https://arxiv.org/pdf/1812.05905.pdf)
-- [Randomized Ensembled Double Q-Learning (REDQ)](https://arxiv.org/pdf/2101.05982.pdf)
-- [Discrete Soft Actor-Critic (SAC-Discrete)](https://arxiv.org/pdf/1910.07207.pdf)
-- [Vanilla Imitation Learning](https://en.wikipedia.org/wiki/Apprenticeship_learning)
-- [Batch-Constrained deep Q-Learning (BCQ)](https://arxiv.org/pdf/1812.02900.pdf)
-- [Conservative Q-Learning (CQL)](https://arxiv.org/pdf/2006.04779.pdf)
-- [Twin Delayed DDPG with Behavior Cloning (TD3+BC)](https://arxiv.org/pdf/2106.06860.pdf)
-- [Discrete Batch-Constrained deep Q-Learning (BCQ-Discrete)](https://arxiv.org/pdf/1910.01708.pdf)
-- [Discrete Conservative Q-Learning (CQL-Discrete)](https://arxiv.org/pdf/2006.04779.pdf)
-- [Discrete Critic Regularized Regression (CRR-Discrete)](https://arxiv.org/pdf/2006.15134.pdf)
-- [Generative Adversarial Imitation Learning (GAIL)](https://arxiv.org/pdf/1606.03476.pdf)
-- [Prioritized Experience Replay (PER)](https://arxiv.org/pdf/1511.05952.pdf)
-- [Generalized Advantage Estimator (GAE)](https://arxiv.org/pdf/1506.02438.pdf)
-- [Posterior Sampling Reinforcement Learning (PSRL)](https://www.ece.uvic.ca/~bctill/papers/learning/Strens_2000.pdf)
-- [Intrinsic Curiosity Module (ICM)](https://arxiv.org/pdf/1705.05363.pdf)
-- [Hindsight Experience Replay (HER)](https://arxiv.org/pdf/1707.01495.pdf)
-
-Other noteworthy features:
-
-- Elegant framework with dual APIs:
-  - Tianshou's high-level API maximizes ease of use for application development while still retaining a high degree
-    of flexibility.
-  - The fundamental procedural API provides a maximum of flexibility for algorithm development without being
-    overly verbose.
-- State-of-the-art results in [MuJoCo benchmarks](https://github.com/thu-ml/tianshou/tree/master/examples/mujoco) for REINFORCE/A2C/TRPO/PPO/DDPG/TD3/SAC algorithms
-- Support for vectorized environments (synchronous or asynchronous) for all algorithms (see [usage](https://tianshou.readthedocs.io/en/master/01_tutorials/07_cheatsheet.html#parallel-sampling))
-- Support for super-fast vectorized environments based on [EnvPool](https://github.com/sail-sg/envpool/) for all algorithms (see [usage](https://tianshou.readthedocs.io/en/master/01_tutorials/07_cheatsheet.html#envpool-integration))
-- Support for recurrent state representations in actor networks and critic networks (RNN-style training for POMDPs) (see [usage](https://tianshou.readthedocs.io/en/master/01_tutorials/07_cheatsheet.html#rnn-style-training))
-- Support any type of environment state/action (e.g. a dict, a self-defined class, ...) [Usage](https://tianshou.readthedocs.io/en/master/01_tutorials/07_cheatsheet.html#user-defined-environment-and-different-state-representation)
-- Support for customized training processes (see [usage](https://tianshou.readthedocs.io/en/master/01_tutorials/07_cheatsheet.html#customize-training-process))
-- Support n-step returns estimation and prioritized experience replay for all Q-learning based algorithms; GAE, nstep and PER are highly optimized thanks to numba's just-in-time compilation and vectorized numpy operations
-- Support for multi-agent RL (see [usage](https://tianshou.readthedocs.io/en/master/01_tutorials/07_cheatsheet.html#multi-agent-reinforcement-learning))
-- Support for logging based on both [TensorBoard](https://www.tensorflow.org/tensorboard) and [W&B](https://wandb.ai/)
-- Support for multi-GPU training (see [usage](https://tianshou.readthedocs.io/en/master/01_tutorials/07_cheatsheet.html#multi-gpu))
-- Comprehensive documentation, PEP8 code-style checking, type checking and thorough [tests](https://github.com/thu-ml/tianshou/actions)
-
-In Chinese, Tianshou means divinely ordained, being derived to the gift of being born.
-Tianshou is a reinforcement learning platform, and the nature of RL is not learn from humans.
-So taking "Tianshou" means that there is no teacher to learn from, but rather to learn by oneself through constant interaction with the environment.
-
-“天授”意指上天所授，引申为与生具有的天赋。天授是强化学习平台，而强化学习算法并不是向人类学习的，所以取“天授”意思是没有老师来教，而是自己通过跟环境不断交互来进行学习。
-
-## Installation
-
-Tianshou is currently hosted on [PyPI](https://pypi.org/project/tianshou/) and [conda-forge](https://github.com/conda-forge/tianshou-feedstock). It requires Python >= 3.11.
-
-For installing the most recent version of Tianshou, the best way is clone the repository and install it with [poetry](https://python-poetry.org/)
-(which you need to install on your system first)
-
-```bash
-git clone git@github.com:thu-ml/tianshou.git
-cd tianshou
-poetry install
-```
-
-You can also install the dev requirements by adding `--with dev` or the extras
-for say mujoco and acceleration by [envpool](https://github.com/sail-sg/envpool)
-by adding `--extras "mujoco envpool"`
-
-If you wish to install multiple extras, ensure that you include them in a single command. Sequential calls to `poetry install --extras xxx` will overwrite prior installations, leaving only the last specified extras installed.
-Or you may install all the following extras by adding `--all-extras`.
-
-Available extras are:
-
-- `atari` (for Atari environments)
-- `box2d` (for Box2D environments)
-- `classic_control` (for classic control (discrete) environments)
-- `mujoco` (for MuJoCo environments)
-- `mujoco-py` (for legacy mujoco-py environments[^1])
-- `pybullet` (for pybullet environments)
-- `robotics` (for gymnasium-robotics environments)
-- `vizdoom` (for ViZDoom environments)
-- `envpool` (for [envpool](https://github.com/sail-sg/envpool/) integration)
-- `argparse` (in order to be able to run the high level API examples)
-
-[^1]:
-    `mujoco-py` is a legacy package and is not recommended for new projects.
-    It is only included for compatibility with older projects.
-    Also note that there may be compatibility issues with macOS newer than
-    Monterey.
-
-To install the latest release from PyPI, run
-
-```bash
-$ pip install tianshou
-```
-
-If you are using Anaconda or Miniconda, you can install Tianshou from conda-forge:
-
-```bash
-$ conda install tianshou -c conda-forge
-```
-
-Alternatively to the poetry install, you can also install the latest source version through GitHub:
-
-```bash
-$ pip install git+https://github.com/thu-ml/tianshou.git@master --upgrade
-```
-
-Finally, you may check the installation via your Python console as follows:
-
-```python
-import tianshou
-print(tianshou.__version__)
-```
-
-If no errors are reported, you have successfully installed Tianshou.
-
-## Documentation
-
-Find example scripts in the [test/](  https://github.com/thu-ml/tianshou/blob/master/test) and [examples/](https://github.com/thu-ml/tianshou/blob/master/examples) folders.
-
-Tutorials and API documentation are hosted on [tianshou.readthedocs.io](https://tianshou.readthedocs.io/).
-
-## Why Tianshou?
-
-### Comprehensive Functionality
-
-### High Software Engineering Standards
-
-| RL Platform                                                        | Documentation                                                                                                                                                        | Code Coverage                                                                                                                                                | Type Hints         | Last Update                                                                                                       |
-| ------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------ | ----------------------------------------------------------------------------------------------------------------- |
-| [Stable-Baselines3](https://github.com/DLR-RM/stable-baselines3)   | [![Documentation Status](https://readthedocs.org/projects/stable-baselines/badge/?version=master)](https://stable-baselines3.readthedocs.io/en/master/?badge=master) | [![coverage report](https://gitlab.com/araffin/stable-baselines3/badges/master/coverage.svg)](https://gitlab.com/araffin/stable-baselines3/-/commits/master) | :heavy_check_mark: | ![GitHub last commit](https://img.shields.io/github/last-commit/DLR-RM/stable-baselines3?label=last%20update)     |
-| [Ray/RLlib](https://github.com/ray-project/ray/tree/master/rllib/) | [![](https://readthedocs.org/projects/ray/badge/?version=master)](https://docs.ray.io/en/master/rllib.html)                                                           | :heavy_minus_sign:<sup>(1)</sup>                                                                                                                             | :heavy_check_mark: | ![GitHub last commit](https://img.shields.io/github/last-commit/ray-project/ray?label=last%20update)              |
-| [SpinningUp](https://github.com/openai/spinningup)                 | [![](https://img.shields.io/readthedocs/spinningup)](https://spinningup.openai.com/)                                                                                 | :x:                                                                                                                                                          | :x:                | ![GitHub last commit](https://img.shields.io/github/last-commit/openai/spinningup?label=last%20update)            |
-| [Dopamine](https://github.com/google/dopamine)                     | [![](https://img.shields.io/badge/docs-passing-green)](https://github.com/google/dopamine/tree/master/docs)                                                          | :x:                                                                                                                                                          | :x:                | ![GitHub last commit](https://img.shields.io/github/last-commit/google/dopamine?label=last%20update)              |
-| [ACME](https://github.com/deepmind/acme)                           | [![](https://img.shields.io/badge/docs-passing-green)](https://github.com/deepmind/acme/blob/master/docs/index.md)                                                   | :heavy_minus_sign:<sup>(1)</sup>                                                                                                                             | :heavy_check_mark: | ![GitHub last commit](https://img.shields.io/github/last-commit/deepmind/acme?label=last%20update)                |
-| [Sample Factory](https://github.com/alex-petrenko/sample-factory)  | [:heavy_minus_sign:](https://arxiv.org/abs/2006.11751)                                                                                                               | [![codecov](https://codecov.io/gh/alex-petrenko/sample-factory/branch/master/graph/badge.svg)](https://codecov.io/gh/alex-petrenko/sample-factory)           | :x:                | ![GitHub last commit](https://img.shields.io/github/last-commit/alex-petrenko/sample-factory?label=last%20update) |
-|                                                                    |                                                                                                                                                                      |                                                                                                                                                              |                    |                                                                                                                   |
-| [Tianshou](https://github.com/thu-ml/tianshou)                     | [![Read the Docs](https://img.shields.io/readthedocs/tianshou)](https://tianshou.readthedocs.io/en/master)                                                           | [![codecov](https://img.shields.io/codecov/c/gh/thu-ml/tianshou)](https://codecov.io/gh/thu-ml/tianshou)                                                     | :heavy_check_mark: | ![GitHub last commit](https://img.shields.io/github/last-commit/thu-ml/tianshou?label=last%20update)              |
-
-<sup>(1): it has continuous integration but the coverage rate is not available</sup>
-
-### Reproducible, High-Quality Results
-
-Tianshou is rigorously tested. In contrast to other RL platforms, **our tests include the full agent training procedure for all of the implemented algorithms**. Our tests would fail once if any of the agents failed to achieve a consistent level of performance on limited epochs.
-Our tests thus ensure reproducibility.
-Check out the [GitHub Actions](https://github.com/thu-ml/tianshou/actions) page for more detail.
-
-Atari and MuJoCo benchmark results can be found in the [examples/atari/](examples/atari/) and [examples/mujoco/](examples/mujoco/) folders respectively. **Our MuJoCo results reach or exceed the level of performance of most existing benchmarks.**
-
-### Algorithm Abstraction
-
-Reinforcement learning algorithms are build on abstractions for
-
-- on-policy algorithms (`OnPolicyAlgorithm`),
-- off-policy algorithms (`OffPolicyAlgorithm`), and
-- offline algorithms (`OfflineAlgorithm`),
-
-all of which clearly separate the core algorithm from the training process and the respective environment interactions.
-
-In each case, the implementation of an algorithm necessarily involves only the implementation of methods for
-
-- pre-processing a batch of data, augmenting it with necessary information/sufficient statistics for learning (`_preprocess_batch`),
-- updating model parameters based on an augmented batch of data (`_update_with_batch`).
-
-The implementation of these methods suffices for a new algorithm to be applicable within Tianshou,
-making experimentation with new approaches particularly straightforward.
-
-## Quick Start
-
-Tianshou provides two API levels:
-
-- the high-level interface, which provides ease of use for end users seeking to run deep reinforcement learning applications
-- the procedural interface, which provides a maximum of control, especially for very advanced users and developers of reinforcement learning algorithms.
-
-In the following, let us consider an example application using the _CartPole_ gymnasium environment.
-We shall apply the deep Q-network (DQN) learning algorithm using both APIs.
-
-### High-Level API
-
-In the high-level API, the basis for an RL experiment is an `ExperimentBuilder`
-with which we can build the experiment we then seek to run.
-Since we want to use DQN, we use the specialization `DQNExperimentBuilder`.
-
-The high-level API provides largely declarative semantics, i.e. the code is
-almost exclusively concerned with configuration that controls what to do
-(rather than how to do it).
-
-```python
-from tianshou.highlevel.config import OffPolicyTrainingConfig
-from tianshou.highlevel.env import (
-    EnvFactoryRegistered,
-    VectorEnvType,
-)
-from tianshou.highlevel.experiment import DQNExperimentBuilder, ExperimentConfig
-from tianshou.highlevel.params.algorithm_params import DQNParams
-from tianshou.highlevel.trainer import (
-    EpochStopCallbackRewardThreshold,
-)
-
-experiment = (
-    DQNExperimentBuilder(
-        EnvFactoryRegistered(
-            task="CartPole-v1",
-            venv_type=VectorEnvType.DUMMY,
-            training_seed=0,
-            test_seed=10,
-        ),
-        ExperimentConfig(
-            persistence_enabled=False,
-            watch=True,
-            watch_render=1 / 35,
-            watch_num_episodes=100,
-        ),
-        OffPolicyTrainingConfig(
-            max_epochs=10,
-            epoch_num_steps=10000,
-            batch_size=64,
-            num_training_envs=10,
-            num_test_envs=100,
-            buffer_size=20000,
-            collection_step_num_env_steps=10,
-            update_step_num_gradient_steps_per_sample=1 / 10,
-        ),
-    )
-    .with_dqn_params(
-        DQNParams(
-            lr=1e-3,
-            gamma=0.9,
-            n_step_return_horizon=3,
-            target_update_freq=320,
-            eps_training=0.3,
-            eps_inference=0.0,
-        ),
-    )
-    .with_model_factory_default(hidden_sizes=(64, 64))
-    .with_epoch_stop_callback(EpochStopCallbackRewardThreshold(195))
-    .build()
-)
-experiment.run()
-```
-
-The experiment builder takes three arguments:
-
-- the environment factory for the creation of environments. In this case,
-  we use an existing factory implementation for gymnasium environments.
-- the experiment configuration, which controls persistence and the overall
-  experiment flow. In this case, we have configured that we want to observe
-  the agent's behavior after it is trained (`watch=True`) for a number of
-  episodes (`watch_num_episodes=100`). We have disabled persistence, because
-  we do not want to save training logs, the agent or its configuration for
-  future use.
-- the training configuration, which controls fundamental training parameters,
-  such as the total number of epochs we run the experiment for (`num_epochs=10`)  
-  and the number of environment steps each epoch shall consist of
-  (`epoch_num_steps=10000`).
-  Every epoch consists of a series of data collection (rollout) steps and
-  training steps.
-  The parameter `collection_step_num_env_steps` controls the amount of data that is
-  collected in each collection step and after each collection step, we
-  perform a training step, applying a gradient-based update based on a sample
-  of data (`batch_size=64`) taken from the buffer of data that has been
-  collected. For further details, see the documentation of configuration class.
-
-We then proceed to configure some of the parameters of the DQN algorithm itself:
-For instance, we control the epsilon parameter for exploration.
-We want to use random exploration during rollouts for training (`eps_training`),
-but we don't when evaluating the agent's performance in the test environments
-(`eps_inference`).
-Furthermore, we configure model parameters of the network for the Q function,
-parametrising the number of hidden layers of the default MLP factory.
-
-Find the script in [examples/discrete/discrete_dqn_hl.py](examples/discrete/discrete_dqn_hl.py).
-Here's a run (with the training time cut short):
-
-<p align="center" style="text-algin:center">
-  <img src="docs/_static/images/discrete_dqn_hl.gif">
+<p align="center">
+  <img src="docs/_static/images/tianshou-logo.png" width="300" alt="Tianshou">
 </p>
 
-Find many further applications of the high-level API in the `examples/` folder;
-look for scripts ending with `_hl.py`.
-Note that most of these examples require the extra `argparse`
-(install it by adding `--extras argparse` when invoking poetry).
+# Tianshou 3.0
 
-### Procedural API
+[Examples · 示例](examples/README.md) · [API and design](spec/en/README.md) · [中文规范](spec/zh/README.md) · [JMLR paper](https://jmlr.org/papers/v23/21-1127.html)
 
-Let us now consider an analogous example in the procedural API.
-Find the full script in [examples/discrete/discrete_dqn.py](https://github.com/thu-ml/tianshou/blob/master/examples/discrete/discrete_dqn.py).
+Tianshou (天授) is a PyTorch library for online and offline reinforcement learning. You can collect experience, inspect a batch and update a policy by hand. When you want to automate the loop, a trainer schedules the same operations.
 
-First, import the relevant packages:
+## Run DQN on CartPole
+
+Version 3.0 is under development. Activate a virtual environment with Python 3.12 or later and run the commands below. The examples import Tianshou directly from the source checkout.
+
+```sh
+git clone --depth 1 --branch tianshou-v3.0 https://github.com/thu-ml/tianshou.git
+cd tianshou
+python -m pip install numpy optree torch "typing-extensions>=4.10" "gymnasium>=1.1"
+python -m examples.cartpole
+```
+
+The [example](examples/cartpole.py) trains an MLP on **CartPole-v1** for 100 rounds, then evaluates the final greedy policy over 100 episodes in fresh environments. The target is a **mean return of at least 475 out of 500**.
+
+The default seed is 7. Try `--seed 2` for another run or `--rounds 2` for a quick setup check. To swap the MLP for a recurrent network, use `--model gru` or `--model lstm`.
+
+## Collect, train and evaluate
+
+Save this as `train.py` in the repository root and run `python train.py`. CartPole has four observation values and two actions.
 
 ```python
+from contextlib import closing
+from functools import partial
+
 import gymnasium as gym
-import tianshou as ts
-from tianshou.algorithm.modelfree.dqn import DiscreteQLearningPolicy
-from tianshou.algorithm.optim import AdamOptimizerFactory
-from tianshou.data import CollectStats
-from tianshou.trainer import OffPolicyTrainerParams
-from tianshou.utils.net.common import Net
-from tianshou.utils.space_info import SpaceInfo
-from torch.utils.tensorboard import SummaryWriter
+import numpy as np
+import torch
+
+from tianshou.data import Collector, ReplayBuffer
+from tianshou.env import SubprocVectorEnv
+from tianshou.policy import DQNPolicy
+from tianshou.trainer import OffpolicyTrainer
+from tianshou.utils.net import MLP
+
+if __name__ == "__main__":
+    seed = 7
+    torch.set_num_threads(1)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    model = MLP(4, 2)
+    policy = DQNPolicy(model, estimation_step=10, eps=0.5, tau=0.01, clip_loss_grad=True)
+    buffer = ReplayBuffer(size=4096)
+    make_env = partial(gym.make, "CartPole-v1")
+    with closing(SubprocVectorEnv([make_env] * 4, seed=seed)) as env:
+        env.action_space.seed(seed)
+        collector = Collector(policy, env, buffer)
+        collector.collect(n_step=512, random=True)
+        trainer = OffpolicyTrainer(
+            collector, batch_size=128, step_per_collect=320, update_per_step=0.25
+        )
+        print(trainer.run(rounds=100))
+
+    with closing(SubprocVectorEnv([make_env] * 4, seed=10_000 + seed)) as test_env:
+        result = Collector(policy.eval(), test_env).collect(n_episode=100, exact=True)
+        print("Mean return", np.mean(result.returns))
 ```
 
-Define hyper-parameters:
+The collector starts with at least 512 random steps across four environments. The trainer then collects at least 320 steps per round and runs one update per four steps.
+
+Replay sampling is uniform. Each target uses up to 10 rewards with the default discount factor of 0.99. The policy uses Huber loss (`clip_loss_grad=True`). After each update, `tau=0.01` moves the target network's weights 1% of the way toward the online network's weights. During training, `eps=0.5` sets the probability of choosing a random action. `policy.eval()` turns exploration off.
+
+A custom DQN network implements `forward(self, obs, state=None)` and returns `(q_values, next_state)`. For a feedforward model, `next_state` is `None`. With a [GRU or LSTM](examples/recurrent.py), the collector carries the state between decisions. During training, `history_len` defaults to one. Increase it in `buffer.sample` or on the trainer to backpropagate through several steps.
+
+## Update by hand
+
+After collecting experience, call `policy.update(32, buffer)` to sample and learn in one call. If you have been evaluating, call `policy.train()` before resuming training. To select rows yourself, use `buffer.sample` and `policy.learn`.
 
 ```python
-task = 'CartPole-v1'
-lr, epoch, batch_size = 1e-3, 10, 64
-num_training_envs, num_test_envs = 10, 100
-gamma, n_step, target_freq = 0.9, 3, 320
-buffer_size = 20000
-eps_train, eps_test = 0.1, 0.05
-epoch_num_steps, collection_step_num_env_steps = 10000, 10
+batch, ids = buffer.sample(64, history_len=8)
+print(policy.learn(batch[:32], buffer=buffer, indices=ids[:32]))
 ```
 
-Initialize the logger:
+`ids[i]` is the replay slot for `batch[i]`. Apply the same selection to both and finish learning before adding to or resetting that buffer.
 
-```python
-logger = ts.utils.TensorboardLogger(SummaryWriter('log/dqn'))
-```
+## Choose a trainer
 
-Create the environments:
+| Training data | Trainer | Examples |
+| --- | --- | --- |
+| Fresh rollouts from the current policy | `OnpolicyTrainer` | [PG, A2C, PPO, NPG and TRPO](examples/onpolicy.py) · [GAIL](examples/imitation.py) |
+| New transitions mixed with earlier experience | `OffpolicyTrainer` | [DQN variants and discrete SAC](examples/discrete.py) · [DDPG, TD3, SAC and REDQ](examples/pendulum.py) |
+| A fixed dataset | `OfflineTrainer` | [Behavior cloning](examples/imitation.py) · [BCQ, CQL, TD3+BC and discrete CRR](examples/offline.py) |
 
-```python
-# You can also try SubprocVectorEnv, which will use parallelization
-training_envs = ts.env.DummyVectorEnv([lambda: gym.make(task) for _ in range(num_training_envs)])
-test_envs = ts.env.DummyVectorEnv([lambda: gym.make(task) for _ in range(num_test_envs)])
-```
+The [Atari example](examples/atari.py) requires EnvPool. It uses the same collector and stores one new frame per step for four-frame stacks. Other examples cover [goal relabeling and curiosity](examples/goals.py), [shared policies for multiple agents](examples/multiagent.py) and [planning with a learned dynamics model](examples/modelbased.py).
 
-Create the network, policy, and algorithm:
+## Development
 
-```python
-# Create the network
-# Note: You can easily define other networks.
-# See https://tianshou.readthedocs.io/en/master/01_tutorials/00_dqn.html#build-the-network
-env = gym.make(task, render_mode="human")
-assert isinstance(env.action_space, gym.spaces.Discrete)
-space_info = SpaceInfo.from_env(env)
-state_shape = space_info.observation_info.obs_shape
-action_shape = space_info.action_info.action_shape
-net = Net(state_shape=state_shape, action_shape=action_shape, hidden_sizes=[128, 128, 128])
-optim = AdamOptimizerFactory(lr=lr)
+See the [use cases](spec/en/requirements.md) and [algorithm checks](spec/en/algorithms.md) for expected behavior. The [development guide](PLAN.md#run-the-core) covers setup, Ruff, ty and [CPU tests](PLAN.md#cpu-tests). Separate convergence tests train [DQN on Gymnasium CartPole](PLAN.md#cartpole-dqn-convergence) and [continuous PPO on MuJoCo InvertedPendulum with EnvPool](PLAN.md#envpool-convergence).
 
-# Create the policy
-policy = DiscreteQLearningPolicy(
-    model=net,
-    action_space=env.action_space,
-    eps_training=eps_train,
-    eps_inference=eps_test
-)
+## Citation
 
-# Create the algorithm with the policy and optimizer factory
-algorithm = DQN(
-    policy=policy,
-    optim=AdamOptimizerFactory(lr=lr),
-    gamma=gamma,
-    n_step_return_horizon=n_step,
-    target_update_freq=target_freq
-)
-```
+If you use Tianshou in your research, please cite the [Tianshou paper](https://jmlr.org/papers/v23/21-1127.html).
 
-Set up the collectors:
-
-```python
-training_collector = ts.data.Collector[CollectStats](
-  algorithm,
-  training_envs,
-  ts.data.VectorReplayBuffer(buffer_size, num_training_envs),
-  exploration_noise=True,
-)
-test_collector = ts.data.Collector[CollectStats](
-  algorithm,
-  test_envs,
-  exploration_noise=True,
-) 
-```
-
-Let's train the model using the algorithm:
-
-```python
-result = algorithm.run_training(
-  OffPolicyTrainerParams(
-    training_collector=training_collector,
-    test_collector=test_collector,
-    max_epochs=epoch,
-    epoch_num_steps=epoch_num_steps,
-    collection_step_num_env_steps=collection_step_num_env_steps,
-    test_step_num_episodes=num_test_envs,
-    batch_size=batch_size,
-    update_step_num_gradient_steps_per_sample=1 / collection_step_num_env_steps,
-    stop_fn=lambda mean_rewards: mean_rewards >= env.spec.reward_threshold,
-    logger=logger,
-    test_in_training=True,
-  )
-)
-print(f"Finished training in {result.timing.total_time} seconds")
-```
-
-This is how you could manually save/load the trained policy (it's exactly the same as loading a `torch.nn.module`):
-
-```python
-torch.save(policy.state_dict(), 'dqn.pth')
-policy.load_state_dict(torch.load('dqn.pth'))
-```
-
-Now let's watch the agent with 35 FPS:
-
-```python
-collector = ts.data.Collector(policy, env, exploration_noise=True)
-collector.collect(n_episode=1, render=1 / 35)
-```
-
-Inspect the data saved in TensorBoard:
-
-```bash
-$ tensorboard --logdir log/dqn
-```
-
-Please read the [documentation](https://tianshou.readthedocs.io) for advanced usage.
-
-## Contributing
-
-Tianshou is still under development.
-Further algorithms and features are continuously being added, and we always welcome contributions to help make Tianshou better.
-If you would like to contribute, please check out [this link](CONTRIBUTING.md).
-
-## Citing Tianshou
-
-If you find Tianshou useful, please cite it in your publications.
-
-```latex
+```bibtex
 @article{tianshou,
   author  = {Jiayi Weng and Huayu Chen and Dong Yan and Kaichao You and Alexis Duburcq and Minghao Zhang and Yi Su and Hang Su and Jun Zhu},
   title   = {Tianshou: A Highly Modularized Deep Reinforcement Learning Library},
@@ -484,12 +111,3 @@ If you find Tianshou useful, please cite it in your publications.
   url     = {https://jmlr.org/papers/v23/21-1127.html}
 }
 ```
-
-## Acknowledgments
-
-Tianshou is supported by [appliedAI Institute for Europe](https://www.appliedai-institute.de/en/),
-a non-profit organization committed to providing long-term support and development.
-
-Tianshou was previously a reinforcement learning platform based on TensorFlow. You can check out the branch [`priv`](https://github.com/thu-ml/tianshou/tree/priv) for more detail. Many thanks to [Haosheng Zou](https://github.com/HaoshengZou)'s pioneering work for Tianshou before version 0.1.1.
-
-We would like to thank [TSAIL](https://ml.cs.tsinghua.edu.cn/) and [Institute for Artificial Intelligence, Tsinghua University](https://ml.cs.tsinghua.edu.cn/thuai/) for providing such an excellent AI research platform.

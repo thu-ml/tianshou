@@ -1,27 +1,5 @@
-# isort: skip_file
-# NOTE: Import order is important to avoid circular import errors!
-from tianshou import data, env, exploration, algorithm, trainer, utils
+"""Tianshou reinforcement learning library."""
 
-__version__ = "2.1.0"
+from . import data, env, policy, trainer, utils
 
-
-def _register_log_config_callback() -> None:
-    from sensai.util import logging
-
-    def configure() -> None:
-        logging.getLogger("numba").setLevel(logging.INFO)
-
-    logging.set_configure_callback(configure)
-
-
-_register_log_config_callback()
-
-
-__all__ = [
-    "algorithm",
-    "data",
-    "env",
-    "exploration",
-    "trainer",
-    "utils",
-]
+__all__ = ["data", "env", "policy", "trainer", "utils"]
