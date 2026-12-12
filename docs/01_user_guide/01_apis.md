@@ -357,6 +357,72 @@ The training is executed via `algorithm.run_training()`, which takes a trainer p
 You can alternatively implement custom training loops (or even your own trainer class) for maximum flexibility.
 
 
+### A2C with a MultiBinary action space
+
+For a Gymnasium environment with vector observations and a `MultiBinary(n)` action
+space, the actor can learn one Bernoulli logit per bit. Turn off the actor's
+softmax so that several bits can have high probability at once. Wrap the
+Bernoulli distribution in `Independent` to give A2C one joint log probability
+and one entropy per action vector.
+
+```python
+import numpy as np
+from gymnasium.spaces import MultiBinary
+from torch.distributions import Bernoulli, Independent
+
+from tianshou.algorithm import A2C
+from tianshou.algorithm.modelfree.reinforce import ProbabilisticActorPolicy
+from tianshou.algorithm.optim import AdamOptimizerFactory
+from tianshou.utils.net.common import Net
+from tianshou.utils.net.discrete import DiscreteActor, DiscreteCritic
+
+
+class BinaryPolicy(ProbabilisticActorPolicy):
+    def map_action(self, act):
+        # Send integer bits to the environment. The buffer keeps the Bernoulli samples.
+        return np.atleast_1d(super().map_action(act)).astype(self.action_space.dtype, copy=False)
+
+
+def bit_distribution(logits):
+    return Independent(Bernoulli(logits=logits), 1)
+
+
+def make_a2c(env):
+    space = env.action_space
+    assert isinstance(space, MultiBinary) and len(space.shape) == 1
+    features = Net(state_shape=env.observation_space.shape, hidden_sizes=[64, 64])
+    actor = DiscreteActor(preprocess_net=features, action_shape=space.shape, softmax_output=False)
+    policy = BinaryPolicy(
+        actor=actor,
+        action_space=space,
+        action_scaling=False,
+        action_bound_method=None,
+        dist_fn=bit_distribution,
+    )
+    return A2C(
+        policy=policy,
+        critic=DiscreteCritic(preprocess_net=features),
+        optim=AdamOptimizerFactory(lr=3e-4),
+    )
+```
+
+For a batch of `B` observations, the sampled actions have shape `(B, n)` and
+`dist.log_prob(actions)` has shape `(B,)`. To train on an initialized
+environment `env`, create a collector and specify how often to update the policy.
+
+```python
+from tianshou.data import Collector
+from tianshou.trainer import OnPolicyTrainerParams
+
+algorithm = make_a2c(env)
+algorithm.run_training(OnPolicyTrainerParams(
+    training_collector=Collector(algorithm, env),
+    max_epochs=1,
+    epoch_num_steps=256,
+    collection_step_num_env_steps=64,
+))
+```
+
 ## Additional Resources
 
 - **high-Level API examples**: See `examples/` directory (scripts ending in `_hl.py`)
