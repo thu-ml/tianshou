@@ -8,6 +8,7 @@ from sensai.util.string import ToStringMixin
 
 from tianshou.algorithm import DQN, Algorithm
 from tianshou.algorithm.modelfree.dqn import DiscreteQLearningPolicy
+from tianshou.data import CollectStats
 from tianshou.highlevel.env import Environments
 from tianshou.highlevel.logger import TLogger
 
@@ -61,7 +62,7 @@ class EpochStopCallback(ToStringMixin, ABC):
     def should_stop(self, mean_rewards: float, context: TrainingContext) -> bool:
         """Determines whether training should stop.
 
-        :param mean_rewards: the average undiscounted returns of the testing result
+        :param mean_rewards: the test score, which defaults to the mean undiscounted return
         :param context: the training context
         :return: True if the goal has been reached and training should stop, False otherwise
         """
@@ -80,6 +81,7 @@ class TrainerCallbacks:
     epoch_train_callback: EpochTrainCallback | None = None
     epoch_test_callback: EpochTestCallback | None = None
     epoch_stop_callback: EpochStopCallback | None = None
+    compute_score_fn: Callable[[CollectStats], float] | None = None
 
 
 class EpochTrainCallbackDQNSetEps(EpochTrainCallback):
