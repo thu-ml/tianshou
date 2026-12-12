@@ -128,7 +128,30 @@ def test_bdqn_masked_actions_and_update() -> None:
         np.testing.assert_array_equal(policy.add_exploration_noise(1 - batch.act, batch), batch.act)
         algorithm._update_with_batch(batch)
     torch.testing.assert_close(model.offsets.grad, torch.tensor([[1.0, 0.5], [0.5, 1.0]]))
-    torch.testing.assert_close(batch.weight, torch.tensor([-2.0, -4.0]))
+    torch.testing.assert_close(batch.weight, torch.tensor([2.0, 4.0]))
+
+
+def test_bdqn_priorities_sum_absolute_branch_errors() -> None:
+    buffer = PrioritizedReplayBuffer(2, alpha=1.0, beta=1.0)
+    # Terminal transitions with target 4. The chosen branch values are (2, 6) and (3, 1),
+    # so the branch TD errors are (2, -2) and (1, 3).
+    for obs, act in [(0, [0, 1]), (1, [0, 0])]:
+        buffer.add(
+            Batch(
+                obs=[[obs]],
+                obs_next=[[obs]],
+                act=act,
+                rew=4.0,
+                terminated=True,
+                truncated=False,
+            )
+        )
+    policy = _policy(_BranchingQ())
+    algorithm = BDQN(policy=policy, optim=AdamOptimizerFactory(lr=0.0))
+    with policy_within_training_step(policy):
+        algorithm.update(buffer, sample_size=0)
+    # Errors of opposite sign in different branches must not cancel.
+    np.testing.assert_allclose([buffer.weight[0], buffer.weight[1]], [4.0, 4.0])
 
 
 def test_bdqn_legal_action_at_mask_fill_value() -> None:

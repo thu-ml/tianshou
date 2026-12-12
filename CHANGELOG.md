@@ -2,6 +2,11 @@
 
 ## Algorithms and training
 
+* `BDQN` now sets the prioritized replay priority of a transition to the sum of its absolute
+  per-branch TD errors, as in eq. 8 of the BDQ paper (arXiv:1711.08946). It used to take the
+  absolute value of the signed sum, so errors of opposite sign in different branches cancelled:
+  a transition with branch errors `(2, -2)` got priority `eps` instead of `4` and was almost
+  never replayed.
 * `PrioritizedReplayBuffer` and `PrioritizedVectorReplayBuffer` now respect `sample_avail=True`
   when stacking frames. Only transitions with a complete stack determine sampling
   probabilities and importance weights, even after circular overwrites. Requesting a
