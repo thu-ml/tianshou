@@ -34,6 +34,4 @@ class CollectorFactoryDefault(CollectorFactory):
         buffer: ReplayBuffer | None = None,
         exploration_noise: bool = False,
     ) -> BaseCollector:
-        return Collector(
-            algorithm.policy, vector_env, buffer=buffer, exploration_noise=exploration_noise
-        )
+        return Collector(algorithm, vector_env, buffer=buffer, exploration_noise=exploration_noise)

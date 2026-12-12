@@ -444,6 +444,8 @@ class A2CParams(ActorCriticOnPolicyParams, ParamsMixinGeneralAdvantageEstimation
 
 @dataclass(kw_only=True)
 class PPOParams(A2CParams):
+    recurrent_info_keys: tuple[str, ...] = ()
+    """Pre-step ``info`` fields needed to replay a custom recurrent actor."""
     eps_clip: float = 0.2
     """
     determines the range of allowed change in the policy during a policy update:

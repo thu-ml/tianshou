@@ -7,14 +7,24 @@ from tianshou.algorithm import A2C
 from tianshou.algorithm.modelfree.a2c import A2CTrainingStats
 from tianshou.algorithm.modelfree.reinforce import ProbabilisticActorPolicy
 from tianshou.algorithm.optim import OptimizerFactory
-from tianshou.data import ReplayBuffer, SequenceSummaryStats, to_torch_as
+from tianshou.data import Batch, ReplayBuffer, SequenceSummaryStats, to_torch_as
 from tianshou.data.types import LogpOldProtocol, RolloutBatchProtocol
 from tianshou.utils.net.continuous import ContinuousCritic
 from tianshou.utils.net.discrete import DiscreteCritic
 
 
 class PPO(A2C):
-    """Implementation of Proximal Policy Optimization. arXiv:1707.06347."""
+    """Implementation of Proximal Policy Optimization. arXiv:1707.06347.
+
+    For recurrent policies, PPO records the action's log probability during
+    collection. It evaluates the current policy from the state entering the
+    first real decision in each window. The actor sees the entire window in
+    one call, so gradients can flow back to its first frame.
+
+    A stack reconstructed with ``save_only_last_obs=True`` is one observation.
+    If the buffer is cleared mid-episode, keep full observations or use
+    ``sample_avail=True`` to exclude incomplete stacks.
+    """
 
     def __init__(
         self,
@@ -34,9 +44,14 @@ class PPO(A2C):
         max_batchsize: int = 256,
         gamma: float = 0.99,
         return_scaling: bool = False,
+        recurrent_info_keys: tuple[str, ...] = (),
     ) -> None:
         r"""
         :param policy: the policy containing the actor network.
+        :param recurrent_info_keys: top-level pre-step ``info`` fields the recurrent
+            actor needs during replay, e.g. ``("env_id",)``. The built-in actors
+            need none. Selected fields follow the usual ``Batch`` storage rules.
+            Pass the algorithm to the collector when sharing a policy.
         :param critic: the critic network. (s -> V(s))
         :param optim: the optimizer factory for the policy's actor network and the critic networks.
         :param eps_clip: determines the range of allowed change in the policy during a policy update:
@@ -124,6 +139,10 @@ class PPO(A2C):
         assert dual_clip is None or dual_clip > 1.0, (
             f"Dual-clip PPO parameter should greater than 1.0 but got {dual_clip}"
         )
+        if not isinstance(recurrent_info_keys, tuple) or not all(
+            isinstance(key, str) for key in recurrent_info_keys
+        ):
+            raise TypeError("recurrent_info_keys must be a tuple of field names")
 
         super().__init__(
             policy=policy,
@@ -142,6 +161,35 @@ class PPO(A2C):
         self.value_clip = value_clip
         self.advantage_normalization = advantage_normalization
         self.recompute_adv = recompute_advantage
+        # Collector(ppo.policy) can also request these inputs. Collector(algorithm)
+        # always uses that algorithm's requirements even if the policy is shared.
+        self._recurrent_info_keys = self.policy._recurrent_info_keys = recurrent_info_keys
+
+    def _evaluate_actions(self, batch: LogpOldProtocol) -> tuple[torch.Tensor, torch.Tensor]:
+        """Return the current action log probabilities and mean entropy."""
+        if "replay_start" not in batch.get_keys():
+            dist = self.policy(batch).dist
+            return dist.log_prob(batch.act), dist.entropy().mean()
+
+        # A single actor call needs one sequence length and either an explicit
+        # state for every row or the actor's own initialization for every row.
+        groups: dict[tuple[int, bool], list[int]] = {}
+        starts = zip(batch.replay_start, batch.policy.recurrent.initial, strict=True)
+        for row, key in enumerate(starts):
+            groups.setdefault(key, []).append(row)
+
+        logp = torch.empty_like(batch.logp_old)
+        entropies = []
+        for (start, initial), rows in groups.items():
+            part = batch if len(groups) == 1 else batch[rows]
+            inputs = Batch(obs=part.obs, info=part.policy.recurrent.info)
+            if start:
+                inputs = inputs[:, start:]
+            state = None if initial else part.policy.recurrent.state
+            dist = self.policy(Batch(part, **inputs), state).dist
+            logp[rows] = dist.log_prob(part.act)
+            entropies.append(dist.entropy())
+        return logp, torch.cat(entropies).mean()
 
     def _preprocess_batch(
         self,
@@ -154,11 +202,33 @@ class PPO(A2C):
             self._buffer, self._indices = buffer, indices
         batch = self._add_returns_and_advantages(batch, buffer, indices)
         batch.act = to_torch_as(batch.act, batch.v_s)
-        logp_old = []
-        with torch.no_grad():
-            for minibatch in batch.split(self.max_batchsize, shuffle=False, merge_last=True):
-                logp_old.append(self.policy(minibatch).dist.log_prob(minibatch.act))
-            batch.logp_old = torch.cat(logp_old, dim=0).flatten()
+        if not hasattr(batch.get("policy"), "recurrent"):
+            logp_old = []
+            with torch.no_grad():
+                for minibatch in batch.split(self.max_batchsize, shuffle=False, merge_last=True):
+                    logp_old.append(self.policy(minibatch).dist.log_prob(minibatch.act))
+                batch.logp_old = torch.cat(logp_old, dim=0).flatten()
+            return cast(LogpOldProtocol, batch)
+
+        policy = batch.policy
+        batch.replay_start = np.zeros(len(indices), dtype=int)
+        if buffer.stack_num == 1:
+            batch.logp_old = policy.logp_old
+            return cast(LogpOldProtocol, batch)
+
+        batch.logp_old = policy.logp_old[:, -1]
+        if buffer.options["save_only_last_obs"]:
+            # The reconstructed stack was a single input to the actor.
+            policy.recurrent = policy.recurrent[:, -1]
+        else:
+            # Replay pads short sequences by repeating the first real decision.
+            policy.recurrent.state = policy.recurrent.state[:, 0]
+            policy.recurrent.initial = policy.recurrent.initial[:, 0]
+            if not buffer.options["sample_avail"]:
+                for _ in range(buffer.stack_num - 1):
+                    prev = buffer.prev(indices)
+                    batch.replay_start += prev == indices
+                    indices = prev
         return cast(LogpOldProtocol, batch)
 
     def _update_with_batch(  # type: ignore[override]
@@ -180,11 +250,11 @@ class PPO(A2C):
                 gradient_steps += 1
                 # calculate loss for actor
                 advantages = minibatch.adv
-                dist = self.policy(minibatch).dist
+                logp, ent_loss = self._evaluate_actions(minibatch)
                 if self.advantage_normalization:
                     mean, std = advantages.mean(), advantages.std()
                     advantages = (advantages - mean) / (std + self._eps)  # per-batch norm
-                ratios = (dist.log_prob(minibatch.act) - minibatch.logp_old).exp().float()
+                ratios = (logp - minibatch.logp_old).exp().float()
                 ratios = ratios.reshape(ratios.size(0), -1).transpose(0, 1)
                 surr1 = ratios * advantages
                 surr2 = ratios.clamp(1.0 - self.eps_clip, 1.0 + self.eps_clip) * advantages
@@ -207,7 +277,6 @@ class PPO(A2C):
                 else:
                     vf_loss = (minibatch.returns - value).pow(2).mean()
                 # calculate regularization and overall loss
-                ent_loss = dist.entropy().mean()
                 loss = clip_loss + self.vf_coef * vf_loss - self.ent_coef * ent_loss
                 self.optim.step(loss)
                 clip_losses.append(clip_loss.item())

@@ -24,6 +24,7 @@ from tianshou.data import (
     VectorReplayBuffer,
     to_numpy,
 )
+from tianshou.data.batch import alloc_by_keys_diff, create_value
 from tianshou.data.buffer.buffer_base import MalformedBufferError
 from tianshou.data.stats import compute_dim_to_summary_stats
 from tianshou.data.types import (
@@ -373,6 +374,7 @@ class BaseCollector(Generic[TCollectStats], ABC):
 
         self.buffer: ReplayBuffer | ReplayBufferManager = buffer
         self.raise_on_nan_in_buffer = raise_on_nan_in_buffer
+        self._rollout_source = policy
         self.policy = policy.policy if isinstance(policy, Algorithm) else policy
         self.env = cast(BaseVectorEnv, env)
         self.exploration_noise = exploration_noise
@@ -746,6 +748,11 @@ class Collector(BaseCollector[TCollectStats], Generic[TCollectStats]):
             info_batch = _HACKY_create_info_batch(last_info_R)
             obs_batch_R = cast(ObsBatchProtocol, Batch(obs=last_obs_RO, info=info_batch))
 
+            # Capture the decision inputs before the actor can mutate them.
+            keys = self._rollout_source._recurrent_info_keys
+            if keys is not None:
+                incoming = _detached_copy(last_hidden_state_RH)
+                replay_info = {k: _detached_copy(info_batch[k]) for k in keys if k in info_batch}
             act_batch_RA: ActBatchProtocol | DistBatchProtocol = self.policy(
                 obs_batch_R,
                 last_hidden_state_RH,
@@ -766,11 +773,19 @@ class Collector(BaseCollector[TCollectStats], Generic[TCollectStats]):
 
             # The collectors reset the state of finished envs in place, so they keep their own copy.
             hidden_state_RH = _detached_copy(act_batch_RA.get("state", None))
-            # TODO: do we need the conditional? Would be better to just add hidden_state which could be None
             if hidden_state_RH is not None:
-                policy_R.hidden_state = (
-                    hidden_state_RH  # save state into buffer through policy attr
-                )
+                policy_R.hidden_state = hidden_state_RH
+                if keys is not None:
+                    n = len(ready_env_ids_R)
+                    policy_R.recurrent = Batch(
+                        state=create_value(hidden_state_RH, n, stack=False)
+                        if incoming is None
+                        else incoming,
+                        initial=np.full(n, incoming is None),
+                        info=replay_info,
+                    )
+                    dist = cast(DistBatchProtocol, act_batch_RA).dist
+                    policy_R.logp_old = dist.log_prob(torch.as_tensor(act_batch_RA.act)).detach()
             # can't use act_batch_RA.dist directly as act_batch_RA might not have that attribute
             action_dist_R = act_batch_RA.get("dist")
 
@@ -1284,6 +1299,13 @@ class AsyncCollector(Collector[CollectStats]):
             # save act_RA/policy_R/ hidden_state_RH before env.step
             self._current_action_in_all_envs_EA[ready_env_ids_R] = collect_batch_R.act
             if self._current_policy_in_all_envs_E:
+                # Policy metadata can gain fields after reset, e.g. an environment ID.
+                alloc_by_keys_diff(
+                    self._current_policy_in_all_envs_E,
+                    collect_batch_R.policy_entry,
+                    self.env_num,
+                    stack=False,
+                )
                 self._current_policy_in_all_envs_E[ready_env_ids_R] = collect_batch_R.policy_entry
             else:
                 self._current_policy_in_all_envs_E = collect_batch_R.policy_entry  # first iteration
