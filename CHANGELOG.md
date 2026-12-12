@@ -92,6 +92,12 @@
 * The documentation for `OnlineTrainingConfig.test_in_training` now links to
   `ExperimentBuilder.with_epoch_stop_callback`.
 
+## Development environment
+
+* `poetry.lock` updates fonttools, idna, jinja2, markdown, pyasn1, pyasn1-modules, requests,
+  urllib3 and werkzeug to releases with security fixes. Only the pinned development
+  environment changes; the package's dependency ranges are unchanged.
+
 # Release 2.1.0 (2026-12-03)
 
 ## Upgrading from 2.0.x
