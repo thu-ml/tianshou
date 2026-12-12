@@ -22,7 +22,7 @@ import pickle
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Sequence
 from contextlib import suppress
-from copy import deepcopy
+from copy import copy, deepcopy
 from dataclasses import asdict, dataclass
 from pprint import pformat
 from typing import TYPE_CHECKING, Generic, Self
@@ -633,8 +633,11 @@ class ExperimentBuilder(ABC, Generic[TTrainingConfig]):
     def with_score_function(self, compute_score_fn: Callable[[CollectStats], float]) -> Self:
         """Set the score used to select the best model and evaluate the stopping criterion.
 
-        The function receives the test collection statistics. Higher scores are better.
-        The default score is the mean undiscounted return.
+        The function receives test collection statistics. With `test_in_training=True`,
+        it also scores training statistics to decide whether to run a test.
+        Higher scores are better. The default score is the mean undiscounted return.
+        With experiment persistence enabled, use a picklable callable such as a
+        module-level function.
         """
         self._trainer_callbacks.compute_score_fn = compute_score_fn
         return self
@@ -677,7 +680,7 @@ class ExperimentBuilder(ABC, Generic[TTrainingConfig]):
         :return: the experiment
         """
         algorithm_factory = self._create_algorithm_factory()
-        algorithm_factory.set_trainer_callbacks(self._trainer_callbacks)
+        algorithm_factory.set_trainer_callbacks(copy(self._trainer_callbacks))
         if self._algorithm_wrapper_factory:
             algorithm_factory.set_policy_wrapper_factory(self._algorithm_wrapper_factory)
         if self._collector_factory:

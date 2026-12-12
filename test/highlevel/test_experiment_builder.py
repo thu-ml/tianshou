@@ -41,10 +41,14 @@ def test_custom_score(builder_cls: type[ExperimentBuilder]) -> None:
         env_factory=DiscreteTestEnvFactory(),
         training_config=config,
     )
-    experiment = builder.with_score_function(_negative_mean_return).build()
-    result = experiment.run().trainer_result
-    assert result is not None
-    assert result.best_score == -result.best_reward
+    default_experiment = builder.build()
+    custom_experiment = builder.with_score_function(_negative_mean_return).build()
+    default_result = default_experiment.run().trainer_result
+    custom_result = custom_experiment.run().trainer_result
+    assert default_result is not None
+    assert custom_result is not None
+    assert default_result.best_score == default_result.best_reward
+    assert custom_result.best_score == -custom_result.best_reward
 
 
 def create_training_config(
