@@ -2,6 +2,9 @@
 
 ## Algorithms and training
 
+* `ICMOffPolicyWrapper` now adds the intrinsic rewards to the targets of the wrapped algorithm.
+  Off-policy algorithms compute n-step targets from the rewards stored in the buffer, so the
+  intrinsic rewards added to the sampled batch used to be ignored.
 * `PrioritizedReplayBuffer` and `PrioritizedVectorReplayBuffer` now respect `sample_avail=True`
   when stacking frames. Only transitions with a complete stack determine sampling
   probabilities and importance weights, even after circular overwrites. Requesting a
