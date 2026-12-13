@@ -19,9 +19,9 @@ python -m examples.cartpole
 | [`python -m examples.discrete`](discrete.py) | Double and dueling DQN, C51, three-step Rainbow, QR-DQN, IQN, FQF, discrete SAC and two [model-based examples](modelbased.py). | TD 默认用一步回报，Rainbow 显式用三步。[规划和短程模拟](modelbased.py)也沿用同一采集循环。 |
 | [`python -m examples.onpolicy`](onpolicy.py) | PG, A2C, PPO, NPG and TRPO. Try PPO with normalized value targets or a shared LSTM. | 每轮采集三局完整轨迹。PPO 分别演示价值目标归一化和策略与价值网络共享 LSTM。 |
 | [`python -m examples.pendulum`](pendulum.py) | DDPG, TD3, SAC and REDQ. Watch the actor delay, temperature and update count. | 先随机采集 256 步。REDQ 每步更新 20 次，两轮共更新 40 次。 |
-| [`python -m examples.imitation`](imitation.py) | Behavior cloning from pairs or replay, then GAIL with a separate expert buffer. | 用脚本生成专家示范。BC 只需观测和动作，GAIL 还会采集当前策略的轨迹。 |
+| [`python -m examples.imitation`](imitation.py) | Clone expert actions from pairs or replay. Train GAIL with TRPO and a separate expert buffer. | 用示范对或回放做 BC。GAIL 使用 TRPO，专家数据单独存放。 |
 | [`python -m examples.checkpoint`](checkpoint.py) | Save and reload a local replay, resume BC from 10 updates and evaluate with frozen observation statistics. Only unpickle trusted files. | 保存并读回本地回放，恢复 BC 模型和优化器，从第 10 次更新继续训练。评估时冻结观测统计量。只用 pickle 读取可信文件。 |
-| [`python -m examples.offline`](offline.py) | Discrete BCQ, CQL and CRR on CartPole. Continuous BCQ, CQL and TD3+BC on Pendulum. | 先生成两份固定数据并关闭环境。六个策略各自更新 10 次，训练时环境步数为零。 |
+| [`python -m examples.offline`](offline.py) | Train BCQ and CQL in both action spaces, categorical CRR on CartPole and TD3+BC on normalized Pendulum data. | 两类动作都运行 BCQ 和 CQL。在 CartPole 上用 CRR 估计回报分布，在 Pendulum 上用 TD3+BC 和标准化的观测。 |
 | [`python -m examples.goals`](goals.py) | Choose input fields for the Q network and ICM encoder after HER relabels a five-step walk. The original rewards stay zero. | 在五步轨迹上用 HER 重标目标，由 Q 网络和 ICM 编码器选择输入字段。回放里的奖励仍为零。 |
 | [`python -m examples.multiagent`](multiagent.py) | Map names to player IDs. Red and blue share a Branching DQN policy. Each game is one turn, so use `buffer.add(batch)`. | 把玩家名字映射到策略编号。红方和蓝方共享策略。各局都是独立的单步经验，直接用 `buffer.add(batch)`。 |
 | [`python -m examples.atari`](atari.py) | Pong with partial EnvPool batches, four-frame stacks, three-step returns and PER. | 每次接收四个环境中的两个结果。加 `--gru` 使用自定义网络，采样时最多回看八步。 |

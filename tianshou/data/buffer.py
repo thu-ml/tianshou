@@ -333,7 +333,7 @@ class ReplayBuffer:
             return
         if isinstance(new_weight, Tensor):
             new_weight = new_weight.detach().cpu().numpy()
-        errors = np.asarray(new_weight)
+        errors = np.asarray(new_weight, dtype=np.float64)
         if errors.ndim != 1 or not np.isfinite(errors).all():
             raise ValueError("expected one finite error per sampled row")
         self.priorities.set(self._check_indices(index, len(errors)), errors)

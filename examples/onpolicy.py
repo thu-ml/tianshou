@@ -36,7 +36,7 @@ if __name__ == "__main__":
     shared = Recurrent(nn.LSTM(4, 64), nn.Linear(64, 2), nn.Linear(64, 1))
     policies = {
         "PG": PGPolicy(MLP(4, 2)),
-        "A2C": A2CPolicy(MLP(4, 2), MLP(4, 1)),
+        "A2C": A2CPolicy(MLP(4, 2), MLP(4, 1), gae_lambda=1),
         "PPO": ppo,
         "PPO with shared LSTM": PPOPolicy(shared),
         "NPG": NPGPolicy(MLP(4, 2), MLP(4, 1)),

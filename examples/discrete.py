@@ -26,14 +26,17 @@ if __name__ == "__main__":
     np.random.seed(7)
     torch.manual_seed(7)
     dueling = MLP(4, 64, head=lambda: Dueling(64, 2))
-    noisy = MLP(4, 64, head=lambda: Dueling(64, 2, 51, NoisyLinear))
+    noisy = MLP(4, 64, (), head=lambda: nn.Sequential(nn.ReLU(), Dueling(64, 2, 51, NoisyLinear)))
+    noisy[0] = NoisyLinear(4, 64)
     policies = {
         "Double DQN with dueling heads": DQNPolicy(dueling, is_double=True),
-        "C51": C51Policy(MLP(4, 2 * 51), v_min=0, v_max=100),
+        "C51": C51Policy(MLP(4, 2 * 51), v_min=0, v_max=100, is_double=False),
         "Rainbow": C51Policy(noisy, v_min=0, v_max=100, eps=0, is_double=True, estimation_step=3),
-        "QR-DQN": QRDQNPolicy(MLP(4, 2 * 16), num_quantiles=16),
-        "IQN": IQNPolicy(QuantileHead(MLP(4, 64, head=nn.ReLU), 64, 2)),
-        "FQF": FQFPolicy(QuantileHead(MLP(4, 64, head=nn.ReLU), 64, 2, num_fractions=16)),
+        "QR-DQN": QRDQNPolicy(MLP(4, 2 * 16), num_quantiles=16, is_double=False),
+        "IQN": IQNPolicy(QuantileHead(MLP(4, 64, head=nn.ReLU), 64, 2), is_double=False),
+        "FQF": FQFPolicy(
+            QuantileHead(MLP(4, 64, head=nn.ReLU), 64, 2, num_fractions=16), is_double=False
+        ),
         "Discrete SAC": DiscreteSACPolicy(MLP(4, 2), [MLP(4, 2), MLP(4, 2)]),
         "Two-step planning": Planner(Dynamics(4, 2)),
         # Keep model-generated experience in a separate buffer.

@@ -91,7 +91,8 @@ class Intersection:
         self.pool.async_reset()
 
     def send(self, action, env_id):
-        self.pool.send(action, env_id)
+        assert env_id.dtype == np.int64 and action["players"]["env_id"].dtype == np.int32
+        self.pool.send(action, env_id.astype(np.int32))
 
     def close(self):
         self.pool.close()
@@ -101,6 +102,7 @@ class Intersection:
 
     def recv(self):
         obs, rew, term, trunc, info = self.pool.recv()
+        info["env_id"] = info["env_id"].astype(np.int64)
         info["players"]["id"] = np.tile(self.seats, len(info["env_id"]))
         return obs.reshape(len(rew), -1), rew, term.astype(np.int64), trunc.astype(np.uint64), info
 

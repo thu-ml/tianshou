@@ -4,7 +4,7 @@
 
 # Tianshou 3.0
 
-[Examples · 示例](examples/README.md) · [API and design](spec/en/README.md) · [中文规范](spec/zh/README.md) · [JMLR paper](https://jmlr.org/papers/v23/21-1127.html)
+[Examples · 示例](examples/README.md) · [API and design](spec/en/README.md) · [中文规范](spec/zh/README.md) · [Sources and derivations · 依据与推导](spec/references.md) · [JMLR paper](https://jmlr.org/papers/v23/21-1127.html)
 
 Tianshou (天授) is a PyTorch library for online and offline reinforcement learning. You can collect experience, inspect a batch and update a policy by hand. When you want to automate the loop, a trainer schedules the same operations.
 

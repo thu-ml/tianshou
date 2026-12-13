@@ -2,7 +2,7 @@
 
 [中文 · 使用场景与功能需求](../zh/requirements.md)
 
-The [use cases](#use-cases) give each user goal a stable number. Use the checkboxes to review scope. The [requirements](#requirements) define the minimum behavior. See the [core specification](README.md) for interfaces and [algorithm checks](algorithms.md) for cases 26–35. The [routine tests](README.md#routine-tests) and [release checks](README.md#acceptance-procedure) have different scopes.
+The [use cases](#use-cases) give each user goal a stable number. Use the checkboxes to review scope. The [requirements](#requirements) define the minimum behavior. See the [core specification](README.md) for interfaces and [algorithm checks](algorithms.md) for cases 26–35. The [routine tests](README.md#routine-tests) and [release checks](README.md#acceptance-procedure) have different scopes. The [sources and derivations](../references.md) explain what makes a learning step correct.
 
 ## Use cases
 
@@ -52,9 +52,9 @@ The [use cases](#use-cases) give each user goal a stable number. Use the checkbo
 - [ ] **30** Compare DDPG, TD3, SAC and REDQ for continuous control. Use Discrete SAC for discrete actions. Choose fixed or learned entropy temperature. Control REDQ ensemble sampling and the critic-to-actor update ratio.
 - [ ] **31** Train unmasked BC directly from equally weighted observation/action pairs, including with a GRU or LSTM. Each pair can be used independently.
 - [ ] **32** Draw demonstrations from online replay and use the same BC learning logic.
-- [ ] **33** Train GAIL on fixed expert demonstrations and current policy trajectories. Evaluate with actual environment returns.
+- [ ] **33** Train GAIL on fixed expert demonstrations and current policy trajectories. Evaluate with actual environment returns. Choose TRPO as in the paper or supply another on-policy learner.
 - [ ] **34** Compare BCQ, CQL and TD3+BC on offline continuous-action data. Vary candidate counts, perturbation, conservative penalty and imitation trade-off.
-- [ ] **35** Compare Discrete BCQ, Discrete CQL and Discrete CRR on offline discrete-action data. Use quantile regression for Discrete CQL and control its conservative weight.
+- [ ] **35** Compare Discrete BCQ, Discrete CQL and Discrete CRR on offline discrete-action data. Use quantile regression for Discrete CQL and control its conservative weight. CRR can fit a scalar Q or a distribution over returns.
 - [ ] **36** Use HER to learn from achieved goals in unsuccessful episodes. Preserve the original trajectory.
 - [ ] **37** Choose an observation encoder for ICM and add its exploration bonus alone or with HER. Inspect the return without training ICM. Reusing the batch must never accumulate bonuses.
 - [ ] **38** Change a TD loss or a policy objective in one place and reuse the algorithm family's return calculation, update schedule and priority feedback.
@@ -106,8 +106,8 @@ The [use cases](#use-cases) give each user goal a stable number. Use the checkbo
 | Cases | Requirement | Minimum check | Specification |
 | --- | --- | --- | --- |
 | 31, 32 | Train BC from direct pairs or online replay. | Without masks or unequal weights, `obs` and `act` suffice. Match losses and gradients from pairs and replay under the same initial conditions with an MLP, GRU and LSTM. | [Inputs](README.md#inputs-to-learning) · [BC](algorithms.md#imitation-and-offline-learning) |
-| 06, 34, 35 | Use `OfflineTrainer` for both action spaces. | Train all six methods on fixed data without environment calls or edits to source records. Reuse returns and PER where applicable. Check each objective separately. Zero CQL weight recovers the corresponding SAC or QR-DQN loss and gradient. | [Scheduling](README.md#6-three-training-loops) · [Offline methods](algorithms.md#imitation-and-offline-learning) |
-| 33 | Keep GAIL expert data and current trajectories distinct. | Separate sources with identical local row numbers. Apply discriminator rewards only to the relevant learning samples. | [GAIL](algorithms.md#imitation-and-offline-learning) |
+| 06, 34, 35 | Use `OfflineTrainer` for both action spaces. | Train all six methods on fixed data without environment calls or edits to source records. Reuse returns and PER where applicable. Check each objective separately. With zero conservative weight, compare continuous CQL to SAC using `soft_backup=True` and the same fixed α. Compare discrete CQL to QR-DQN with the same `is_double`. | [Scheduling](README.md#6-three-training-loops) · [Offline methods](algorithms.md#imitation-and-offline-learning) |
+| 33 | Keep GAIL expert data and current trajectories distinct. | Separate sources with identical local row numbers. Update the discriminator before the policy. Keep replacement rewards local to the rollout. Verify the policy update with TRPO and the optional PPO variant. | [GAIL](algorithms.md#imitation-and-offline-learning) |
 
 ### Networks and actions
 
@@ -126,7 +126,7 @@ The [use cases](#use-cases) give each user goal a stable number. Use the checkbo
 | --- | --- | --- | --- |
 | 26, 27, 28 | Compare DQN variants and handle branching actions. | Vary action selection, target evaluation, architecture or distribution representation independently. Check predictions and targets on a small fixed batch. Separate targets keep their running statistics between synchronizations. | [Discrete Q-learning](algorithms.md#discrete-q-learning) |
 | 29 | Compare policy gradients under a common collection loop. | Reject incomplete episode returns for baseline-free PG before optimizing. In PPO, vary clipping and advantage normalization. Recomputing GAE must preserve the behavior references. Check TRPO's KL and rollback after the entire update. | [Policy gradients](algorithms.md#policy-gradients) |
-| 30 | Compare deterministic and stochastic policies and vary the number of critics. | Check targets, policy gradients, entropy and critic aggregation for the chosen algorithm. Exercise both directions of temperature adaptation and check the configured update schedule. | [Actor-critic](algorithms.md#off-policy-actor-critic) |
+| 30 | Compare deterministic and stochastic policies and vary the number of critics. | Check targets, policy gradients, entropy and critic aggregation for the chosen algorithm. Check the temperature gradient above and below the entropy target, the optimizer state and the update order. | [Actor-critic](algorithms.md#off-policy-actor-critic) |
 | 38 | Add a loss or value estimate. | With unchanged inputs, a new target needs no new data or replay format. Change just the loss. Check the expected gradient while keeping n-step or GAE, optimizer scheduling and priority feedback intact. A custom SAC actor objective must work with both fixed and learned temperature. | [Updates](README.md#5-policy-updates) |
 | 36, 37 | Use HER, ICM or both on a trajectory. | Relabel goals, rewards and terminations together. With boolean flags in replay, switching the HER callback to equivalent integer flags must leave n-step targets unchanged. Give the ICM encoder the relabelled observations. Add bonuses on surviving steps only, once per use of the original data. Inspect returns without updating ICM, then fit it once per `learn`. | [Returns](README.md#returns-and-advantages) |
 

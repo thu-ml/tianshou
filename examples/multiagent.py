@@ -8,9 +8,16 @@ from tianshou.policy import BranchingDQNPolicy, MultiAgentPolicyManager
 from tianshou.utils.net import MLP
 
 
+class BranchHead(torch.nn.Linear):
+    def forward(self, input: torch.Tensor) -> torch.Tensor:
+        # BDQ rescales the gradient into the shared encoder by 1 / (2 branches + 1).
+        return super().forward(input.detach() + (input - input.detach()) / 3)
+
+
 def player() -> BranchingDQNPolicy:
     # One state value and two advantages per axis.
-    return BranchingDQNPolicy(MLP(2, 1 + 2 * 2), num_branches=2)
+    net = MLP(2, 64, head=lambda: BranchHead(64, 1 + 2 * 2))
+    return BranchingDQNPolicy(net, num_branches=2)
 
 
 if __name__ == "__main__":

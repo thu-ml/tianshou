@@ -4,10 +4,8 @@ import math
 from collections.abc import Callable, Iterable
 from typing import Literal, Unpack
 
-import numpy as np
 import torch
 from torch import Tensor, nn
-from torch.distributions import Categorical
 from torch.nn import functional as F
 from torch.optim import Adam
 
@@ -36,7 +34,7 @@ from .base import (
     states,
     weighted,
 )
-from .dqn import DQNPolicy, QRDQNPolicy, Quantiles, _DQNArgs, _QFields
+from .dqn import DQNPolicy, QRDQNPolicy, _categorical_loss, _DQNArgs, _QFields, _support
 from .returns import NStepFields, NStepReturn
 
 
@@ -102,9 +100,15 @@ class TD3BCPolicy(TD3Policy):
 
     def actor_loss(self, x: Input, a: Tensor, valid: Tensor | None) -> Tensor:
         pred = _forward(self.actor, x)[0].tanh()
+        bc = _action_mse(pred, a).mean()
+        if self.alpha == 0:
+            return bc
+        # TD3+BC Eq. (5) normalizes by Q on the data actions.
+        with torch.no_grad():
+            data_q = _forward(self.critics[0], x, action=a)[0]
+            scale = self.alpha / data_q.abs().mean().clamp_min(1e-6)
         q = _forward(self.critics[0], x, action=pred)[0]
-        scale = self.alpha / q.detach().abs().mean().clamp_min(1e-6)
-        return _action_mse(pred, a).mean() - scale * q.mean()
+        return bc - scale * q.mean()
 
 
 class _BCQArgs(NStepFields, total=False, closed=True):
@@ -124,6 +128,7 @@ class CQLPolicy(SACPolicy):
         critics: Iterable[nn.Module],
         *,
         cql_weight: float = 1.0,
+        soft_backup: bool = False,
         temperature: float = 1.0,
         num_repeat_actions: int = 10,
         lagrange_threshold: float | None = None,
@@ -138,6 +143,7 @@ class CQLPolicy(SACPolicy):
         if type(num_repeat_actions) is not int or num_repeat_actions < 1:
             raise ValueError("expected a positive number of CQL candidates")
         self.cql_weight, self.temperature = cql_weight, temperature
+        self._soft_backup = soft_backup
         self.num_repeat_actions = num_repeat_actions
         self.lagrange_threshold = lagrange_threshold
         if lagrange_threshold is not None:
@@ -151,16 +157,24 @@ class CQLPolicy(SACPolicy):
             self.cql_log_alpha = nn.Parameter(torch.tensor(initial, device=self.device))
             self.cql_alpha_optim = Adam([self.cql_log_alpha], lr=cql_alpha_lr)
 
-    def penalty(self, x: Input, y: Input, a: Tensor, q: Tensor) -> Tensor:
+    def penalty(self, x: Input, q: Tensor) -> Tensor:
         with torch.no_grad():
             act, logp, _ = self.draw(x, candidates=self.num_repeat_actions)
-            next_act, next_logp, _ = self.draw(y, candidates=self.num_repeat_actions)
             random = torch.empty_like(act).uniform_(-1, 1)
-        sampled = self.values(self.critics, x, act) - logp
-        next_sampled = self.values(self.critics, x, next_act) - next_logp
-        uniform = self.values(self.critics, x, random) + a.shape[-1] * np.log(2)
-        candidates = torch.cat([sampled, next_sampled, uniform], -1) / self.temperature
-        return self.cql_weight * (self.temperature * candidates.logsumexp(-1) - q)
+        # CQL Appendix F estimates the integral by averaging exp(Q / T) / density.
+        log_uniform = torch.full_like(logp, -act.shape[-1] * math.log(2))
+        value = self.values(self.critics, x, torch.cat([act, random], 1))
+        scores = (value - q[..., None]) / self.temperature - torch.cat([logp, log_uniform], 1)
+        return (
+            self.cql_weight * self.temperature * (scores.logsumexp(-1) - math.log(scores.size(-1)))
+        )
+
+    def update_actor(self, x: Input, a: Tensor, valid: Tensor | None) -> dict[str, float]:
+        q, logp = self.policy_terms(self.critics, x, valid, self.actor_mode)
+        # The CQL authors tune log alpha before weighting this draw in the actor loss.
+        stats = {} if self.target_entropy is None else self._tune(self.log_alpha, logp)
+        stats["actor"] = optimize(self.actor_optim, self.actor_loss(q, logp))
+        return stats
 
     def update_critic(
         self, batch: Columns, x: Input, y: Input, q: Tensor, td: Tensor
@@ -168,17 +182,20 @@ class CQLPolicy(SACPolicy):
         if self.cql_weight == 0:
             return super().update_critic(batch, x, y, q, td)
         weight = batch.get("weight")
-        penalty = weighted(self.penalty(x, y, batch["act"], q), weight)
+        gaps = self.penalty(x, q)
         stats = {}
-        if self.lagrange_threshold is not None:
-            gap = penalty - self.lagrange_threshold
+        if self.lagrange_threshold is None:
+            penalty = weighted(gaps, weight)
+        else:
+            # The budget and Q gap refer to the same distribution of states.
+            gap = weighted(gaps - self.lagrange_threshold, weight)
             multiplier = self.cql_log_alpha.exp()
             stats["cql_alpha_loss"] = optimize(self.cql_alpha_optim, -multiplier * gap.detach())
             with torch.no_grad():
                 self.cql_log_alpha.clamp_(self.log_min, self.log_max)
             stats["cql_alpha"] = multiplier.detach().item()
             penalty = multiplier.detach() * gap
-        stats["critic"] = optimize(self.critic_optim, weighted(td.square(), weight) + penalty)
+        stats["critic"] = optimize(self.critic_optim, weighted(td.square(), weight) + 2 * penalty)
         return stats
 
 
@@ -271,7 +288,7 @@ class BCQPolicy(_ActorCritic):
     ) -> tuple[dict[str, float], Tensor]:
         a = batch["act"]
         mu, log_std = _forward(self.encoder, x, action=a)[0].chunk(2, -1)
-        log_std = log_std.clamp(-4, 4)
+        log_std = log_std.clamp(-4, 15)
         z = mu + log_std.exp() * torch.randn_like(mu)
         kl = (mu.square() + (2 * log_std).exp() - 1 - 2 * log_std).mean(-1) / 2
         raw, _ = _forward(self.decoder, x, action=z, history_action=None)
@@ -292,7 +309,7 @@ class DiscreteBCQPolicy(DQNPolicy):
         optim: OptimizerFactory = Adam,
         **opts: Unpack[_DiscreteBCQArgs],
     ) -> None:
-        super().__init__(model, eps=0, optim=optim, **opts)
+        super().__init__(model, eps=0, clip_loss_grad=True, optim=optim, **opts)
         if not 0 <= unlikely_action_threshold <= 1:
             raise ValueError("expected a relative threshold in [0, 1]")
         self.unlikely_action_threshold = unlikely_action_threshold
@@ -306,14 +323,18 @@ class DiscreteBCQPolicy(DQNPolicy):
     ) -> tuple[Tensor, State]:
         behavior, q = split_state(state)
         logits, behavior = _forward(self.imitator, obs, behavior)
-        p = masked(logits, valid).softmax(-1)
         value, q = _forward(net, obs, q)
-        allowed = p >= self.unlikely_action_threshold * p.amax(-1, keepdim=True)
-        return masked(masked(value, valid), allowed), states(behavior, q)
+        threshold = self.unlikely_action_threshold
+        if threshold:
+            logits = masked(logits, valid)
+            relative = logits - logits.amax(-1, keepdim=True)
+            valid = relative > math.log(threshold) if threshold < 1 else relative == 0
+        return masked(value, valid), states(behavior, q)
 
-    def optimize_batch(
+    def _fit(
         self, batch: Columns, x: Input, returns: NStepReturn
     ) -> tuple[dict[str, float], Tensor]:
+        metrics, error = super()._fit(batch, x, returns)
         a = discrete_action(batch["act"])
         logits = masked(_forward(self.imitator, x)[0], mask(batch.get("info", {})))
         ce = F.cross_entropy(logits, a, reduction="none")
@@ -322,7 +343,6 @@ class DiscreteBCQPolicy(DQNPolicy):
             norm = logits.masked_fill(~legal, 0).square().sum(-1) / legal.sum(-1)
             ce = ce + self.imitation_logits_penalty * norm
         bc = optimize(self.imitator_optim, weighted(ce, batch.get("weight")))
-        metrics, error = super().optimize_batch(batch, x, returns)
         return {"loss/q": metrics["loss"], "loss/bc": bc}, error
 
 
@@ -335,26 +355,30 @@ class DiscreteCQLPolicy(QRDQNPolicy):
         min_q_weight: float = 10.0,
         **opts: Unpack[_DQNArgs],
     ) -> None:
+        opts.setdefault("is_double", False)
         super().__init__(model, num_quantiles, **opts)
         if not 0 <= min_q_weight < math.inf:
             raise ValueError("invalid conservative weight")
         self.min_q_weight = min_q_weight
 
-    def quantile_loss(
-        self, out: Quantiles, a: Tensor, target: Tensor, current: Tensor | None
-    ) -> tuple[Tensor, Tensor]:
-        loss, priority = super().quantile_loss(out, a, target, current)
+    def _fit(
+        self, batch: Columns, x: Input, returns: NStepReturn
+    ) -> tuple[dict[str, float], Tensor]:
+        out, target = self._prediction_and_target(x, returns)
+        a = discrete_action(batch["act"])
+        valid = mask(batch.get("info", {}))
+        td, priority = self.quantile_loss(out, a, target, valid)
+        loss = weighted(td, batch.get("weight"))
         if self.min_q_weight:
-            q = masked(out["q"].mean(-1), current)
-            loss = loss + self.min_q_weight * F.cross_entropy(
-                q, discrete_action(a), reduction="none"
-            )
-        return loss, priority
+            q = masked(out["q"].mean(-1), valid)
+            loss = loss + self.min_q_weight * F.cross_entropy(q, a)
+        return {"loss": optimize(self.optim, loss)}, priority
 
 
 class DiscreteCRRPolicy(_ActorCritic):
-    use_actor_target = False
     critic_count = None
+    critic_coef = 0.5
+    support: Tensor | None
 
     def __init__(
         self,
@@ -364,39 +388,85 @@ class DiscreteCRRPolicy(_ActorCritic):
         policy_improvement_mode: Literal["binary", "exp", "all"] = "exp",
         beta: float = 1.0,
         ratio_upper_bound: float = 20.0,
+        target_update_freq: int = 100,
+        num_atoms: int | None = None,
+        v_min: float = 0.0,
+        v_max: float = 100.0,
         **opts: Unpack[_ACArgs],
     ) -> None:
+        opts.setdefault("tau", 1.0)
         super().__init__(actor, critics, **opts)
+        if type(target_update_freq) is not int or target_update_freq < 1:
+            raise ValueError("expected a positive target_update_freq")
+        self.target_update_freq = target_update_freq
         if policy_improvement_mode not in ("binary", "exp", "all"):
             raise ValueError("unknown CRR policy improvement mode")
         if not (0 < beta < math.inf and 0 < ratio_upper_bound < math.inf):
             raise ValueError("invalid CRR temperature or weight bound")
         self.policy_improvement_mode = policy_improvement_mode
         self.beta, self.ratio_upper_bound = beta, ratio_upper_bound
+        if num_atoms is not None and len(self.critics) != 1:
+            raise ValueError("categorical CRR requires one distributional critic")
+        support = None if num_atoms is None else _support(num_atoms, v_min, v_max, self.device)
+        self.register_buffer("support", support)
 
     def act(self, obs: Input, state: State, valid: Tensor | None) -> tuple[Tensor, State]:
         return _categorical_action(self.actor, obs, state, valid, self.training)
 
+    def _mean_q(self, net: nn.Module, x: Input) -> Tensor:
+        q = _forward(net, x)[0]
+        if self.support is None:
+            return q
+        return q.view(len(q), -1, len(self.support)).softmax(-1) @ self.support
+
     def values(self, nets: Iterable[nn.Module], x: Input, a: Tensor) -> Tensor:
-        return torch.stack([index(_forward(net, x)[0], a) for net in nets])
+        return torch.stack([index(self._mean_q(net, x), a) for net in nets])
 
     def target_q(self, y: Input, valid: Tensor | None) -> Tensor:
-        return _categorical_terms(self.actor, self.critics_old, y, valid)[0]
+        assert self.actor_old is not None
+        if self.support is not None:
+            return self._target_distribution(y, valid) @ self.support
+        return _categorical_terms(self.actor_old, self.critics_old, y, valid)[0]
 
-    def update_actor(self, x: Input, a: Tensor, valid: Tensor | None) -> dict[str, float]:
-        return {"actor": optimize(self.actor_optim, self.actor_loss(x, a, valid))}
+    def _target_distribution(self, y: Input, valid: Tensor | None) -> Tensor:
+        assert self.actor_old is not None and self.support is not None
+        p = masked(_forward(self.actor_old, y)[0], valid).softmax(-1).unsqueeze(-1)
+        z = _forward(self.critics_old[0], y)[0].view(len(p), -1, len(self.support))
+        return (p * z.softmax(-1).masked_fill(p == 0, 0)).sum(1)
+
+    def optimize_batch(
+        self, batch: Columns, x: Input, returns: NStepReturn
+    ) -> tuple[dict[str, float], Tensor]:
+        loss = self.actor_loss(x, batch["act"], mask(batch.get("info", {})))
+        actor = optimize(self.actor_optim, loss)
+        if self.support is None:
+            stats, priority = self._step_critic(batch, x, returns)
+        else:
+            with torch.no_grad():
+                prob = self._target_distribution(returns.obs_next, returns.mask_next)
+            logits = _forward(self.critics[0], x)[0].view(len(prob), -1, len(self.support))
+            ce, priority = _categorical_loss(
+                self.support, index(logits, batch["act"]), prob, returns
+            )
+            stats = {"critic": optimize(self.critic_optim, weighted(ce, batch.get("weight")))}
+            self.updates += 1
+        if self.updates % self.target_update_freq == 0:
+            self._sync_targets()
+        return dict(stats, actor=actor), priority
 
     def actor_loss(self, x: Input, a: Tensor, valid: Tensor | None) -> Tensor:
         a = discrete_action(a)
-        dist = Categorical(logits=masked(_forward(self.actor, x)[0], valid))
+        logp = masked(_forward(self.actor, x)[0], valid).log_softmax(-1)
+        chosen = index(logp, a)
         if self.policy_improvement_mode == "all":
-            return -dist.log_prob(a).mean()
+            return -chosen.mean()
         with torch.no_grad():
-            q = _forward(self.critics[0], x)[0]
-            expected = (dist.probs * q.masked_fill(dist.probs == 0, 0)).sum(-1)
+            prob = logp.exp()
+            q = self._mean_q(self.critics[0], x)
+            expected = (prob * q.masked_fill(prob == 0, 0)).sum(-1)
             advantage = index(q, a) - expected
             if self.policy_improvement_mode == "binary":
                 weight = advantage > 0
             else:
                 weight = (advantage / self.beta).exp().clamp_max(self.ratio_upper_bound)
-        return -(dist.log_prob(a) * weight).mean()
+        return -(chosen.masked_fill(weight == 0, 0) * weight).mean()

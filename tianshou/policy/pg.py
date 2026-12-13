@@ -8,7 +8,7 @@ from typing import Self, Unpack
 import numpy as np
 import torch
 from torch import Tensor, nn
-from torch.distributions import Categorical, Distribution, Independent, Normal, kl_divergence
+from torch.distributions import Categorical, Distribution, Independent, kl_divergence
 from torch.nn import functional as F
 from torch.nn.utils import parameters_to_vector, vector_to_parameters
 from torch.optim import Adam
@@ -25,8 +25,10 @@ from .base import (
     bootstrap_obs,
     mask,
     masked,
+    normal,
     split_state,
     states,
+    tanh_entropy,
     tanh_log_det,
 )
 
@@ -47,6 +49,13 @@ def gae(
         if not batch["end"][i]:
             out[i] += decay * out[i + 1]
     return torch.as_tensor(out, device=td.device)
+
+
+def _advantage(adv: Tensor, normalize: bool) -> Tensor:
+    if not normalize or len(adv) == 1:
+        return adv
+    std, mean = torch.std_mean(adv, correction=0)
+    return (adv - mean) / (std + 1e-8)
 
 
 def _pre_tanh(action: Tensor, raw: Tensor | Array | None) -> Tensor:
@@ -120,8 +129,7 @@ class PGPolicy(BasePolicy):
 
     def distribution(self, params: Tensor, valid: Tensor | None) -> Distribution:
         if self.continuous:
-            mu, log_std = params.chunk(2, -1)
-            return Independent(Normal(mu, log_std.clamp(-5, 2).exp()), 1)
+            return Independent(normal(params), 1)
         return Categorical(logits=masked(params, valid))
 
     def act(
@@ -148,19 +156,20 @@ class PGPolicy(BasePolicy):
             return dist.log_prob(raw) - tanh_log_det(raw, a)
         return dist.log_prob(discrete_action(a))
 
-    def prepare(self, batch: Columns, x: tuple[Input, State]) -> dict[str, float]:
-        return {}
-
     @torch.no_grad()
     def compute_returns(self, batch: Columns, value: Tensor | None, state: State) -> Tensor:
         device = self.device
         has_value = value is not None
         if value is None or self.gamma == 0:
             tail = next(self.parameters()).new_zeros(len(batch["act"]))
+            value = tail if value is None else value.to(tail)
         else:
             obs = features(batch["obs_next"], device)
             tail = self.value(bootstrap_obs(obs, np.asarray(batch["terminated"])), state)
-        value = tail if value is None else value.to(tail)
+            # Adjacent GAE residuals must share the very same intermediate value.
+            value = value.to(tail)
+            end = torch.as_tensor(batch["end"], device=device, dtype=torch.bool)
+            tail = torch.where(end, tail, value.roll(-1))
         if self.reward_normalization:
             scale = self.return_var.clamp_min(1e-8).sqrt()
             value, tail = value * scale, tail * scale
@@ -183,6 +192,15 @@ class PGPolicy(BasePolicy):
 
     def learn(
         self, batch: Batch | Columns, *, buffer: ReplayBuffer, indices: Array
+    ) -> dict[str, float]:
+        return self._learn(batch, buffer, indices)
+
+    def _learn(
+        self,
+        batch: Batch | Columns,
+        buffer: ReplayBuffer,
+        indices: Array,
+        prepare: Callable[[Columns, Input], dict[str, float]] | None = None,
     ) -> dict[str, float]:
         ids = buffer._check_indices(indices, len(batch["act"]))
         if "end" not in batch or not len(ids):
@@ -219,10 +237,6 @@ class PGPolicy(BasePolicy):
         batch["act"] = features(batch["act"], device)
         if self.continuous:
             batch["act_raw"] = _pre_tanh(batch["act"], batch.get("act_raw")).float()
-        extra = self.prepare(batch, x)
-        if self.icm is not None:
-            batch["rew"], loss = self.icm(batch)
-            extra["icm"] = optimize(self.icm.optim, loss)
         with torch.no_grad():
             if self.save_behavior and "logp" in batch:
                 batch["logp"] = torch.as_tensor(batch["logp"], device=device)
@@ -232,7 +246,11 @@ class PGPolicy(BasePolicy):
             if self.save_behavior:
                 v = torch.as_tensor(batch.get("value_old", v), device=device)
                 batch["value_old"] = v
-            raw = self.compute_returns(batch, v, state)
+        extra = {} if prepare is None else prepare(batch, x[0])
+        if self.icm is not None:
+            batch["rew"], loss = self.icm(batch)
+            extra["icm"] = optimize(self.icm.optim, loss)
+        raw = self.compute_returns(batch, v, state)
         metrics = self.optimize_rollout(buffer, batch, ids, old, x)
         if self.reward_normalization:
             self.update_return_stats(raw)
@@ -258,9 +276,10 @@ class PGPolicy(BasePolicy):
         dist, value, _ = self.evaluate(*x, mask(batch["info"]))
         loss = self.loss(batch, self.likelihood(dist, batch))
         if value is not None:
-            loss += (
-                self.vf_coef * self.value_loss(batch, value) - self.ent_coef * dist.entropy().mean()
-            )
+            loss += self.vf_coef * self.value_loss(batch, value)
+            if self.ent_coef:
+                entropy = tanh_entropy(dist) if self.continuous else dist.entropy()
+                loss -= self.ent_coef * entropy.mean()
         return optimize(self.optim, loss, self.max_grad_norm)
 
 
@@ -292,16 +311,6 @@ class _A2CArgs(_A2CFields, total=False, closed=True):
     optim: OptimizerFactory
 
 
-class _GAILArgs(_A2CFields, total=False, closed=True):
-    repeat: int
-    batch_size: int
-    eps_clip: float
-    dual_clip: float | None
-    value_clip: bool
-    advantage_normalization: bool
-    recompute_advantage: bool
-
-
 class PPOPolicy(A2CPolicy):
     save_behavior = True
 
@@ -330,9 +339,7 @@ class PPOPolicy(A2CPolicy):
         self.recompute_advantage = recompute_advantage
 
     def loss(self, batch: Columns, logp: Tensor) -> Tensor:
-        adv = batch["adv"]
-        if self.advantage_normalization and len(adv) > 1:
-            adv = (adv - adv.mean()) / adv.std(correction=0).clamp_min(1e-8)
+        adv = _advantage(batch["adv"], self.advantage_normalization)
         ratio = (logp - batch["logp"]).exp()
         clipped = ratio.clamp(1 - self.eps_clip, 1 + self.eps_clip)
         gain = torch.minimum(adv * ratio, adv * clipped)
@@ -343,7 +350,7 @@ class PPOPolicy(A2CPolicy):
     def value_loss(self, batch: Columns, value: Tensor) -> Tensor:
         if not self.value_clip:
             return super().value_loss(batch, value)
-        old, target = batch["value_old"], batch["returns"]
+        old, target = batch["value_old"].to(value), batch["returns"]
         clipped = old + (value - old).clamp(-self.eps_clip, self.eps_clip)
         return torch.maximum((value - target).square(), (clipped - target).square()).mean()
 
@@ -449,9 +456,7 @@ class NPGPolicy(A2CPolicy):
         obs, state = x
         h = split_state(state)[0]
         params = [p for p in self.actor.parameters() if p.requires_grad]
-        adv = batch["adv"]
-        if self.advantage_normalization and len(adv) > 1:
-            adv = (adv - adv.mean()) / adv.std(correction=0).clamp_min(1e-8)
+        adv = _advantage(batch["adv"], self.advantage_normalization)
 
         cuda_rnn = adv.is_cuda and any(isinstance(m, nn.RNNBase) for m in self.actor.modules())
         valid = mask(batch["info"])
@@ -526,44 +531,64 @@ class TRPOPolicy(NPGPolicy):
         return self
 
 
-class GAILPolicy(PPOPolicy):
+class GAILPolicy(BasePolicy):
+    """Train a discriminator and improve the supplied policy on its rewards."""
+
+    save_state = True
+
     def __init__(
         self,
-        actor: nn.Module,
-        critic: nn.Module | None,
+        policy: PGPolicy,
         expert_buffer: ReplayBuffer,
         disc_net: nn.Module,
         actions: int,
         *,
+        ent_coef: float = 0.0,
         optim: OptimizerFactory = Adam,
-        **opts: Unpack[_GAILArgs],
     ) -> None:
-        super().__init__(actor, critic, optim=optim, **opts)
-        self.expert_buffer, self.disc_net, self.actions = (
-            expert_buffer,
-            disc_net,
-            actions,
-        )
+        super().__init__()
+        trained = {p for p in policy.actor.parameters() if p.requires_grad}
+        if not trained.isdisjoint(disc_net.parameters()):
+            raise ValueError("the discriminator must not update the behavior policy")
+        if not 0 <= ent_coef < math.inf:
+            raise ValueError("invalid causal entropy coefficient")
+        self.ent_coef = ent_coef
+        self.policy, self.expert_buffer = policy, expert_buffer
+        self.disc_net, self.actions = disc_net, actions
         self.disc_optim = optim(disc_net.parameters())
 
+    def act(
+        self, obs: Input, state: State, valid: Tensor | None
+    ) -> tuple[Tensor, State] | tuple[Tensor, State, Columns]:
+        return self.policy.act(obs, state, valid)
+
     def _disc_action(self, a: Tensor) -> Tensor:
-        return a if self.continuous else F.one_hot(discrete_action(a), self.actions).float()
+        return a if self.policy.continuous else F.one_hot(discrete_action(a), self.actions).float()
 
     def score(self, batch: Batch | Columns, x: Input) -> Tensor:
         a = self._disc_action(features(batch["act"], self.device))
         scores, _ = _forward(self.disc_net, x, action=a, history_action=self._disc_action)
         return scores.flatten()
 
-    def prepare(self, batch: Columns, x: tuple[Input, State]) -> dict[str, float]:
+    def _discriminator_step(self, batch: Columns, obs: Input) -> dict[str, float]:
         expert, ids = self.expert_buffer.sample(
             len(batch["act"]), history_len=batch.get("history_len")
         )
         x_expert, _ = self.inputs(self.expert_buffer, expert, ids)
-        obs, _ = x
         loss = (
             F.softplus(-self.score(expert, x_expert)).mean()
             + F.softplus(self.score(batch, obs)).mean()
         )
         disc_loss = optimize(self.disc_optim, loss)
-        batch["rew"] = F.softplus(self.score(batch, obs)).detach().cpu().numpy()
+        with torch.no_grad():
+            reward = F.softplus(self.score(batch, obs))
+            if self.ent_coef:
+                # GAIL Lemma A.1 adds the return of -log pi, including future decisions.
+                reward = reward - self.ent_coef * batch["logp"]
+            batch["rew"] = reward.cpu().numpy()
         return {"discriminator": disc_loss}
+
+    def learn(
+        self, batch: Batch | Columns, *, buffer: ReplayBuffer, indices: Array
+    ) -> dict[str, float]:
+        return self.policy._learn(batch, buffer, indices, self._discriminator_step)

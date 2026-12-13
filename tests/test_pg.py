@@ -6,7 +6,7 @@ import torch
 from torch import nn
 
 from examples.recurrent import Recurrent
-from tianshou.policy import GAILPolicy, NPGPolicy, PGPolicy, PPOPolicy, TRPOPolicy
+from tianshou.policy import A2CPolicy, GAILPolicy, NPGPolicy, PGPolicy, PPOPolicy, TRPOPolicy
 from tianshou.utils.net import MLP, IntrinsicCuriosityModule
 
 from .helpers import ActionSum, constant, lake, pendulum, replay, transitions
@@ -40,6 +40,16 @@ def test_pg_needs_remaining_rewards_before_any_update():
     assert not p.optim.state and not icm.optim.state
 
 
+def test_a2c_actor_and_critic_gradients():
+    actor, critic = constant(0, 0, 0, 0, dim=4), constant(0.75, dim=4)
+    p = A2CPolicy(actor, critic, discount_factor=0.5, gae_lambda=1, ent_coef=0, vf_coef=1)
+    # Returns [.5, 1], advantages [-.25, .25], actions [2, 1]. Policy terms cancel.
+    assert p.update(None, replay(lake()[:2]))["policy"] == pytest.approx(0.25**2)
+    torch.testing.assert_close(actor[0].bias.grad, torch.tensor([0, -0.125, 0.125, 0]))
+    # Each one-hot state sees only its own value error, with no derivative from the policy term.
+    torch.testing.assert_close(critic[0].weight.grad, torch.tensor([[0.25, -0.25, 0, 0]]))
+
+
 @pytest.mark.parametrize(
     ("options", "adv", "positive_error", "value_grad"),
     [
@@ -63,6 +73,29 @@ def test_ppo_clips_against_behavior_probabilities(options, adv, positive_error, 
     grad = 0.75 * pos / 4 * (0.25 - torch.tensor([0, 0, 0, 1]))
     torch.testing.assert_close(actor.get_parameter("0.bias").grad, grad)
     torch.testing.assert_close(critic.get_parameter("0.bias").grad, torch.tensor([value_grad]))
+
+
+def test_ppo_constant_advantage_and_clip_boundary():
+    rows = transitions([0] * 17, [1.0] * 17, [1] * 17)
+    rows.logp = np.full(17, -np.log(2))
+    rows.value_old = np.full(17, float(np.float32(-0.1)))
+    actor, critic = constant(0, 0), constant(0.1)
+    p = PPOPolicy(actor, critic, repeat=1, value_clip=True, vf_coef=1)
+    p.update(None, replay(rows))
+    # All advantages are 1.1. In critic precision the value is exactly on the clip boundary.
+    torch.testing.assert_close(actor[0].bias.grad, torch.zeros(2))
+    torch.testing.assert_close(critic[0].bias.grad, torch.tensor([-1.8]))
+
+
+def test_ppo_full_returns_cancel_intermediate_behavior_values():
+    rows = lake()[:2]
+    rows.logp = [-np.log(4)] * 2
+    rows.value_old = [2.0, 3.0]
+    critic = constant(0, dim=4)
+    p = PPOPolicy(constant(0, 0, 0, 0, dim=4), critic, discount_factor=0.5, gae_lambda=1, repeat=1)
+    p.update(None, replay(rows))
+    # Rewards [0, 1] give targets [.5, 1] no matter how the critic has changed.
+    torch.testing.assert_close(critic[0].bias.grad, torch.tensor([-0.75]))
 
 
 def test_ppo_recomputes_gapped_rollout_and_keeps_last_minibatch():
@@ -97,7 +130,7 @@ def test_ppo_shuffle_preserves_history_and_fits_icm_once():
     rows = lake()
     buf = replay(rows)
     buf.add(rows[:2], env_id=[0, 0])  # Episodes now occupy [2, 3, 4] and [0, 1].
-    icm = IntrinsicCuriosityModule(nn.Identity(), 4, 4, reward_scale=4)
+    icm = IntrinsicCuriosityModule(nn.Identity(), 4, 4, reward_scale=2)
     for param in icm.predictor.parameters():
         nn.init.zeros_(param)
     p = PPOPolicy(
@@ -180,7 +213,8 @@ def test_saturated_ppo_keeps_the_sample_and_its_gradient():
     logp = 5 - np.log(2 * np.pi) / 2 - (raw - 10) ** 2 / (2 * np.exp(-10))
     np.testing.assert_allclose(rows.logp, logp + 2 * np.log(np.cosh(raw)), atol=1e-5)
     p.update(None, replay(rows))
-    expected = -np.mean(rows.rew * (raw - 10) / np.exp(-10))
+    # dH(tanh U)/d(mu) = -2 E[tanh U], indistinguishable from -2 here.
+    expected = -np.mean(rows.rew * (raw - 10) / np.exp(-10)) + 2 * p.ent_coef
     grad = p.actor.get_parameter("0.bias").grad
     assert grad is not None and grad[0].item() == pytest.approx(expected, abs=1e-4)
 
@@ -237,22 +271,39 @@ def test_gail_expert_and_policy_rewards(continuous):
         disc.weight[:, 0] = torch.tensor(weights)
     buf, expert = replay(rows[:2]), replay(rows[1:2])
     actor = constant(*([0] * (2 if continuous else 4)), dim=dim)
+    critic = constant(0, dim=dim)
+    generator = (
+        PPOPolicy(actor, critic, continuous=True, repeat=1, ent_coef=0, vf_coef=0)
+        if continuous
+        else TRPOPolicy(actor, critic, discount_factor=0.5, gae_lambda=1)
+    )
     p = GAILPolicy(
-        actor,
-        constant(0, dim=dim),
+        generator,
         expert,
         disc,
         len(weights),
-        continuous=continuous,
-        repeat=1,
-        ent_coef=0,
-        vf_coef=0,
-        optim=partial(torch.optim.SGD, lr=0),
+        ent_coef=0 if continuous else 0.1,
+        optim=partial(torch.optim.SGD, lr=1),
     )
     batch, ids = buf.sample(history_len=2)
-    metrics = p.learn(batch[[1]], buffer=buf, indices=ids[[1]])
-    # Expert score is 1. Add the policy's preceding action score (-.5 or -1).
-    reward = np.logaddexp(0, 0.5 if continuous else 0)
-    assert metrics["discriminator"] == pytest.approx(np.logaddexp(0, -1) + reward)
-    assert metrics["policy"] == pytest.approx(-reward)
+    if continuous:
+        batch, ids = batch[[1]], ids[[1]]
+    metrics = p.learn(batch, buffer=buf, indices=ids)
+    # Expert score 1. Policy scores accumulate along the observed action history.
+    score = np.array([0.5] if continuous else [-1, 0])
+    assert metrics["discriminator"] == pytest.approx(
+        np.logaddexp(0, -1) + np.logaddexp(0, score).mean()
+    )
+    # Analytic logistic-regression step. Policy rewards use the updated scores.
+    online = np.array([[-0.25]] if continuous else [[0, 0, 1, 0], [0, 1, 1, 0]])
+    expert = np.array([-0.5] if continuous else [0, 1, 0, 0])
+    grad = np.mean(online / (1 + np.exp(-score[:, None])), axis=0) - expert / (1 + np.e)
+    reward = np.logaddexp(0, score - online @ grad)
+    if continuous:
+        assert metrics["policy"] == pytest.approx(-reward.item())
+    else:
+        first, last = reward + 0.1 * np.log(4)
+        assert 0 < metrics["kl"] <= 0.01
+        assert metrics["value"] == pytest.approx(((first + 0.5 * last) ** 2 + last**2) / 2)
+        assert p.eval()(rows[1:2]).act.item() == rows.act[1]
     assert buf[1].rew == rows.rew[1]

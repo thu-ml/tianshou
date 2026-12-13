@@ -45,11 +45,18 @@ if __name__ == "__main__":
         cartpole,
         DiscreteBCQPolicy(MLP(4, 2), MLP(4, 2)),
         DiscreteCQLPolicy(MLP(4, 2 * 32), num_quantiles=32, min_q_weight=1.0),
-        DiscreteCRRPolicy(MLP(4, 2), [MLP(4, 2), MLP(4, 2)]),
+        DiscreteCRRPolicy(MLP(4, 2), [MLP(4, 2 * 21)], num_atoms=21, v_min=0, v_max=100),
     )
     train(
         pendulum,
         BCQPolicy(3, 1, phi=0.05, num_sampled_action=10),
         CQLPolicy(MLP(3, 2), critics(), cql_weight=1.0),
-        TD3BCPolicy(MLP(3, 1), critics(), alpha=2.5),
     )
+
+    # TD3+BC Eq. (4). Keep these same per-coordinate statistics for evaluation.
+    rows = pendulum.read(np.arange(len(pendulum)))
+    mean, scale = rows.obs.mean(0), rows.obs.std(0) + 1e-3
+    rows.obs, rows.obs_next = (rows.obs - mean) / scale, (rows.obs_next - mean) / scale
+    normalized = ReplayBuffer(len(rows))
+    normalized.add(rows, env_id=rows.info["env_id"])
+    train(normalized, TD3BCPolicy(MLP(3, 1), critics(), alpha=2.5))

@@ -152,7 +152,7 @@ class NStepPolicy(BasePolicy):
         last = links[k - 1, np.arange(len(ids))]
         tail = buffer.read(last, ("obs_next", "info_next"))
         extra = None
-        if "history_len" in batch and self.n_step > 1:
+        if self.n_step > 1:
             extra = np.where(np.arange(1, self.n_step) < k[:, None], links[1:].T, -1)
         d, y, valid_actions = self._bootstrap_inputs(batch, buffer, ids, tail, discount, extra)
         rewards, loss = path.rew, None
@@ -165,7 +165,20 @@ class NStepPolicy(BasePolicy):
                 rewards, loss = self.icm(path)
         total = np.bincount(col, self.gamma**t * rewards, minlength=len(ids))
         reward = torch.as_tensor(total, dtype=torch.float32, device=d.device)
+        if extra is not None:
+            self._add_intermediate_rewards(reward, batch, buffer, ids, extra, preview)
         return NStepReturn(reward, d, y, valid_actions), loss
+
+    def _add_intermediate_rewards(
+        self,
+        reward: Tensor,
+        batch: Columns,
+        buffer: ReplayBuffer,
+        ids: Array,
+        extra: Array,
+        preview: bool,
+    ) -> None:
+        """Only soft Bellman targets include entropy between the first and final states."""
 
     def _bootstrap_inputs(
         self,

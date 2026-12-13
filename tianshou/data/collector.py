@@ -188,7 +188,8 @@ class Collector:
             low, high = self.bounds
             action = np.clip(low + (action + 1) * (high - low) / 2, low, high)
         if self.layout is not None:
-            action = {"players": {"env_id": self.frame["info"]["env_id"][slots], "action": action}}
+            players = self.frame["info"]["players"]["env_id"][slots]
+            action = {"players": {"env_id": players, "action": action}}
         self.env.send(action, ids)
         self.ready[ids] = False
 
@@ -222,7 +223,8 @@ class Collector:
             self._quota_start = (self._quota_start + extra) % n
         stats = CollectStats()
         if self.ready.any():
-            self._send(np.flatnonzero(self.ready).astype(np.int32), random)
+            ids = np.flatnonzero(self.ready).astype(self.frame["info"]["env_id"].dtype)
+            self._send(ids, random)
         while True:
             ids = self._receive(stats, overwrite, remaining)
             if stats.n_collected_steps >= (n_step or np.inf) or stats.n_collected_episodes >= (

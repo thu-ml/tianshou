@@ -77,3 +77,14 @@ def test_atari_pixel_scale_and_noisy_dueling():
     torch.testing.assert_close(q[:, 0] - q[:, 1], adv[:, 0] - adv[:, 1])
     p.train()
     assert not torch.equal(target(scores)[0], target(scores)[0])
+
+
+def test_factorized_noise_shares_output_noise_with_bias():
+    layer = NoisyLinear(4, 2)
+    x = torch.eye(4)
+    mean = layer.eval()(x)
+    rng = torch.Generator().manual_seed(7)
+    z = torch.randn(6, generator=rng)
+    u, v = (z.sign() * z.abs().sqrt()).split([4, 2])
+    torch.manual_seed(7)
+    torch.testing.assert_close(layer.train()(x) - mean, (u[:, None] + 1) * v / 4)

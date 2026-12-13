@@ -43,7 +43,10 @@ def soft_update(target: nn.Module, source: nn.Module, tau: float) -> None:
     if tau == 0:
         return
     for t, p in zip(target.parameters(), source.parameters(), strict=True):
-        t.lerp_(p, tau)
+        if tau == 1:
+            t.copy_(p)
+        else:
+            t.lerp_(p, tau)
     for t, p in zip(target.buffers(), source.buffers(), strict=True):
         t.copy_(p)
 
@@ -57,6 +60,17 @@ def weighted(errors: Tensor, weight: Array | Tensor | None) -> Tensor:
 def tanh_log_det(raw: Tensor, action: Tensor) -> Tensor:
     """Log Jacobian before tanh rounds a bounded action to an endpoint."""
     return torch.distributions.TanhTransform().log_abs_det_jacobian(raw, action).sum(-1)
+
+
+def normal(params: Tensor) -> torch.distributions.Normal:
+    mu, log_std = params.chunk(2, -1)
+    return torch.distributions.Normal(mu, log_std.clamp(-5, 2).exp())
+
+
+def tanh_entropy(dist: torch.distributions.Distribution) -> Tensor:
+    """H(tanh U) = H(U) + E[log |da/du|], with a fresh differentiable draw."""
+    u = dist.rsample()
+    return dist.entropy() + tanh_log_det(u, u.tanh())
 
 
 def bootstrap_obs(obs: Obs, suppressed: Array) -> Obs:
@@ -209,8 +223,8 @@ class BasePolicy(nn.Module):
         device = self.device
         current = features(batch["obs"], device) if tail is None else tail
         state = batch.get("state")
-        length = batch.get("history_len")
-        if length is None or (length == 1 and tail is None):
+        length = batch.get("history_len", 1)
+        if length == 1 and tail is None:
             return current, as_state(state, device)
 
         @cache

@@ -74,12 +74,12 @@ def test_priority_feedback_and_sampling():
     buf = ReplayBuffer(len(rows), alpha=1)
     buf.add(rows)  # Keep env_id as metadata. These rows need not be consecutive.
     assert buf[:].end.all()
-    buf.update_weight(np.array([0, 1, 0]), torch.tensor([5, -2, 3]))
+    buf.update_weight(np.array([0, 1, 0]), torch.tensor([-128, -2, 3], dtype=torch.int8))
     buf.set_beta(1)
     assert not hasattr(buf[:], "weight")  # Only random draws carry importance weights.
     np.random.seed(2)
     draws, ids = buf.sample(4096)
-    mass = np.array([5, 2, 1])
+    mass = np.array([128, 2, 1])
     freq = np.bincount(ids) / len(draws)
     np.testing.assert_allclose(freq, mass / mass.sum(), atol=0.03)
     np.testing.assert_allclose(draws.weight, 1 / mass[ids], rtol=1e-5)

@@ -47,8 +47,9 @@ class NoisyLinear(nn.Linear):
         super().__init__(in_features, out_features)
         if not 0 <= noisy_std < math.inf:
             raise ValueError("invalid noise scale")
-        self.ws = nn.Parameter(torch.full_like(self.weight, noisy_std / in_features**0.5))
-        self.bs = nn.Parameter(torch.full_like(self.bias, noisy_std / out_features**0.5))
+        scale = noisy_std / in_features**0.5
+        self.ws = nn.Parameter(torch.full_like(self.weight, scale))
+        self.bs = nn.Parameter(torch.full_like(self.bias, scale))
 
     def noise(self, n: int) -> Tensor:
         x = self.weight.new_empty(n).normal_()
@@ -80,20 +81,33 @@ class Dueling(nn.Module):
 
 
 class QuantileHead(nn.Module):
+    frequencies: Tensor
+
     def __init__(
-        self, encoder: nn.Module, dim: int, actions: int, num_fractions: int | None = None
+        self,
+        encoder: nn.Module,
+        dim: int,
+        actions: int,
+        num_fractions: int | None = None,
+        *,
+        num_cosines: int = 64,
     ) -> None:
         super().__init__()
         self.encoder = encoder
-        self.embedding = nn.Sequential(nn.Linear(32, dim), nn.ReLU())
+        if type(num_cosines) is not int or num_cosines < 1:
+            raise ValueError("num_cosines must be a positive integer")
+        self.embedding = nn.Sequential(nn.Linear(num_cosines, dim), nn.ReLU())
+        self.register_buffer("frequencies", torch.arange(num_cosines) * torch.pi, persistent=False)
         self.head = nn.Linear(dim, actions)
         if num_fractions is not None:
             if type(num_fractions) is not int or num_fractions < 1:
                 raise ValueError("num_fractions must be a positive integer")
             self.proposal = nn.Linear(dim, num_fractions)
+            nn.init.zeros_(self.proposal.weight)
+            nn.init.zeros_(self.proposal.bias)
 
     def forward(self, h: Tensor, tau: Tensor) -> Tensor:
-        cos = (torch.pi * torch.arange(1, 33, device=tau.device) * tau[..., None]).cos()
+        cos = (self.frequencies * tau[..., None]).cos()
         return self.head(self.embedding(cos) * h[:, None]).transpose(1, 2)
 
 
@@ -128,7 +142,7 @@ class IntrinsicCuriosityModule(nn.Module):
         a = discrete_action(torch.as_tensor(batch["act"], device=device))
         logits = self.inverse(torch.cat([x, y], -1))
         pred = self.predictor(torch.cat([x, F.one_hot(a, self.action_dim).float()], -1))
-        intrinsic = (pred - y.detach()).square().mean(-1)
+        intrinsic = (pred - y).square().sum(-1) / 2
         rewards = batch["rew"] + self.reward_scale * intrinsic.detach().cpu().numpy()
         w = self.forward_loss_weight
         return rewards, (1 - w) * F.cross_entropy(logits, a) + w * intrinsic.mean()

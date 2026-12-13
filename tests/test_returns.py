@@ -61,7 +61,7 @@ def test_her_stops_intrinsic_rewards_without_changing_samples():
         return hit.astype(float), hit.astype(np.int64)
 
     encoder = nn.Linear(5, 1)
-    icm = IntrinsicCuriosityModule(GoalNet(encoder), 1, 4, reward_scale=0.25)
+    icm = IntrinsicCuriosityModule(GoalNet(encoder), 1, 4, reward_scale=0.5)
     model = Recurrent(nn.GRU(5, 4), nn.Linear(4, 4))
     with torch.no_grad():
         for param in (*icm.parameters(), *model.head.parameters()):
@@ -69,12 +69,14 @@ def test_her_stops_intrinsic_rewards_without_changing_samples():
         encoder.weight[0, -1] = 2
     pytest.raises(ValueError, DQNPolicy, model, her=reward, her_ratio=1.5)
     p = DQNPolicy(GoalNet(model), her=reward, her_ratio=1, icm=icm, estimation_step=3)
-    # Bonus = 0.25 * (2 * new goal)^2. Q starts at zero and the reward is 1.
+    # Bonus = scale / 2 * (2 * new goal)^2. Only the next feature gives an encoder gradient.
     target, _ = p.compute_nstep_return(batch, buf, ids)
     assert target.reward.tolist() == [2, 2, 5, 5, 5]
     assert p.learn(batch, buffer=buf, indices=ids)["loss"] == pytest.approx(
         (2 * 2**2 + 3 * 5**2) / 5
     )
+    assert encoder.weight.grad is not None
+    assert encoder.weight.grad[0, -1].item() == pytest.approx(0.2 * 2 * (2 + 3 * 4) / 5)
     for data in (batch, buf[:]):
         np.testing.assert_array_equal(data.rew, rows.rew)
         assert not data.obs["desired_goal"].any() and not data.obs_next["desired_goal"].any()
@@ -83,7 +85,7 @@ def test_her_stops_intrinsic_rewards_without_changing_samples():
 def test_inspecting_two_step_return_does_not_train_icm():
     buf = replay(lake()[:2])
     batch, ids = buf.sample()
-    icm = IntrinsicCuriosityModule(nn.BatchNorm1d(4), 4, 4, reward_scale=1)
+    icm = IntrinsicCuriosityModule(nn.BatchNorm1d(4), 4, 4, reward_scale=0.5)
     with torch.no_grad():
         for param in icm.parameters():
             param.zero_()

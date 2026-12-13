@@ -10,7 +10,7 @@ import torch
 
 from tianshou.data import Batch, Collector, ReplayBuffer
 from tianshou.env import SubprocVectorEnv
-from tianshou.policy import BasePolicy, GAILPolicy, ImitationPolicy
+from tianshou.policy import BasePolicy, GAILPolicy, ImitationPolicy, TRPOPolicy
 from tianshou.trainer import OfflineTrainer, OnpolicyTrainer
 from tianshou.utils.net import MLP
 
@@ -39,7 +39,8 @@ if __name__ == "__main__":
     print("BC from replay", OfflineTrainer(bc, expert, batch_size=32).run(10))
 
     # GAIL compares fresh rollouts with the fixed expert data.
-    policy = GAILPolicy(MLP(4, 2), MLP(4, 1), expert, MLP(4, 1, cond=2), actions=2)
+    trpo = TRPOPolicy(MLP(4, 2), MLP(4, 1))
+    policy = GAILPolicy(trpo, expert, MLP(4, 1, cond=2), actions=2)
     with closing(SubprocVectorEnv([partial(gym.make, "CartPole-v1")] * 4, seed=17)) as env:
         collector = Collector(policy, env, ReplayBuffer(256))
         print("GAIL", OnpolicyTrainer(collector, step_per_collect=128).run(2))

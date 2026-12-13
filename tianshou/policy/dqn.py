@@ -1,12 +1,13 @@
 """Discrete Q-learning with scalar, categorical and quantile targets."""
 
 import math
+from functools import partial
 from typing import NotRequired, Unpack, cast
 
 import torch
 from torch import Tensor, nn
 from torch.nn import functional as F
-from torch.optim import Adam
+from torch.optim import Adam, RMSprop
 from typing_extensions import TypedDict
 
 from .._types import Columns, Input, OptimizerFactory, State
@@ -99,15 +100,20 @@ class DQNPolicy(NStepPolicy):
             return F.smooth_l1_loss(error, torch.zeros_like(error), reduction="none")
         return error.square()
 
-    def optimize_batch(
+    def _fit(
         self, batch: Columns, x: Input, returns: NStepReturn
     ) -> tuple[dict[str, float], Tensor]:
         loss, error = self.objective(x, batch["act"].long(), returns, mask(batch.get("info", {})))
-        value = optimize(self.optim, weighted(loss, batch.get("weight")))
+        return {"loss": optimize(self.optim, weighted(loss, batch.get("weight")))}, error
+
+    def optimize_batch(
+        self, batch: Columns, x: Input, returns: NStepReturn
+    ) -> tuple[dict[str, float], Tensor]:
+        result = self._fit(batch, x, returns)
         self.updates += 1
         if self.target_update_freq and self.updates % self.target_update_freq == 0:
             soft_update(self.model_old, self.model, self.tau)
-        return {"loss": value}, error
+        return result
 
 
 class _QFields(NStepFields, total=False):
@@ -154,7 +160,39 @@ class BranchingDQNPolicy(DQNPolicy):
             )
             target = bootstrap(returns.reward, returns.discount, self._values(z, action).mean(-1))
         error = self._values(_forward(self.model, x)[0], a) - target[:, None]
-        return error.square().mean(-1), error.abs().mean(-1)
+        return error.square().mean(-1), error.abs().sum(-1)
+
+
+def _support(num_atoms: int, low: float, high: float, device: torch.device) -> Tensor:
+    if type(num_atoms) is not int or num_atoms < 2:
+        raise ValueError("num_atoms must be an integer of at least two")
+    if not -math.inf < low < high < math.inf:
+        raise ValueError("expected finite v_min < v_max")
+    z = torch.linspace(low, high, num_atoms, device=device)
+    if not torch.isfinite(z).all() or not (z[1:] > z[:-1]).all():
+        raise ValueError("support atoms must be finite and distinct at the chosen precision")
+    return z
+
+
+def _categorical_loss(
+    z: Tensor, logits: Tensor, prob: Tensor, returns: NStepReturn
+) -> tuple[Tensor, Tensor]:
+    r, d = returns.reward, returns.discount
+    prob = torch.where(d[:, None] == 0, 1 / len(z), prob)
+    ret = (r[:, None] + d[:, None] * z).clamp(z[0], z[-1])
+    hi = torch.searchsorted(z, ret).clamp_(1, len(z) - 1)
+    lo = hi - 1
+    right = (ret - z[lo]) / (z[hi] - z[lo])
+    mass = torch.zeros_like(prob)
+    mass.scatter_add_(1, lo, prob * (1 - right))
+    mass.scatter_add_(1, hi, prob * right)
+    logp = logits.log_softmax(-1)
+    ce = -(mass * logp.masked_fill(mass == 0, 0)).sum(-1)
+    # Sum m log(m/p) + p - m. This avoids subtracting two entropies near equality.
+    m = mass.clamp_min(torch.finfo(mass.dtype).tiny)
+    diff = logp.detach() - m.log()
+    kl = torch.where(mass > 0, m * (diff.expm1() - diff), logp.detach().exp())
+    return ce, kl.sum(-1).clamp_min(0)
 
 
 class C51Policy(DQNPolicy):
@@ -169,15 +207,8 @@ class C51Policy(DQNPolicy):
         v_max: float = 10.0,
         **opts: Unpack[_DQNArgs],
     ) -> None:
-        if type(num_atoms) is not int or num_atoms < 2:
-            raise ValueError("num_atoms must be an integer of at least two")
-        if not -math.inf < v_min < v_max < math.inf:
-            raise ValueError("expected finite v_min < v_max")
         super().__init__(model, **opts)
-        support = torch.linspace(v_min, v_max, num_atoms, device=self.device)
-        if not (support[1:] > support[:-1]).all():
-            raise ValueError("support atoms must be distinct at the chosen precision")
-        self.register_buffer("support", support)
+        self.register_buffer("support", _support(num_atoms, v_min, v_max, self.device))
 
     def logits(self, net: nn.Module, x: Input, state: State = None) -> tuple[Tensor, State]:
         z, state = _forward(net, x, state)
@@ -200,18 +231,8 @@ class C51Policy(DQNPolicy):
             else:
                 dist = logits.softmax(-1)
                 prob = index(dist, masked(dist @ self.support, valid).argmax(-1))
-            r, d = returns.reward, returns.discount
-            z = self.support
-            prob = torch.where(d[:, None] == 0, 1 / len(z), prob)
-            ret = (r[:, None] + d[:, None] * z).clamp(z[0], z[-1])
-            pos = (ret - z[0]) * (len(z) - 1) / (z[-1] - z[0])
-            lo = pos.floor().long().clamp(0, len(z) - 1)
-            hi = (lo + 1).clamp(max=len(z) - 1)
-            mass = torch.zeros_like(prob)
-            mass.scatter_add_(1, lo, prob * (1 - (pos - lo)))
-            mass.scatter_add_(1, hi, prob * (pos - lo))
-        ce = -(mass * index(self.logits(self.model, x)[0], a).log_softmax(-1)).sum(-1)
-        return ce, ce
+        chosen = index(self.logits(self.model, x)[0], a)
+        return _categorical_loss(self.support, chosen, prob, returns)
 
 
 class Quantiles(TypedDict):
@@ -233,19 +254,25 @@ class _QuantilePolicy(DQNPolicy):
         out, state = self.distribution(net, obs, state)
         return masked((out["q"] * out["mass"]).sum(-1), valid), state
 
+    def _target_quantiles(self, y: Input, valid: Tensor | None, tau: Tensor) -> Tensor:
+        old, _ = self.distribution(self.model_old, y)
+        if self.is_double:
+            action = self.greedy(y, valid)
+        else:
+            action = masked((old["q"] * old["mass"]).sum(-1), valid).argmax(-1)
+        return index(old["q"], action)
+
+    def _prediction_and_target(self, x: Input, returns: NStepReturn) -> tuple[Quantiles, Tensor]:
+        out, _ = self.distribution(self.model, x)
+        with torch.no_grad():
+            v = self._target_quantiles(returns.obs_next, returns.mask_next, out["tau"])
+            target = bootstrap(returns.reward[:, None], returns.discount[:, None], v)
+        return out, target
+
     def objective(
         self, x: Input, a: Tensor, returns: NStepReturn, current: Tensor | None = None
     ) -> tuple[Tensor, Tensor]:
-        y, valid = returns.obs_next, returns.mask_next
-        with torch.no_grad():
-            old, _ = self.distribution(self.model_old, y)
-            if self.is_double:
-                action = self.greedy(y, valid)
-            else:
-                action = masked((old["q"] * old["mass"]).sum(-1), valid).argmax(-1)
-            v = index(old["q"], action)
-            target = bootstrap(returns.reward[:, None], returns.discount[:, None], v)
-        out, _ = self.distribution(self.model, x)
+        out, target = self._prediction_and_target(x, returns)
         return self.quantile_loss(out, a, target, current)
 
     def quantile_loss(
@@ -256,9 +283,10 @@ class _QuantilePolicy(DQNPolicy):
         huber = F.smooth_l1_loss(diff, torch.zeros_like(diff), reduction="none")
         quantile = (out["tau"][:, :, None] - (diff.detach() < 0).float()).abs()
         loss = (huber * quantile).mean(-1).sum(-1)
+        priority = loss.detach()
         if "loss" in out:
             loss = loss + index(out["loss"], a)
-        return loss, diff.detach().abs().mean((1, 2))
+        return loss, priority
 
 
 class QRDQNPolicy(_QuantilePolicy):
@@ -278,6 +306,12 @@ class QRDQNPolicy(_QuantilePolicy):
 
 
 class IQNPolicy(QRDQNPolicy):
+    def _target_quantiles(self, y: Input, valid: Tensor | None, tau: Tensor) -> Tensor:
+        action = self.greedy(y, valid)
+        # IQN Algorithm 1 samples fresh fractions after selecting the action.
+        old, _ = self.distribution(self.model_old, y)
+        return index(old["q"], action)
+
     def distribution(
         self, net: nn.Module, x: Input, state: State = None
     ) -> tuple[Quantiles, State]:
@@ -288,10 +322,38 @@ class IQNPolicy(QRDQNPolicy):
 
 
 class FQFPolicy(_QuantilePolicy):
-    def __init__(self, model: nn.Module, **opts: Unpack[_DQNArgs]) -> None:
-        if not callable(getattr(model, "proposal", None)):
+    def __init__(
+        self,
+        model: nn.Module,
+        *,
+        fraction_optim: OptimizerFactory | None = None,
+        **opts: Unpack[_DQNArgs],
+    ) -> None:
+        proposal = getattr(model, "proposal", None)
+        if not isinstance(proposal, nn.Module):
             raise ValueError("FQF needs a fraction proposal. Set num_fractions on QuantileHead.")
+        fractions = set(proposal.parameters())
+        optim = opts.get("optim", partial(Adam, lr=5e-5, eps=3.125e-4))
+        opts["optim"] = lambda params: optim(p for p in params if p not in fractions)
         super().__init__(model, **opts)
+        if fraction_optim is None:
+            fraction_optim = partial(RMSprop, lr=2.5e-9, alpha=0.95, eps=1e-5, centered=True)
+        self.fraction_optim = fraction_optim(proposal.parameters())
+
+    def _fit(
+        self, batch: Columns, x: Input, returns: NStepReturn
+    ) -> tuple[dict[str, float], Tensor]:
+        self.fraction_optim.zero_grad()
+        result = super()._fit(batch, x, returns)
+        self.fraction_optim.step()
+        return result
+
+    def _target_quantiles(self, y: Input, valid: Tensor | None, tau: Tensor) -> Tensor:
+        action = self.greedy(y, valid)
+        net = cast(QuantileHead, self.model_old)
+        h, _ = _forward(net.encoder, y)
+        # FQF Algorithm 1 reuses the current midpoints for the regression target.
+        return index(net(h, tau), action)
 
     def distribution(
         self, net: nn.Module, x: Input, state: State = None
@@ -307,5 +369,6 @@ class FQFPolicy(_QuantilePolicy):
             interior = edges[:, :-1]
             with torch.no_grad():
                 grad = 2 * net(h, interior) - q[:, :, :-1] - q[:, :, 1:]
-            out["loss"] = (interior[:, None] * grad).sum(-1)
+            # Inject the prescribed derivative without adding an arbitrary value to L.
+            out["loss"] = ((interior - interior.detach())[:, None] * grad).sum(-1)
         return out, state
