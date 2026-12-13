@@ -1,6 +1,6 @@
 # Tianshou core specification
 
-[中文 · 核心行为规范](../zh/README.md) · [Runnable examples](../../examples/README.md)
+[中文 · 核心行为规范](../zh/README.md) · [Tutorials](../../docs/tutorials/cartpole.md) · [Runnable examples](../../examples/README.md)
 
 The [45 use cases](requirements.md#use-cases) describe what users need. The [requirements](requirements.md#requirements) link those goals to the interfaces below and to the [algorithm checks](algorithms.md).
 
@@ -242,6 +242,8 @@ A replay file can include numerical arrays, strings and structured records. Pyth
 - Across the full `tianshou` package, require **at least 95% line coverage and 95% branch coverage separately** from these CPU tests. Report both by module and in total, plus elapsed time. Include unexecuted modules. Use the default coverage.py exclusions. Examples, benchmarks and end-to-end runs do not contribute. Investigate missed behavior before adding tests.
 
 The [plan](../../PLAN.md#cpu-tests) has commands for the offline subset, the environment checks and the full coverage run.
+
+After changes to the public API or tutorials, [build the documentation and run its examples](../../PLAN.md#build-the-documentation). Check signatures, internal references and the results of executable examples separately from CPU coverage.
 
 ### CartPole DQN convergence
 

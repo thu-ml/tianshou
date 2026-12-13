@@ -2,7 +2,7 @@
 
 [English specification](spec/en/README.md) · [中文规范](spec/zh/README.md) · [45 use cases](spec/en/requirements.md) · [45 个用例](spec/zh/requirements.md) · [Algorithm checks](spec/en/algorithms.md) · [算法验收](spec/zh/algorithms.md) · [Runnable examples](examples/README.md) · [Sources and derivations · 依据与推导](spec/references.md)
 
-The first milestone is a small training library that can be read from the manual loop down. The behavior specification defines the acceptance criteria. This branch starts a new source tree and API. Packaging, the previous test suite, CI and published documentation are outside this change.
+The first milestone is a small training library that can be read from the manual loop down. The behavior specification defines the acceptance criteria. This branch starts a new source tree and API. Packaging, the previous test suite, CI and hosting the documentation are outside this change.
 
 Import classes from their Tianshou submodules, as in 0.4.x. With `import tianshou as ts`, use `ts.data.ReplayBuffer` and `ts.policy.DQNPolicy`. Use `policy.update(64, buffer)` for a fresh sample. For a manual update, use `batch, ids = buffer.sample(64)` and `policy.learn(batch, buffer=buffer, indices=ids)`.
 
@@ -24,7 +24,7 @@ ruff format --check .
 ty check
 ```
 
-Run the [CartPole example](examples/cartpole.py) to train and evaluate DQN. The three commands check case 24 by changing only the network. The [manual update example](README.md#update-by-hand) shows how to select rows before learning.
+Run the [CartPole example](examples/cartpole.py) to train and evaluate DQN. The three commands check case 24 by changing only the network. The [manual update tutorial](docs/tutorials/replay.md#update-by-hand) shows how to select rows before learning.
 
 ```sh
 python -m examples.cartpole --rounds 2
@@ -37,6 +37,22 @@ Both online trainers use the policy and buffer of their training collector. For 
 To evaluate a new policy version, call `policy.eval()`, create `test = Collector(policy, test_env)` on separate environments and run `test.collect(n_episode=10, exact=True)`. Reuse the collector only for the same version. Before handing an asynchronous pool to a new collector, use `drain=True` on the last collection. Restore training mode afterwards.
 
 A custom PyTorch module implements `y, state = net(obs, state=None)`. Memory tensors, including both LSTM tensors, have a leading batch dimension. For a reset row, zero memory must mean the same as `None`. The [Pong example](examples/atari.py) uses the Atari encoder with and without a GRU.
+
+## Build the documentation
+
+The [tutorials](docs/tutorials/cartpole.md), [中文入门](docs/tutorials/zh.md), Python API and both versions of the specification share one site. Build it from the repository root with the core dependencies and pip 25.1 or later. EnvPool is optional for building and testing the docs.
+
+```sh
+python -m pip install --group docs
+out=$(mktemp -d)
+python -m sphinx -W -c docs -b html . "$out/html"
+python -m sphinx -W -c docs -b doctest . "$out/doctest"
+echo "$out/html/docs/index.html"
+```
+
+Open the printed file in a browser. Use Google-style docstrings for public interfaces. Describe shapes, units, side effects and special values. Prefer type annotations and signature defaults to repeating them in prose. Document constructor arguments on the class. Ruff checks docstrings and formats their Python examples. Sphinx checks each documented constructor's argument list against its signature and links forwarded keywords to their definitions. Both builds fail on warnings, including unresolved internal references.
+
+Use executable doctests for small calculations. Include longer examples directly from the scripts or tests with `literalinclude`. Run the relevant script or convergence test separately when the recipe changes.
 
 ## CPU tests
 
@@ -80,7 +96,7 @@ OMP_NUM_THREADS=1 python -m pytest -qs -m convergence tests/test_envpool.py
 
 Use one Linux CPU job on pull requests and pushes to `master`. Give it read-only access to the repository and cancel superseded runs for the same pull request. Start with Python 3.12, CPU PyTorch and the dependencies above. Set `OMP_NUM_THREADS=1`.
 
-Run Ruff, ty and the [CPU tests](#cpu-tests) first. Enforce at least 95% for lines and branches separately. Then run `python -m pytest -qs -m convergence tests` without coverage. Require all three seeds for discrete DQN and all three for continuous PPO to pass. Report each score and fail the run if an environment is unavailable.
+Run Ruff, ty, the [documentation checks](#build-the-documentation) and the [CPU tests](#cpu-tests) first. Enforce at least 95% for lines and branches separately. Then run `python -m pytest -qs -m convergence tests` without coverage. Require all three seeds for discrete DQN and all three for continuous PPO to pass. Report each score and fail the run if an environment is unavailable.
 
 ## Implementation milestones
 

@@ -26,6 +26,32 @@ from .returns import NStepArgs, NStepFields, NStepPolicy, NStepReturn, bootstrap
 
 
 class DQNPolicy(NStepPolicy):
+    """Learn scalar action values with optional Double DQN targets.
+
+    Args:
+        model: Network returning Q-values of shape ``[batch, actions]``
+            and optional memory.
+        discount_factor: Discount per environment step.
+        is_double: Select the bootstrap action with the online network.
+        eps: Probability of a random legal action in training mode.
+        tau: Fraction of online parameters copied into the target per update.
+            When both target options are omitted, use 0.05.
+        target_update_freq: Hard-copy interval in updates. Zero uses the
+            online network directly. Mutually exclusive with ``tau``.
+        clip_loss_grad: Use Huber loss with unit threshold in place of squared TD error.
+        optim: Factory called on the model parameters.
+        **opts: N-step, hindsight and curiosity options from ``NStepPolicy``.
+
+    Examples:
+        >>> from tianshou.data import Batch
+        >>> from tianshou.policy import DQNPolicy
+        >>> from tianshou.utils.net import MLP
+        >>> policy = DQNPolicy(MLP(4, 2), estimation_step=3)
+        >>> batch = Batch(obs=[[0, 0, 0, 0]], info={"action_mask": [[False, True]]})
+        >>> policy(batch).act.tolist()
+        [1]
+    """
+
     def __init__(
         self,
         model: nn.Module,
@@ -68,6 +94,7 @@ class DQNPolicy(NStepPolicy):
         return masked(q, valid), state
 
     def act(self, obs: Input, state: State, valid: Tensor | None) -> tuple[Tensor, State]:
+        """Choose a legal action, using epsilon-greedy exploration only in training mode."""
         q, state = self._action_scores(self.model, obs, state, valid)
         greedy = q.argmax(-1)
         if self.training and self.eps:
@@ -77,12 +104,14 @@ class DQNPolicy(NStepPolicy):
         return greedy, state
 
     def greedy(self, y: Input, valid: Tensor | None) -> Tensor:
+        """Choose the bootstrap action using the network selected by ``is_double``."""
         q, _ = self._action_scores(self.model if self.is_double else self.model_old, y, valid=valid)
         return q.argmax(-1)
 
     def objective(
         self, x: Input, a: Tensor, returns: NStepReturn, current: Tensor | None = None
     ) -> tuple[Tensor, Tensor]:
+        """Return the scalar DQN loss and signed TD error for each row."""
         y, valid = returns.obs_next, returns.mask_next
         with torch.no_grad():
             if self.is_double:
@@ -96,6 +125,17 @@ class DQNPolicy(NStepPolicy):
         return self.td_loss(masked(q, current), chosen, error), error
 
     def td_loss(self, q: Tensor, chosen: Tensor, error: Tensor) -> Tensor:
+        """Compute the per-row scalar DQN loss before importance weighting.
+
+        Args:
+            q: All action values with illegal actions masked out.
+            chosen: Value of the recorded action for each row.
+            error: Chosen value minus the detached TD target.
+
+        Returns:
+            A loss vector. Override this method to change the loss while
+            preserving the TD errors used for replay priorities.
+        """
         if self.clip_loss_grad:
             return F.smooth_l1_loss(error, torch.zeros_like(error), reduction="none")
         return error.square()
@@ -109,6 +149,7 @@ class DQNPolicy(NStepPolicy):
     def optimize_batch(
         self, batch: Columns, x: Input, returns: NStepReturn
     ) -> tuple[dict[str, float], Tensor]:
+        """Fit the Q-network and synchronize its target when due."""
         result = self._fit(batch, x, returns)
         self.updates += 1
         if self.target_update_freq and self.updates % self.target_update_freq == 0:
@@ -129,6 +170,15 @@ class _DQNArgs(_QFields, total=False, closed=True):
 
 
 class BranchingDQNPolicy(DQNPolicy):
+    """Choose a discrete action on each of several equal-sized branches.
+
+    Args:
+        model: Network outputting one shared value followed by the flattened
+            advantages for every branch.
+        num_branches: Number of actions in each decision vector.
+        **opts: DQN exploration, target and optimizer options.
+    """
+
     def __init__(self, model: nn.Module, num_branches: int, **opts: Unpack[_DQNArgs]) -> None:
         super().__init__(model, **opts)
         self.num_branches = num_branches
@@ -150,6 +200,7 @@ class BranchingDQNPolicy(DQNPolicy):
     def objective(
         self, x: Input, a: Tensor, returns: NStepReturn, current: Tensor | None = None
     ) -> tuple[Tensor, Tensor]:
+        """Average squared errors across branches and sum absolute errors for priority."""
         y, valid = returns.obs_next, returns.mask_next
         with torch.no_grad():
             z, _ = _forward(self.model_old, y)
@@ -196,6 +247,17 @@ def _categorical_loss(
 
 
 class C51Policy(DQNPolicy):
+    """Learn a categorical return distribution on a fixed support.
+
+    Args:
+        model: Network producing logits for each action and atom, with
+            the atom index varying fastest.
+        num_atoms: Number of equally spaced support points, at least two.
+        v_min: Finite lower endpoint of the support.
+        v_max: Finite upper endpoint. Atoms must stay distinct in the chosen dtype.
+        **opts: DQN exploration, target and optimizer options.
+    """
+
     support: Tensor
 
     def __init__(
@@ -211,6 +273,7 @@ class C51Policy(DQNPolicy):
         self.register_buffer("support", _support(num_atoms, v_min, v_max, self.device))
 
     def logits(self, net: nn.Module, x: Input, state: State = None) -> tuple[Tensor, State]:
+        """Reshape the network output to ``[batch, actions, atoms]`` and return memory."""
         z, state = _forward(net, x, state)
         return z.view(len(z), -1, len(self.support)), state
 
@@ -223,6 +286,7 @@ class C51Policy(DQNPolicy):
     def objective(
         self, x: Input, a: Tensor, returns: NStepReturn, current: Tensor | None = None
     ) -> tuple[Tensor, Tensor]:
+        """Project the target onto the support. Return cross-entropy loss and KL priority."""
         y, valid = returns.obs_next, returns.mask_next
         with torch.no_grad():
             logits, _ = self.logits(self.model_old, y)
@@ -236,6 +300,8 @@ class C51Policy(DQNPolicy):
 
 
 class Quantiles(TypedDict):
+    """Quantile values, fractions and masses, with an optional fraction proposal loss."""
+
     q: Tensor
     tau: Tensor
     mass: float | Tensor
@@ -290,6 +356,15 @@ class _QuantilePolicy(DQNPolicy):
 
 
 class QRDQNPolicy(_QuantilePolicy):
+    """Regress fixed quantiles of each action's return distribution.
+
+    Args:
+        model: Network producing values for each action and quantile, with
+            the quantile index varying fastest.
+        num_quantiles: Number of equal-mass intervals per action.
+        **opts: DQN exploration, target and optimizer options.
+    """
+
     def __init__(self, model: nn.Module, num_quantiles: int = 16, **opts: Unpack[_DQNArgs]) -> None:
         super().__init__(model, **opts)
         if type(num_quantiles) is not int or num_quantiles < 1:
@@ -299,6 +374,7 @@ class QRDQNPolicy(_QuantilePolicy):
     def distribution(
         self, net: nn.Module, x: Input, state: State = None
     ) -> tuple[Quantiles, State]:
+        """Pair the predictions with fixed interval midpoints and uniform mass."""
         raw, state = _forward(net, x, state)
         tau = (torch.arange(self.num_quantiles, device=raw.device) + 0.5) / self.num_quantiles
         q = raw.view(len(raw), -1, self.num_quantiles)
@@ -306,6 +382,14 @@ class QRDQNPolicy(_QuantilePolicy):
 
 
 class IQNPolicy(QRDQNPolicy):
+    """Sample quantile fractions for action selection and regression.
+
+    Args:
+        model: A ``QuantileHead`` with a single-step encoder.
+        num_quantiles: Number of fractions sampled on each network evaluation.
+        **opts: DQN exploration, target and optimizer options.
+    """
+
     def _target_quantiles(self, y: Input, valid: Tensor | None, tau: Tensor) -> Tensor:
         action = self.greedy(y, valid)
         # IQN Algorithm 1 samples fresh fractions after selecting the action.
@@ -315,6 +399,7 @@ class IQNPolicy(QRDQNPolicy):
     def distribution(
         self, net: nn.Module, x: Input, state: State = None
     ) -> tuple[Quantiles, State]:
+        """Draw uniform fractions and evaluate the head at each fraction."""
         net = cast(QuantileHead, net)
         tau = torch.rand(batch_size(x), self.num_quantiles, device=self.device)
         h, state = _forward(net.encoder, x, state)
@@ -322,6 +407,16 @@ class IQNPolicy(QRDQNPolicy):
 
 
 class FQFPolicy(_QuantilePolicy):
+    """Learn both quantile values and the widths of their intervals.
+
+    Args:
+        model: A ``QuantileHead`` with ``num_fractions`` set.
+        fraction_optim: Optimizer factory for the proposal alone. If omitted,
+            use centered RMSprop with learning rate 2.5e-9.
+        **opts: DQN options. Here ``optim`` defaults to Adam with learning
+            rate 5e-5 and epsilon 3.125e-4. It excludes the proposal parameters.
+    """
+
     def __init__(
         self,
         model: nn.Module,
@@ -358,6 +453,7 @@ class FQFPolicy(_QuantilePolicy):
     def distribution(
         self, net: nn.Module, x: Input, state: State = None
     ) -> tuple[Quantiles, State]:
+        """Return values at proposed midpoints and the gradient for interior boundaries."""
         net = cast(QuantileHead, net)
         h, state = _forward(net.encoder, x, state)
         mass = net.proposal(h.detach()).softmax(-1)

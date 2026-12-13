@@ -1,6 +1,6 @@
 # Tianshou 核心行为规范
 
-[English · Core specification](../en/README.md) · [运行示例](../../examples/README.md)
+[English · Core specification](../en/README.md) · [入门教程](../../docs/tutorials/zh.md) · [运行示例](../../examples/README.md)
 
 [45 个用例](requirements.md#用例清单)列出用户要做的事。[功能需求](requirements.md#功能需求)把这些用例对应到下文的接口和[算法验收](algorithms.md)。
 
@@ -242,6 +242,8 @@ n-step TD 从起点起最多取 n 个连续动作，包含首先遇到的边界�
 - 上述 CPU 测试对整个 `tianshou` 包的**行覆盖率和分支覆盖率都要达到 95%**。分别报告每个模块和全库的两项覆盖率，并记录运行时间。未执行的模块也计入分母。沿用 coverage.py 默认的排除规则。示例、性能测试和端到端运行不计入覆盖率。补测试前先确认漏测了什么行为。
 
 单跑离线模块、单跑环境接口和检查完整覆盖率的命令见[计划](../../PLAN.md#cpu-tests)。
+
+改动公开接口或教程后，[构建文档并运行文档示例](../../PLAN.md#build-the-documentation)，核对参数签名、内部引用和示例的运行结果。这些检查单独运行，不计入日常 CPU 测试覆盖率。
 
 ### CartPole DQN 收敛测试
 

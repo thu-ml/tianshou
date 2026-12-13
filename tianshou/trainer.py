@@ -10,6 +10,7 @@ from .policy import BasePolicy
 
 
 def check_collection(collector: Collector, n_step: int | None, n_episode: int | None) -> None:
+    """Require a collection budget and storage for the training data."""
     check_budget(n_step, n_episode)
     if collector.buffer is None:
         raise ValueError("training requires a collector with a buffer")
@@ -17,6 +18,16 @@ def check_collection(collector: Collector, n_step: int | None, n_episode: int | 
 
 @dataclass
 class TrainStats:
+    """Summarize one call to a trainer's ``run`` method.
+
+    Attributes:
+        steps: Environment steps completed during this run.
+        episodes: Episodes scored during this run.
+        updates: Calls to ``policy.update``. A call may take several optimizer steps.
+        samples: Rows sampled by those calls, counting repeated draws.
+        last: Metrics from the most recent update, or an empty mapping.
+    """
+
     steps: int = 0
     episodes: int = 0
     updates: int = 0
@@ -24,10 +35,12 @@ class TrainStats:
     last: Metrics = field(default_factory=dict)
 
     def collected(self, result: CollectStats) -> None:
+        """Add the actual step and episode counts from one collection."""
         self.steps += result.n_collected_steps
         self.episodes += result.n_collected_episodes
 
     def updated(self, size: int, metrics: Metrics) -> None:
+        """Count one update and its input rows, and keep its metrics."""
         self.last = metrics
         self.updates += 1
         self.samples += size
@@ -35,7 +48,15 @@ class TrainStats:
 
 @dataclass
 class OnpolicyTrainer:
-    """Finish the current rollout, update once, then retire its rows."""
+    """Collect and consume one fresh rollout per round.
+
+    Args:
+        train_collector: Collector with an empty buffer large enough for the
+            whole rollout, including outstanding steps.
+        step_per_collect: Minimum environment steps per round.
+        episode_per_collect: Minimum episodes per round. Supply exactly one budget.
+        history_len: Learning window passed to replay, including the current step.
+    """
 
     train_collector: Collector
     step_per_collect: int | None = None
@@ -46,6 +67,12 @@ class OnpolicyTrainer:
         check_collection(self.train_collector, self.step_per_collect, self.episode_per_collect)
 
     def run(self, rounds: int = 1) -> TrainStats:
+        """Drain each rollout, learn from all its rows and reset replay on success.
+
+        Returns:
+            Counts and final metrics for these rounds. The collector keeps its
+            unfinished episodes between rounds.
+        """
         collector = self.train_collector
         buffer = collector.buffer
         assert buffer is not None
@@ -69,7 +96,14 @@ class OnpolicyTrainer:
 
 @dataclass
 class OfflineTrainer:
-    """Perform one update per round on a fixed dataset."""
+    """Train on a fixed dataset without an environment.
+
+    Args:
+        policy: Policy to update.
+        buffer: Replay containing the dataset.
+        batch_size: Rows drawn with replacement per update.
+        history_len: Learning window passed to replay, including the current step.
+    """
 
     policy: BasePolicy
     buffer: ReplayBuffer
@@ -81,6 +115,7 @@ class OfflineTrainer:
             raise ValueError("invalid batch size")
 
     def run(self, rounds: int = 1) -> TrainStats:
+        """Sample and update once per round. Step and episode counts stay zero."""
         stats = TrainStats()
         for _ in range(rounds):
             stats.updated(
@@ -92,7 +127,17 @@ class OfflineTrainer:
 
 @dataclass
 class OffpolicyTrainer:
-    """Accrue updates for completed steps, keeping fractional credit between calls."""
+    """Alternate collection with random updates from persistent replay.
+
+    Args:
+        train_collector: Collector bound to the policy and its replay buffer.
+        batch_size: Rows drawn with replacement per update.
+        step_per_collect: Minimum environment steps per round.
+        episode_per_collect: Minimum episodes per round. Supply exactly one budget.
+        update_per_step: Updates per completed environment step. Fractional
+            credit carries over between rounds and calls to ``run``.
+        history_len: Learning window passed to replay, including the current step.
+    """
 
     train_collector: Collector
     batch_size: int
@@ -109,6 +154,7 @@ class OffpolicyTrainer:
         self._rate = Fraction(str(self.update_per_step))
 
     def run(self, rounds: int = 1) -> TrainStats:
+        """Run the requested collection rounds and return counts and final metrics for this call."""
         collector = self.train_collector
         buffer = collector.buffer
         assert buffer is not None

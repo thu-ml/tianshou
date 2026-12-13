@@ -24,7 +24,28 @@ def _column(value: Any) -> Any:
 
 
 class Batch:
-    """Iterate over rows. Use b.keys() for names, b[0] for a row and b[:1] for a batch."""
+    """Hold aligned columns and optional scalar metadata.
+
+    An integer selects one row and removes the batch axis. Use ``batch[:1]``
+    to keep it. Iteration yields rows, and ``batch.keys()`` yields column names.
+    Use ``batch["name"]`` for names that overlap with methods. Each array
+    has the same number of rows. A scalar such as ``history_len`` applies
+    to the whole batch and survives slicing.
+
+    Args:
+        batch_dict: Columns or a batch to share. Nested dictionaries and tuples
+            preserve their structure. Lists become NumPy arrays.
+        copy: Deep-copy the columns after applying keyword arguments.
+        **fields: Additional or replacement columns.
+
+    Examples:
+        >>> from tianshou.data import Batch
+        >>> b = Batch(obs=[[2, 4], [5, 6]], act=[0, 1])
+        >>> b[0].obs.shape, b[:1].obs.shape
+        ((2,), (1, 2))
+        >>> [int(row.act) for row in b]
+        [0, 1]
+    """
 
     __slots__ = ("_data",)
     _data: Columns
@@ -63,6 +84,7 @@ class Batch:
     __setattr__ = __setitem__
 
     def update(self, batch: "Columns | Batch | None" = None, **fields: Any) -> None:
+        """Add or replace columns in place. Keyword arguments take precedence."""
         if isinstance(batch, Batch):
             self._data.update(batch._data)
         elif batch is not None:
@@ -102,15 +124,19 @@ class Batch:
         return name in self._data
 
     def get(self, name: str, default: Any = None) -> Any:
+        """Return a column or ``default`` if the name is absent."""
         return self._data.get(name, default)
 
     def keys(self) -> KeysView[str]:
+        """Return a view of the column names."""
         return self._data.keys()
 
     def values(self) -> ValuesView[Any]:
+        """Return a view of the columns."""
         return self._data.values()
 
     def items(self) -> ItemsView[str, Any]:
+        """Return a view of the (name, column) pairs."""
         return self._data.items()
 
     def __getstate__(self) -> Columns:
@@ -121,13 +147,14 @@ class Batch:
 
 
 def own[T](x: T) -> T:
+    """Isolate mutable objects when copying into or out of replay."""
     if not hasattr(x, "dtype"):
         return deepcopy(x)
     return deepcopy(x) if getattr(x.dtype, "hasobject", False) else x
 
 
 def take[T](batch: T, ids: Index) -> T:
-    """Index every column, preserving batch-wide metadata such as history length."""
+    """Index a batch or nested columns while keeping scalar metadata such as ``history_len``."""
     if isinstance(batch, Batch):
         return cast(T, batch[ids])
     return cast(T, tree_map(lambda x: own(x[ids]) if getattr(x, "ndim", 0) else x, batch))
@@ -136,6 +163,7 @@ def take[T](batch: T, ids: Index) -> T:
 def put(
     dst: Columns, ids: Array, rows: Columns, size: int, allocate: Callable[..., Array] = np.empty
 ) -> None:
+    """Write aligned rows, allocating storage from the first batch's shapes and dtypes."""
     if not dst:
         columns = tree_map(lambda x: allocate((size, *x.shape[1:]), x.dtype), rows)
         dst.update(cast(Columns, columns))

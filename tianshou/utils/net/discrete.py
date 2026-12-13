@@ -21,8 +21,17 @@ class _AtariEncoder(nn.Sequential):
 
 
 class Atari(nn.Sequential):
+    """Map ``[batch, channels, 84, 84]`` observations to action values.
+
+    Args:
+        actions: Number of output values per observation.
+        channels: Number of input channels across the stacked frames.
+            Byte pixels are divided by 255. Supply floats already scaled.
+    """
+
     @staticmethod
     def encoder(channels: int = 4) -> nn.Sequential:
+        """Build the convolutional encoder alone, with 512 output features per row."""
         return _AtariEncoder(
             nn.Conv2d(channels, 32, 8, 4),
             nn.ReLU(),
@@ -39,10 +48,19 @@ class Atari(nn.Sequential):
         super().__init__(self.encoder(channels), nn.Linear(512, actions))
 
     def forward(self, input: Tensor, state: State = None) -> tuple[Tensor, None]:
+        """Return action values and None for memory."""
         return super().forward(input), None
 
 
 class NoisyLinear(nn.Linear):
+    """Learn the scale of factorized Gaussian noise in a linear layer.
+
+    Args:
+        in_features: Input width.
+        out_features: Output width.
+        noisy_std: Initial noise scale before division by the square root of the input width.
+    """
+
     def __init__(self, in_features: int, out_features: int, noisy_std: float = 0.5) -> None:
         super().__init__(in_features, out_features)
         if not 0 <= noisy_std < math.inf:
@@ -52,10 +70,12 @@ class NoisyLinear(nn.Linear):
         self.bs = nn.Parameter(torch.full_like(self.bias, scale))
 
     def noise(self, n: int) -> Tensor:
+        """Transform independent standard normal draws into noise factors."""
         x = self.weight.new_empty(n).normal_()
         return x.sign() * x.abs().sqrt()
 
     def forward(self, input: Tensor) -> Tensor:
+        """Draw fresh factors per forward pass in training. In evaluation use the mean weights."""
         if not self.training:
             return super().forward(input)
         u, v = self.noise(self.in_features), self.noise(self.out_features)
@@ -63,6 +83,15 @@ class NoisyLinear(nn.Linear):
 
 
 class Dueling(nn.Module):
+    """Combine a state value with action advantages centered across actions.
+
+    Args:
+        dim: Input feature width.
+        actions: Number of actions.
+        num_atoms: Values per action. Use one for scalar Q-learning.
+        layer: Linear layer factory for both branches, such as ``NoisyLinear``.
+    """
+
     def __init__(
         self,
         dim: int,
@@ -76,11 +105,23 @@ class Dueling(nn.Module):
         self.value = layer(dim, num_atoms)
 
     def forward(self, z: Tensor) -> Tensor:
+        """Return flattened action scores with the atom index varying fastest."""
         a = self.advantage(z).view(len(z), -1, self.num_atoms)
         return (self.value(z)[:, None] + a - a.mean(1, keepdim=True)).flatten(1)
 
 
 class QuantileHead(nn.Module):
+    """Evaluate IQN or FQF quantile values at supplied fractions.
+
+    Args:
+        encoder: Single-step network returning a feature vector and memory.
+        dim: Feature width of the encoder.
+        actions: Number of discrete actions.
+        num_fractions: Create a fraction proposal for FQF with this many intervals.
+            Leave unset for IQN.
+        num_cosines: Width of the cosine embedding of each fraction.
+    """
+
     frequencies: Tensor
 
     def __init__(
@@ -107,12 +148,24 @@ class QuantileHead(nn.Module):
             nn.init.zeros_(self.proposal.bias)
 
     def forward(self, h: Tensor, tau: Tensor) -> Tensor:
+        """Map encoded features and fractions to values of shape ``[batch, actions, fractions]``."""
         cos = (self.frequencies * tau[..., None]).cos()
         return self.head(self.embedding(cos) * h[:, None]).transpose(1, 2)
 
 
 class IntrinsicCuriosityModule(nn.Module):
-    """Curiosity for discrete actions. feature_net(obs) returns a [B, feature_dim] tensor."""
+    """Augment discrete-action rewards with next-feature prediction error.
+
+    Args:
+        feature_net: Encoder returning a feature tensor directly from an
+            observation batch. It sees the same numeric structure as the policy.
+        feature_dim: Width of the encoded observations.
+        action_dim: Number of discrete actions.
+        reward_scale: Multiplier of the intrinsic reward.
+        forward_loss_weight: Fraction of the auxiliary loss assigned to forward
+            prediction. The rest trains the inverse action classifier.
+        optim: Optimizer factory for the encoder and prediction networks.
+    """
 
     def __init__(
         self,
@@ -135,7 +188,7 @@ class IntrinsicCuriosityModule(nn.Module):
         self.optim = optim(self.parameters())
 
     def forward(self, batch: Batch | Columns) -> tuple[Array, Tensor]:
-        """Return augmented rewards and a differentiable loss."""
+        """Return augmented NumPy rewards and a differentiable scalar loss without stepping."""
         device = next(self.parameters()).device
         x = self.encoder(features(batch["obs"], device))
         y = self.encoder(features(batch["obs_next"], device))

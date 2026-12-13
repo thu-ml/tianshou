@@ -19,6 +19,17 @@ type GoalReward = Callable[[Batch], tuple[Array, Array]]
 
 
 class NStepReturn(NamedTuple):
+    """Ingredients for a TD target in sampled row order.
+
+    Attributes:
+        reward: One discounted sum per row as a tensor, up to the horizon
+            or a boundary. Includes intermediate entropy for soft backups.
+        discount: Tensor of bootstrap multipliers. Zero at task termination.
+        obs_next: Input for the policy's bootstrap calculation. It may
+            include history, so a network cannot always consume it directly.
+        mask_next: Legal bootstrap actions, if provided by the environment.
+    """
+
     reward: Tensor
     discount: Tensor
     obs_next: Input
@@ -39,6 +50,7 @@ def relabel(
     evaluate: GoalReward,
     ratio: float,
 ) -> None:
+    """Pick one future goal per selected row and re-evaluate its path on a copy."""
     # Reservoir sampling gives one future per origin without padding episodes.
     future = ids.copy()
     cursor = buffer.next(ids)
@@ -63,16 +75,34 @@ def relabel(
 
 # Subclasses forward these keywords. Only the constructor below supplies defaults.
 class NStepFields(TypedDict, total=False):
+    """Shared return options for temporal-difference policies."""
+
     estimation_step: int
     her: GoalReward | None
     her_ratio: float
     icm: IntrinsicCuriosityModule | None
 
 
-class NStepArgs(NStepFields, closed=True): ...
+class NStepArgs(NStepFields, closed=True):
+    """Return options a policy can forward without specifying any other keywords."""
 
 
 class NStepPolicy(BasePolicy):
+    """Build n-step targets and update replay priorities for temporal-difference policies.
+
+    To implement a new TD policy, supply ``act`` and ``optimize_batch``.
+
+    Args:
+        gamma: Discount per step. DQN exposes this as ``discount_factor``.
+        estimation_step: Maximum rewards to accumulate. Stop early at a
+            trajectory boundary. Truncation still allows bootstrapping.
+        her: Optional hindsight callback. Given transitions with substituted
+            goals, return reward and termination vectors. Keep task failures
+            independent of the goal. Terminations may be booleans or 0/1.
+        her_ratio: Probability of relabeling a sampled row with a future goal.
+        icm: Optional curiosity module for a single discrete action.
+    """
+
     def __init__(
         self,
         *,
@@ -105,6 +135,7 @@ class NStepPolicy(BasePolicy):
         return target
 
     def train(self, mode: bool = True) -> Self:
+        """Keep target networks in evaluation mode except for training-time NoisyLinear noise."""
         super().train(mode)
         if mode:
             for target in self._targets:
@@ -115,7 +146,17 @@ class NStepPolicy(BasePolicy):
     def compute_nstep_return(
         self, batch: Batch | Columns, buffer: ReplayBuffer, indices: Array
     ) -> tuple[NStepReturn, dict[str, float]]:
-        """Inspect the returns for these slots without changing the sample or fitting ICM."""
+        """Inspect targets without fitting the policy or altering the sampled rows.
+
+        Args:
+            batch: Sampled transitions, in the same order as the indices.
+            buffer: Replay containing the trajectories.
+            indices: One replay slot per sampled row.
+
+        Returns:
+            The return components and any curiosity loss. Relabeling and
+            stochastic policies can consume random draws during this preview.
+        """
         ids = buffer._check_indices(indices, len(batch["act"]))
         target, loss = self._nstep(dict(batch), buffer, ids, preview=True)
         return target, {} if loss is None else {"icm": loss.item()}
@@ -207,11 +248,18 @@ class NStepPolicy(BasePolicy):
     def optimize_batch(
         self, batch: Columns, x: Input, returns: NStepReturn
     ) -> tuple[dict[str, float], Tensor]:
+        """Implement the TD update and return metrics and one unweighted priority per row."""
         raise NotImplementedError
 
     def learn(
         self, batch: Batch | Columns, *, buffer: ReplayBuffer, indices: Array
     ) -> dict[str, float]:
+        """Fit one batch and send priority updates to the sampled slots.
+
+        Read the current observations and actions from ``batch``. Read rewards,
+        termination flags and successors from ``buffer`` starting at ``indices``.
+        Goal relabeling and curiosity change the learning targets only.
+        """
         ids = buffer._check_indices(indices, len(batch["act"]))
         if not len(ids):
             raise ValueError("cannot learn from an empty batch")

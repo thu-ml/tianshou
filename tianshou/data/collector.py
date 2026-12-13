@@ -29,6 +29,7 @@ if TYPE_CHECKING:
 
 
 def receive(env: _Env) -> tuple[Array, Array, Columns, Columns]:
+    """Align a received batch by environment and, for simultaneous players, by player ID."""
     obs, rew, term, trunc, info = env.recv()
     ids = info["env_id"]
     if len(np.unique(ids)) != len(ids) or (ids < 0).any() or (ids >= len(env)).any():
@@ -63,6 +64,7 @@ def receive(env: _Env) -> tuple[Array, Array, Columns, Columns]:
 
 
 def check_budget(n_step: int | None, n_episode: int | None) -> None:
+    """Require exactly one positive step or episode count."""
     budget = n_step if n_episode is None else n_episode
     if (n_step is not None and n_episode is not None) or type(budget) is not int or budget < 1:
         raise ValueError("supply one positive step or episode budget")
@@ -70,17 +72,39 @@ def check_budget(n_step: int | None, n_episode: int | None) -> None:
 
 @dataclass
 class CollectStats:
+    """Report the work done and the episodes scored in one collection call.
+
+    Attributes:
+        n_collected_steps: Completed environment steps, counting all players together.
+        returns: One array per scored episode, with one return per player in ID order.
+        lens: Length in environment steps of each scored episode.
+    """
+
     n_collected_steps: int = 0
     returns: list[Array] = field(default_factory=list)
     lens: list[np.int64] = field(default_factory=list)
 
     @property
     def n_collected_episodes(self) -> int:
+        """Number of scored episodes."""
         return len(self.returns)
 
 
 class Collector:
-    """Run a policy across environments, optionally saving transitions to replay."""
+    """Match actions to feedback across vector environments.
+
+    Construction requests a reset and detaches unfinished replay trajectories
+    for these environment IDs. Reuse the collector to continue partial episodes
+    and preserve their memory.
+
+    Args:
+        policy: Policy called on the rows ready for a decision.
+        env: An EnvPool environment or a backend such as ``SubprocVectorEnv``
+            with ``async_reset``, ``recv`` and ``send``.
+        buffer: Store completed transitions here if supplied. For a finite
+            continuous action space, replay holds the normalized action and
+            the environment receives the rescaled action.
+    """
 
     def __init__(self, policy: BasePolicy, env: _Env, buffer: ReplayBuffer | None = None) -> None:
         self.policy, self.env, self.buffer = policy, env, buffer
@@ -204,13 +228,21 @@ class Collector:
         drain: bool = False,
         overwrite: bool = True,
     ) -> CollectStats:
-        """Collect whole batches until the step or episode budget is reached.
+        """Collect until one budget is met. Supply either ``n_step`` or ``n_episode``.
 
-        With exact=True, divide the scored episodes evenly and rotate any
-        remainder across calls. All completed steps count and go to attached replay.
+        Args:
+            n_step: Minimum number of completed environment steps.
+            n_episode: Minimum number of completed episodes unless ``exact`` is set.
+            exact: Score exactly ``n_episode`` episodes. Divide the quota across
+                environments and rotate the remainder across calls.
+            random: Sample legal actions for off-policy warm-up and drain before returning.
+            drain: Wait for all outstanding actions. A partial batch may require
+                sending more actions before the last receive.
+            overwrite: Allow replay to evict older rows. Disable for on-policy rollouts.
 
-        Random warm-up finishes all outstanding actions before returning.
-        Use drain=True and overwrite=False for an on-policy rollout.
+        Returns:
+            Actual step count and statistics for scored episodes. All completed
+            steps count and go to attached replay, including those beyond a quota.
         """
         check_budget(n_step, n_episode)
         remaining = None

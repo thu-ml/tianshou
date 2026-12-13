@@ -4,7 +4,7 @@
 
 # Tianshou 3.0
 
-[Examples · 示例](examples/README.md) · [API and design](spec/en/README.md) · [中文规范](spec/zh/README.md) · [Sources and derivations · 依据与推导](spec/references.md) · [JMLR paper](https://jmlr.org/papers/v23/21-1127.html)
+[Tutorials](docs/tutorials/cartpole.md) · [中文入门](docs/tutorials/zh.md) · [Examples · 示例](examples/README.md) · [Build the API reference](PLAN.md#build-the-documentation) · [JMLR paper](https://jmlr.org/papers/v23/21-1127.html)
 
 Tianshou (天授) is a PyTorch library for online and offline reinforcement learning. You can collect experience, inspect a batch and update a policy by hand. When you want to automate the loop, a trainer schedules the same operations.
 
@@ -92,6 +92,8 @@ print(policy.learn(batch[:32], buffer=buffer, indices=ids[:32]))
 The [Atari example](examples/atari.py) requires EnvPool. It uses the same collector and stores one new frame per step for four-frame stacks. Other examples cover [goal relabeling and curiosity](examples/goals.py), [shared policies for multiple agents](examples/multiagent.py) and [planning with a learned dynamics model](examples/modelbased.py).
 
 ## Development
+
+[Specification](spec/en/README.md) · [中文规范](spec/zh/README.md) · [Sources and derivations · 依据与推导](spec/references.md) · [Migrating from 0.4.11](docs/tutorials/migration.md)
 
 See the [use cases](spec/en/requirements.md) and [algorithm checks](spec/en/algorithms.md) for expected behavior. The [development guide](PLAN.md#run-the-core) covers setup, Ruff, ty and [CPU tests](PLAN.md#cpu-tests). Separate convergence tests train [DQN on Gymnasium CartPole](PLAN.md#cartpole-dqn-convergence) and [continuous PPO on MuJoCo InvertedPendulum with EnvPool](PLAN.md#envpool-convergence).
 

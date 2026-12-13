@@ -24,6 +24,7 @@ class Priorities:
         self.high = np.zeros_like(self.total)
 
     def set(self, ids: Array, error: Array | None = None) -> None:
+        """Set new masses, using the live maximum for insertions and the largest error for ties."""
         if len(ids) == 0:
             return
         i = self.base + ids
@@ -42,6 +43,7 @@ class Priorities:
             self.high[i] = np.maximum(self.high[left], self.high[right])
 
     def draw(self, size: int) -> tuple[Array, Array]:
+        """Draw slots with replacement and normalize weights by the smallest live mass."""
         x = np.random.random(size) * self.total[1]
         i = np.ones(size, dtype=np.intp)
         while i[0] < self.base:
@@ -59,7 +61,19 @@ def _id_columns(info: Columns) -> tuple[Array, ...]:
 
 
 class ReplayBuffer:
-    """Share capacity across environments, keeping each player's trajectory separate."""
+    """Store a fixed number of transitions shared across all environments.
+
+    The oldest rows are overwritten first. ``buffer[ids]`` selects physical
+    slots. ``buffer[:]`` reads all live rows in trajectory order.
+
+    Args:
+        size: Total capacity in rows. Simultaneous players each occupy a row.
+        alpha: Priority exponent. Leave unset for uniform sampling.
+        beta: Exponent for importance weights in prioritized replay.
+        stack_num: Number of overlapping frames in each observation, stacked
+            along the channel axis. Store one new frame per step and retain
+            the starting stack of each live segment. Requires ordered writes.
+    """
 
     def __init__(
         self,
@@ -105,6 +119,7 @@ class ReplayBuffer:
         self.tail = {key: i for key, i in self.tail.items() if not 0 <= key[0] < num_envs}
 
     def reset(self) -> None:
+        """Discard all live rows, links and priorities. Retain the allocated column schema."""
         self.count = 0
         self.tail.clear()
         self.prefix.clear()
@@ -117,10 +132,21 @@ class ReplayBuffer:
     def add(
         self, batch: Batch | Columns, *, env_id: ArrayLike | None = None, overwrite: bool = True
     ) -> None:
-        """Copy independent rows, or pass one env_id per row to link consecutive steps.
+        """Copy rows into replay, optionally linking successive steps.
 
-        For multiple players, info["players"]["id"] distinguishes players in the same
-        environment. Either termination or truncation ends the trajectory.
+        Args:
+            batch: Aligned NumPy columns with an ``act`` column. Keep their keys,
+                trailing shapes and dtypes consistent across writes.
+            env_id (numpy.typing.ArrayLike | None): One integer per row,
+                matching ``info["env_id"]`` if present.
+                Pass it on every write to link rows in time. Omit it on every
+                write for independent data, even if ``info`` contains IDs.
+            overwrite: Allow eviction of the oldest rows. If false, a write that
+                exceeds capacity raises ``OverflowError``.
+
+        For linked rows, ``terminated`` and ``truncated`` accept booleans or 0/1.
+        Either ends the trajectory. ``info["players"]["id"]`` separates players
+        in the same environment.
         """
         if "stream" in batch:
             raise ValueError("replace the stream column with add(batch, env_id=...)")
@@ -217,7 +243,7 @@ class ReplayBuffer:
         return np.where(j < 0, index, j)
 
     def history(self, ids: Array, length: int) -> Array:
-        """Return slots in chronological order, padding missing predecessors with -1."""
+        """Return ``[len(ids), length]`` slot indices, oldest first. Pad missing steps with -1."""
         rows = [ids]
         for _ in range(1, length):
             current = rows[-1]
@@ -240,7 +266,7 @@ class ReplayBuffer:
         return frames.reshape(len(ids), self.stack_num * frames.shape[2], *frames.shape[3:])
 
     def read(self, ids: Array, fields: Collection[str] | None = None) -> Batch:
-        """Read stored columns at live slots without adding sampling metadata."""
+        """Read columns at live slots without sampling metadata. Omit ``fields`` for all."""
         if np.asarray(ids).dtype == bool:
             ids = np.flatnonzero(ids)
         cols = {
@@ -287,10 +313,19 @@ class ReplayBuffer:
     def sample(
         self, batch_size: int | None = None, *, history_len: int | None = None
     ) -> tuple[Batch, Array]:
-        """Return rows and their slot indices. None reads all rows in trajectory order.
+        """Select rows and return their matching replay indices.
 
-        Random draws use replacement. History includes the selected row and defaults to one step.
-        Use the indices with this buffer before its next add or reset, including PER feedback.
+        Args:
+            batch_size: Positive number of draws with replacement. Omit it to
+                visit every live row once, in time order within each trajectory.
+            history_len: Maximum steps visible to a recurrent model, including
+                the selected step. Omit it for one step.
+
+        Returns:
+            A pair ``(batch, ids)``. Ordered rollout reads mark segment boundaries
+            with ``batch.end``. Prioritized draws carry ``batch.weight``.
+            Reorder or slice both outputs together. Finish learning and priority
+            feedback before the next ``add`` or ``reset`` on this buffer.
         """
         if not len(self) or (
             batch_size is not None and (type(batch_size) is not int or batch_size <= 0)
@@ -315,6 +350,7 @@ class ReplayBuffer:
         return batch, ids
 
     def set_beta(self, beta: float) -> None:
+        """Change the importance-weight exponent on a prioritized buffer."""
         if self.priorities is None or not 0 <= beta < np.inf:
             raise ValueError("set_beta requires PER and a finite nonnegative exponent")
         self.priorities.beta = beta
@@ -328,7 +364,11 @@ class ReplayBuffer:
         return index.astype(np.intp, copy=False)
 
     def update_weight(self, index: Array, new_weight: ArrayLike | Tensor | None) -> None:
-        """Pair sampled indices with unweighted errors in the same order."""
+        """Update priorities from one unweighted error per sampled slot.
+
+        Duplicate slots take the largest absolute error in this update.
+        Uniform replay and ``new_weight=None`` leave priorities unchanged.
+        """
         if self.priorities is None or new_weight is None:
             return
         if isinstance(new_weight, Tensor):

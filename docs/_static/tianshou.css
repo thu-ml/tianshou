@@ -1,0 +1,39 @@
+.sidebar-logo {
+  box-sizing: border-box;
+  background: white;
+  padding: 0.6rem;
+  border-radius: 0.5rem;
+}
+
+article .toctree-wrapper > ul {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(19rem, 100%), 1fr));
+  column-gap: 2rem;
+  padding: 0;
+  list-style: none;
+}
+
+article .toctree-wrapper .caption {
+  letter-spacing: 0.05em;
+  font-weight: 600;
+  margin-top: 2rem;
+}
+
+article .toctree-wrapper li a {
+  display: block;
+  padding: 0.45rem 0;
+  border-bottom: 1px solid var(--color-background-border);
+}
+
+article dt.sig-object {
+  --color-api-name: var(--color-brand-primary);
+  --color-api-background: var(--color-background-secondary);
+  display: flow-root;
+  border-left: 2px solid var(--color-brand-primary);
+  scroll-margin-top: 6rem;
+}
+
+article dl.py.class > dt.sig {
+  margin-top: 1.5rem;
+  padding-block: 0.7rem;
+}

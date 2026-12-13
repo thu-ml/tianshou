@@ -36,6 +36,21 @@ from .base import (
 def gae(
     batch: Batch | Columns, value: Tensor, tail: Tensor, gamma: float, gae_lambda: float
 ) -> Tensor:
+    """Estimate advantages by summing discounted TD residuals within each segment.
+
+    Args:
+        batch: Chronological rows with ``rew``, ``terminated`` and ``end``.
+            Mark each gap or change of trajectory with ``end`` on the preceding row.
+            ``end`` stops the recursion. Only ``terminated`` suppresses the
+            bootstrap value. Flags accept booleans or 0/1.
+        value: Value of the current observation, one scalar per row.
+        tail: Value of the following observation, including at a time limit.
+        gamma: Discount per step.
+        gae_lambda: Trace decay. Zero uses only the current residual.
+
+    Returns:
+        A tensor of advantages in input order.
+    """
     reward = torch.as_tensor(batch["rew"], device=value.device, dtype=value.dtype)
     if gamma == 0:
         return reward - value
@@ -67,6 +82,27 @@ def _pre_tanh(action: Tensor, raw: Tensor | Array | None) -> Tensor:
 
 
 class PGPolicy(BasePolicy):
+    """Optimize a policy gradient on a rollout from the current policy.
+
+    Without a critic, use complete episodes for Monte Carlo returns.
+    With a critic, estimate advantages and fit the value function.
+
+    Args:
+        actor: Network returning action logits or Gaussian parameters and memory.
+        critic: Optional network predicting one state value per row.
+        continuous: Read means followed by log standard deviations and apply
+            tanh to the Gaussian sample. Otherwise use categorical actions.
+        discount_factor: Discount per environment step.
+        gae_lambda: Trace decay when a value estimate is available.
+        vf_coef: Weight of the value loss in the joint update.
+        ent_coef: Weight of the entropy bonus in the joint actor-critic update.
+        max_grad_norm: Optional bound on the joint gradient norm.
+        reward_normalization: Use running return statistics to scale value
+            targets or standardize Monte Carlo advantages.
+        icm: Optional curiosity module for a single discrete action.
+        optim: Optimizer factory for the policy parameters.
+    """
+
     save_state = True
     save_behavior = False
     return_mean: Tensor
@@ -112,6 +148,7 @@ class PGPolicy(BasePolicy):
     def evaluate(
         self, obs: Input, state: State, valid: Tensor | None
     ) -> tuple[Distribution, Tensor | None, State]:
+        """Return the action distribution, optional state value and next memory."""
         if self.critic is None:
             params, state = _forward(self.actor, obs, state)
             return self.distribution(params, valid), None, state
@@ -121,6 +158,7 @@ class PGPolicy(BasePolicy):
         return self.distribution(params, valid), value.flatten(), states(h, c)
 
     def value(self, obs: Input, state: State) -> Tensor:
+        """Read one state value per row from a separate critic or a shared network."""
         if self.critic is None:
             (_, value), _ = _forward(self.actor, obs, state)
         else:
@@ -128,6 +166,7 @@ class PGPolicy(BasePolicy):
         return value.flatten()
 
     def distribution(self, params: Tensor, valid: Tensor | None) -> Distribution:
+        """Build a masked categorical or an independent Gaussian before squashing."""
         if self.continuous:
             return Independent(normal(params), 1)
         return Categorical(logits=masked(params, valid))
@@ -135,6 +174,7 @@ class PGPolicy(BasePolicy):
     def act(
         self, obs: Input, state: State, valid: Tensor | None
     ) -> tuple[Tensor, State] | tuple[Tensor, State, Columns]:
+        """Sample in training mode and use the mode of the base distribution in evaluation."""
         dist, value, state = self.evaluate(obs, state, valid)
         raw = dist.sample() if self.training else dist.mode
         a = raw.tanh() if self.continuous else raw
@@ -148,6 +188,7 @@ class PGPolicy(BasePolicy):
         return (a, state, extra) if extra else (a, state)
 
     def likelihood(self, dist: Distribution, batch: Columns) -> Tensor:
+        """Return log probabilities of recorded actions, including the tanh Jacobian."""
         a = torch.as_tensor(batch["act"])
         if self.continuous:
             raw = _pre_tanh(a, batch.get("act_raw"))
@@ -158,6 +199,7 @@ class PGPolicy(BasePolicy):
 
     @torch.no_grad()
     def compute_returns(self, batch: Columns, value: Tensor | None, state: State) -> Tensor:
+        """Set ``adv`` and ``returns`` in the working batch and return unscaled value targets."""
         device = self.device
         has_value = value is not None
         if value is None or self.gamma == 0:
@@ -183,6 +225,7 @@ class PGPolicy(BasePolicy):
 
     @torch.no_grad()
     def update_return_stats(self, returns: Tensor) -> None:
+        """Merge one rollout of unscaled returns into the running mean and variance."""
         var, mean = torch.var_mean(returns, correction=0)
         self.return_count.add_(len(returns))
         fraction = (len(returns) / self.return_count).to(self.return_mean)
@@ -193,6 +236,13 @@ class PGPolicy(BasePolicy):
     def learn(
         self, batch: Batch | Columns, *, buffer: ReplayBuffer, indices: Array
     ) -> dict[str, float]:
+        """Prepare advantages and optimize on a nonempty rollout.
+
+        Use ``buffer.sample()`` or ``buffer[ids]`` to get ``batch.end``.
+        A gap between successive slots in the selected trajectory cuts
+        the advantage trace. Without a critic, include rewards through
+        the end of each episode.
+        """
         return self._learn(batch, buffer, indices)
 
     def _learn(
@@ -257,9 +307,11 @@ class PGPolicy(BasePolicy):
         return metrics | extra
 
     def loss(self, batch: Columns, logp: Tensor) -> Tensor:
+        """Return the negative mean of advantage times log probability."""
         return -(batch["adv"] * logp).mean()
 
     def value_loss(self, batch: Columns, value: Tensor) -> Tensor:
+        """Fit state values to the prepared returns by mean squared error."""
         return F.mse_loss(value, batch["returns"])
 
     def optimize_rollout(
@@ -270,9 +322,11 @@ class PGPolicy(BasePolicy):
         old: Distribution | None,
         x: tuple[Input, State],
     ) -> dict[str, float]:
+        """Take a single joint gradient step on the full rollout."""
         return {"policy": self.update_minibatch(batch, x)}
 
     def update_minibatch(self, batch: Columns, x: tuple[Input, State]) -> float:
+        """Apply the policy loss and, when there is a critic, value and entropy terms."""
         dist, value, _ = self.evaluate(*x, mask(batch["info"]))
         loss = self.loss(batch, self.likelihood(dist, batch))
         if value is not None:
@@ -284,9 +338,15 @@ class PGPolicy(BasePolicy):
 
 
 class A2CPolicy(PGPolicy):
+    """Use a state-value baseline for the policy gradient.
+
+    Supply a separate critic or have the actor return ``((params, value), state)``.
+    """
+
     def evaluate(
         self, obs: Input, state: State, valid: Tensor | None
     ) -> tuple[Distribution, Tensor | None, State]:
+        """Read the action distribution and value from separate or shared networks."""
         if self.critic is not None:
             return super().evaluate(obs, state, valid)
         (params, value), state = _forward(self.actor, obs, state)
@@ -312,6 +372,25 @@ class _A2CArgs(_A2CFields, total=False, closed=True):
 
 
 class PPOPolicy(A2CPolicy):
+    """Optimize PPO's clipped surrogate over shuffled minibatches of one rollout.
+
+    Collection saves ``logp`` and ``value_old`` for the behavior policy.
+    For continuous actions it also saves the Gaussian draw as ``act_raw``.
+
+    Args:
+        actor: Policy network, or a shared network returning ``((params, value), state)``.
+        critic: Separate state-value network. Omit for a shared network.
+        repeat: Number of passes over the rollout.
+        batch_size: Maximum rows per optimizer step.
+        eps_clip: Half-width of the ratio clipping interval around one.
+        dual_clip: Optional floor on the surrogate for negative advantages,
+            expressed as a multiple greater than one of the advantage.
+        value_clip: Clip value changes around ``value_old`` using ``eps_clip``.
+        advantage_normalization: Standardize advantages within each minibatch.
+        recompute_advantage: Refresh targets and advantages before each later pass.
+        **opts: Action distribution, GAE, loss and optimizer options from ``PGPolicy``.
+    """
+
     save_behavior = True
 
     def __init__(
@@ -339,6 +418,7 @@ class PPOPolicy(A2CPolicy):
         self.recompute_advantage = recompute_advantage
 
     def loss(self, batch: Columns, logp: Tensor) -> Tensor:
+        """Compare current and saved log probabilities in the clipped surrogate."""
         adv = _advantage(batch["adv"], self.advantage_normalization)
         ratio = (logp - batch["logp"]).exp()
         clipped = ratio.clamp(1 - self.eps_clip, 1 + self.eps_clip)
@@ -348,6 +428,7 @@ class PPOPolicy(A2CPolicy):
         return -gain.mean()
 
     def value_loss(self, batch: Columns, value: Tensor) -> Tensor:
+        """Use the larger squared error when value clipping is enabled."""
         if not self.value_clip:
             return super().value_loss(batch, value)
         old, target = batch["value_old"].to(value), batch["returns"]
@@ -362,6 +443,7 @@ class PPOPolicy(A2CPolicy):
         old: Distribution | None,
         x: tuple[Input, State],
     ) -> dict[str, float]:
+        """Shuffle rows and their indices together for each pass over the rollout."""
         values = []
         device = batch["act"].device
         tensors = {k: v for k, v in batch.items() if isinstance(v, torch.Tensor)}
@@ -385,6 +467,7 @@ class PPOPolicy(A2CPolicy):
 
 
 def flatgrad(y: Tensor, params: list[nn.Parameter], graph: bool = False) -> Tensor:
+    """Flatten gradients in parameter order, inserting zeros for unused parameters."""
     grads = torch.autograd.grad(
         y, params, create_graph=graph, retain_graph=graph, materialize_grads=True
     )
@@ -392,6 +475,7 @@ def flatgrad(y: Tensor, params: list[nn.Parameter], graph: bool = False) -> Tens
 
 
 def conjugate_gradient(product: Callable[[Tensor], Tensor], g: Tensor, iterations: int) -> Tensor:
+    """Solve a linear system approximately using only matrix-vector products."""
     x = torch.zeros_like(g)
     residual = direction = g
     for _ in range(iterations):
@@ -419,6 +503,20 @@ class _TRPOArgs(_PGFields, total=False, closed=True):
 
 
 class NPGPolicy(A2CPolicy):
+    """Update the actor along a natural gradient and fit the critic separately.
+
+    Args:
+        actor: Network producing action distribution parameters.
+        critic: Separate state-value network.
+        actor_step_size: Multiplier of the natural gradient direction.
+        damping: Diagonal damping of the Fisher matrix.
+        cg_iters: Maximum conjugate gradient iterations.
+        optim_critic_iters: Critic updates per rollout.
+        advantage_normalization: Standardize advantages over the rollout.
+        **opts: Distribution and return options from ``PGPolicy``.
+            ``optim`` supplies the critic optimizer.
+    """
+
     backtracks = 0
     backtrack_coeff = 1.0
     max_kl: float | None = None
@@ -452,6 +550,7 @@ class NPGPolicy(A2CPolicy):
         old: Distribution | None,
         x: tuple[Input, State],
     ) -> dict[str, float]:
+        """Solve for the actor direction, take an accepted step and fit the value targets."""
         assert old is not None
         obs, state = x
         h = split_state(state)[0]
@@ -502,6 +601,17 @@ class NPGPolicy(A2CPolicy):
 
 
 class TRPOPolicy(NPGPolicy):
+    """Use a KL bound and line search to accept or reject a natural gradient step.
+
+    Args:
+        actor: Policy with no trainable parameters shared with the critic or ICM.
+        critic: Separate state-value network.
+        max_kl: Maximum mean KL divergence from the old to the proposed policy.
+        backtrack_coeff: Factor by which to shrink a rejected step.
+        max_backtracks: Maximum retries after the initial proposal.
+        **opts: Solver, critic and rollout options from ``NPGPolicy``.
+    """
+
     def __init__(
         self,
         actor: nn.Module,
@@ -525,6 +635,7 @@ class TRPOPolicy(NPGPolicy):
         self.actor.eval()
 
     def train(self, mode: bool = True) -> Self:
+        """Keep the actor in evaluation mode for comparisons during line search."""
         super().train(mode)
         # Compare the same action distributions during collection and line search.
         self.actor.eval()
@@ -532,7 +643,19 @@ class TRPOPolicy(NPGPolicy):
 
 
 class GAILPolicy(BasePolicy):
-    """Train a discriminator and improve the supplied policy on its rewards."""
+    """Fit a discriminator and train the supplied policy on its rewards.
+
+    Args:
+        policy: Policy gradient learner for fresh rollouts. Use TRPO for the
+            original GAIL update.
+        expert_buffer: Separate replay of expert observations and actions.
+        disc_net: Network returning one logit per observation and action.
+            Positive logits favor the expert. Keep actor parameters separate.
+        actions: Number of classes for one-hot discrete actions. Continuous
+            actions go to the discriminator in normalized coordinates.
+        ent_coef: Weight of the causal entropy term in the rollout rewards.
+        optim: Factory for the discriminator optimizer.
+    """
 
     save_state = True
 
@@ -560,12 +683,14 @@ class GAILPolicy(BasePolicy):
     def act(
         self, obs: Input, state: State, valid: Tensor | None
     ) -> tuple[Tensor, State] | tuple[Tensor, State, Columns]:
+        """Use the wrapped policy, including any saved behavior statistics."""
         return self.policy.act(obs, state, valid)
 
     def _disc_action(self, a: Tensor) -> Tensor:
         return a if self.policy.continuous else F.one_hot(discrete_action(a), self.actions).float()
 
     def score(self, batch: Batch | Columns, x: Input) -> Tensor:
+        """Score recorded actions as expert logits, preserving their order."""
         a = self._disc_action(features(batch["act"], self.device))
         scores, _ = _forward(self.disc_net, x, action=a, history_action=self._disc_action)
         return scores.flatten()
@@ -591,4 +716,5 @@ class GAILPolicy(BasePolicy):
     def learn(
         self, batch: Batch | Columns, *, buffer: ReplayBuffer, indices: Array
     ) -> dict[str, float]:
+        """Fit the discriminator on both sources and update the policy on the rollout."""
         return self.policy._learn(batch, buffer, indices, self._discriminator_step)

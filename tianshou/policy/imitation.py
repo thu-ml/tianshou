@@ -47,6 +47,15 @@ def _action_mse(pred: Tensor, action: Tensor) -> Tensor:
 
 
 class ImitationPolicy(BasePolicy):
+    """Clone demonstrated actions from observation and action pairs.
+
+    Args:
+        model: Predicts discrete logits or pre-tanh continuous actions.
+        continuous: Fit normalized action vectors by mean squared error.
+            Otherwise use cross-entropy over legal actions.
+        optim: Factory called on the model parameters.
+    """
+
     def __init__(
         self, model: nn.Module, *, continuous: bool = False, optim: OptimizerFactory = Adam
     ) -> None:
@@ -55,6 +64,7 @@ class ImitationPolicy(BasePolicy):
         self.optim = optim(model.parameters())
 
     def act(self, obs: Input, state: State, valid: Tensor | None) -> tuple[Tensor, State]:
+        """Take the highest-scoring legal action or squash the predicted action vector."""
         out, state = _forward(self.model, obs, state)
         action = out.tanh() if self.continuous else masked(out, valid).argmax(-1)
         return action, state
@@ -66,6 +76,13 @@ class ImitationPolicy(BasePolicy):
         buffer: ReplayBuffer | None = None,
         indices: Array | None = None,
     ) -> dict[str, float]:
+        """Fit one batch of demonstrations and return the ``bc`` loss.
+
+        Args:
+            batch: Matching ``obs`` and ``act`` columns, with optional ``info`` and ``weight``.
+            buffer: Source buffer when replaying a history. Omit for direct pairs.
+            indices: Matching replay slots when using a buffer.
+        """
         if not len(batch["act"]):
             raise ValueError("cannot learn from an empty batch")
         device = self.device
@@ -85,6 +102,16 @@ class ImitationPolicy(BasePolicy):
 
 
 class TD3BCPolicy(TD3Policy):
+    """Regularize a TD3 actor toward the recorded continuous actions.
+
+    Args:
+        actor: Deterministic actor as in TD3.
+        critics: Two action-conditioned Q-networks.
+        alpha: Weight of the Q term relative to imitation. Zero uses only
+            the cloning loss for the actor.
+        **opts: TD3, actor-critic and n-step options.
+    """
+
     def __init__(
         self,
         actor: nn.Module,
@@ -99,6 +126,7 @@ class TD3BCPolicy(TD3Policy):
         self.alpha = alpha
 
     def actor_loss(self, x: Input, a: Tensor, valid: Tensor | None) -> Tensor:
+        """Scale the Q term by the mean absolute value at the dataset actions."""
         pred = _forward(self.actor, x)[0].tanh()
         bc = _action_mse(pred, a).mean()
         if self.alpha == 0:
@@ -122,6 +150,25 @@ class _DiscreteBCQArgs(_QFields, closed=True): ...
 
 
 class CQLPolicy(SACPolicy):
+    """Train continuous SAC with a conservative penalty on Q-values.
+
+    Args:
+        actor: Network predicting Gaussian means and log standard deviations.
+        critics: Two Q-networks accepting both individual and batched candidate actions.
+        cql_weight: Weight of the conservative gap. Zero disables the penalty.
+        soft_backup: Include the entropy bonus in the Bellman target.
+        temperature: Log-sum-exp temperature for the conservative penalty.
+        num_repeat_actions: Candidates per state from each of the policy
+            and the uniform distribution.
+        lagrange_threshold: Target weighted gap for an adaptive penalty multiplier.
+            Omit to use a fixed penalty.
+        cql_alpha_lr: Learning rate for the log penalty multiplier.
+        alpha_min: Lower bound on the adaptive multiplier.
+        alpha_max: Upper bound on the adaptive multiplier.
+        **opts: SAC options. Its entropy coefficient ``alpha`` is separate
+            from the conservative penalty multiplier.
+    """
+
     def __init__(
         self,
         actor: nn.Module,
@@ -158,6 +205,7 @@ class CQLPolicy(SACPolicy):
             self.cql_alpha_optim = Adam([self.cql_log_alpha], lr=cql_alpha_lr)
 
     def penalty(self, x: Input, q: Tensor) -> Tensor:
+        """Estimate the weighted Q gap using policy and uniform proposals."""
         with torch.no_grad():
             act, logp, _ = self.draw(x, candidates=self.num_repeat_actions)
             random = torch.empty_like(act).uniform_(-1, 1)
@@ -170,6 +218,7 @@ class CQLPolicy(SACPolicy):
         )
 
     def update_actor(self, x: Input, a: Tensor, valid: Tensor | None) -> dict[str, float]:
+        """Tune the optional temperature before weighting the actor's current draw."""
         q, logp = self.policy_terms(self.critics, x, valid, self.actor_mode)
         # The CQL authors tune log alpha before weighting this draw in the actor loss.
         stats = {} if self.target_entropy is None else self._tune(self.log_alpha, logp)
@@ -179,6 +228,7 @@ class CQLPolicy(SACPolicy):
     def update_critic(
         self, batch: Columns, x: Input, y: Input, q: Tensor, td: Tensor
     ) -> dict[str, float]:
+        """Fit Bellman targets with the conservative penalty and optional dual update."""
         if self.cql_weight == 0:
             return super().update_critic(batch, x, y, q, td)
         weight = batch.get("weight")
@@ -200,6 +250,25 @@ class CQLPolicy(SACPolicy):
 
 
 class BCQPolicy(_ActorCritic):
+    """Learn a continuous behavior model and perturb its sampled actions.
+
+    Args:
+        obs_dim: Observation width.
+        act_dim: Number of normalized action coordinates.
+        net: Factory called as ``net(obs_dim, output_dim, cond=width)``.
+            A recurrent decoder must advance memory from observations alone.
+            It uses the latent input only to produce the current candidates.
+        optim: Factory for the autoencoder and default for actor and critics.
+        lmbda: Weight of the smaller target Q-value in the twin-critic mixture.
+        phi: Maximum perturbation of a normalized action coordinate.
+        kl_weight: Weight of the latent KL loss relative to reconstruction.
+        forward_sampled_times: Candidates scored when choosing an action.
+        num_sampled_action: Candidates used to form the bootstrap target.
+        latent_dim: Latent width. Omit to use twice the action dimension.
+        latent_clip: Bound on the sampled prior coordinates.
+        **opts: Actor-critic and n-step options.
+    """
+
     def __init__(
         self,
         obs_dim: int,
@@ -248,6 +317,7 @@ class BCQPolicy(_ActorCritic):
         d: State = None,
         h: State = None,
     ) -> tuple[Tensor, State, State]:
+        """Decode latent samples, perturb the actions and return both next memories."""
         shape = (batch_size(x),) if candidates is None else (batch_size(x), candidates)
         z = torch.randn(*shape, self.latent, device=self.device).clamp(
             -self.latent_clip, self.latent_clip
@@ -258,6 +328,7 @@ class BCQPolicy(_ActorCritic):
         return (a + self.phi * delta.tanh()).clamp(-1, 1), d, h
 
     def act(self, obs: Input, state: State, valid: Tensor | None) -> tuple[Tensor, State]:
+        """Select the first critic's best candidate and carry memory for the chosen action."""
         d0, h0, c0 = split_state(state, 3)
         a, d, h = self.perturb(self.actor, obs, self.forward_sampled_times, d0, h0)
         scores, c = _forward(self.critics[0], obs, c0, action=a)
@@ -270,6 +341,7 @@ class BCQPolicy(_ActorCritic):
         return chosen, states(d, h, c)
 
     def target_q(self, y: Input, valid: Tensor | None) -> Tensor:
+        """Maximize the weighted twin-critic value over sampled candidate actions."""
         assert self.actor_old is not None
         a, _, _ = self.perturb(self.actor_old, y, candidates=self.num_sampled_action)
         q = self.values(self.critics_old, y, a)
@@ -277,15 +349,18 @@ class BCQPolicy(_ActorCritic):
         return value.amax(-1)
 
     def actor_loss(self, x: Input, a: Tensor, valid: Tensor | None) -> Tensor:
+        """Optimize perturbations against the first critic with the decoder held fixed."""
         actions, _, _ = self.perturb(self.actor, x)
         return -_forward(self.critics[0], x, action=actions)[0].mean()
 
     def update_actor(self, x: Input, a: Tensor, valid: Tensor | None) -> dict[str, float]:
+        """Take one step on the perturbation network."""
         return {"actor": optimize(self.actor_optim, self.actor_loss(x, a, valid))}
 
     def optimize_batch(
         self, batch: Columns, x: Input, returns: NStepReturn
     ) -> tuple[dict[str, float], Tensor]:
+        """Fit the autoencoder before updating the critics and the perturbation network."""
         a = batch["act"]
         mu, log_std = _forward(self.encoder, x, action=a)[0].chunk(2, -1)
         log_std = log_std.clamp(-4, 15)
@@ -299,6 +374,19 @@ class BCQPolicy(_ActorCritic):
 
 
 class DiscreteBCQPolicy(DQNPolicy):
+    """Restrict discrete Q-learning to actions supported by the demonstrations.
+
+    Args:
+        model: Predicts Q-values for each action.
+        imitator: Predicts behavior logits for the same actions.
+        unlikely_action_threshold: Keep actions whose probability relative
+            to the most likely legal action exceeds this threshold. Zero
+            admits every legal action. One keeps all ties for the maximum.
+        imitation_logits_penalty: Weight on the mean squared legal logits.
+        optim: Factory for the separate Q and imitation optimizers.
+        **opts: DQN return and target options. Exploration starts at zero.
+    """
+
     def __init__(
         self,
         model: nn.Module,
@@ -347,6 +435,15 @@ class DiscreteBCQPolicy(DQNPolicy):
 
 
 class DiscreteCQLPolicy(QRDQNPolicy):
+    """Add a conservative penalty on mean action values to quantile regression.
+
+    Args:
+        model: Predicts fixed quantiles as in QR-DQN.
+        num_quantiles: Number of quantiles per action.
+        min_q_weight: Weight of the cross-entropy of mean Q-values against data actions.
+        **opts: DQN options. Here ``is_double`` defaults to False.
+    """
+
     def __init__(
         self,
         model: nn.Module,
@@ -376,6 +473,22 @@ class DiscreteCQLPolicy(QRDQNPolicy):
 
 
 class DiscreteCRRPolicy(_ActorCritic):
+    """Fit a categorical policy with critic-weighted behavior cloning.
+
+    Args:
+        actor: Predicts one logit per action.
+        critics: One categorical critic or one or more scalar critics.
+        policy_improvement_mode: Weight by positive advantage (``binary``),
+            a clipped exponential (``exp``), or equally (``all``).
+        beta: Temperature for exponential weights.
+        ratio_upper_bound: Maximum exponential weight.
+        target_update_freq: Update interval for the target actor and critic.
+        num_atoms: Atoms per action for a categorical critic. Omit for scalar Q-values.
+        v_min: Lower endpoint of the categorical support.
+        v_max: Upper endpoint of the categorical support.
+        **opts: Shared actor-critic and n-step options. Here ``tau`` defaults to 1.
+    """
+
     critic_count = None
     critic_coef = 0.5
     support: Tensor | None
@@ -411,6 +524,7 @@ class DiscreteCRRPolicy(_ActorCritic):
         self.register_buffer("support", support)
 
     def act(self, obs: Input, state: State, valid: Tensor | None) -> tuple[Tensor, State]:
+        """Sample a legal action in training and pick the most likely one in evaluation."""
         return _categorical_action(self.actor, obs, state, valid, self.training)
 
     def _mean_q(self, net: nn.Module, x: Input) -> Tensor:
@@ -420,9 +534,11 @@ class DiscreteCRRPolicy(_ActorCritic):
         return q.view(len(q), -1, len(self.support)).softmax(-1) @ self.support
 
     def values(self, nets: Iterable[nn.Module], x: Input, a: Tensor) -> Tensor:
+        """Select one expected action value per critic and row."""
         return torch.stack([index(self._mean_q(net, x), a) for net in nets])
 
     def target_q(self, y: Input, valid: Tensor | None) -> Tensor:
+        """Average target values under the masked target policy."""
         assert self.actor_old is not None
         if self.support is not None:
             return self._target_distribution(y, valid) @ self.support
@@ -437,6 +553,7 @@ class DiscreteCRRPolicy(_ActorCritic):
     def optimize_batch(
         self, batch: Columns, x: Input, returns: NStepReturn
     ) -> tuple[dict[str, float], Tensor]:
+        """Fit the actor before the critic and refresh the targets on schedule."""
         loss = self.actor_loss(x, batch["act"], mask(batch.get("info", {})))
         actor = optimize(self.actor_optim, loss)
         if self.support is None:
@@ -455,6 +572,7 @@ class DiscreteCRRPolicy(_ActorCritic):
         return dict(stats, actor=actor), priority
 
     def actor_loss(self, x: Input, a: Tensor, valid: Tensor | None) -> Tensor:
+        """Weight recorded log probabilities using the selected improvement rule."""
         a = discrete_action(a)
         logp = masked(_forward(self.actor, x)[0], valid).log_softmax(-1)
         chosen = index(logp, a)

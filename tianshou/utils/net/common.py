@@ -27,7 +27,11 @@ def features(
 
 
 def features(x: Any, device: torch.device | str | None = None) -> Obs:
-    """Convert numeric leaves on the policy device, preserving the observation structure."""
+    """Convert numeric leaves to tensors while preserving dictionaries and tuples.
+
+    Floating-point leaves become float32. Integer and boolean leaves keep
+    their dtype. Pass the policy's device to move all leaves together.
+    """
     if isinstance(x, (dict, tuple)):
         return tree_map(lambda a: features(a, device), x)
     x = torch.as_tensor(x, device=device)
@@ -35,6 +39,7 @@ def features(x: Any, device: torch.device | str | None = None) -> Obs:
 
 
 def optimize(optimizer: Optimizer, loss: Tensor, max_grad_norm: float | None = None) -> float:
+    """Take one optimizer step with optional gradient clipping. Return the loss as a float."""
     optimizer.zero_grad()
     loss.backward()
     if max_grad_norm is not None:
@@ -45,6 +50,11 @@ def optimize(optimizer: Optimizer, loss: Tensor, max_grad_norm: float | None = N
 
 
 def with_action(x: Tensor, action: Tensor | None) -> Tensor:
+    """Append an action to each row of features.
+
+    For actions shaped ``[batch, candidates, action_dim]``, broadcast the
+    features across candidates. Return the input unchanged for ``action=None``.
+    """
     if action is None:
         return x
     if action.ndim == 3:
@@ -66,7 +76,26 @@ def _mlp(
 
 
 class MLP(nn.Sequential):
-    """Feedforward network for a batch of vectors and optional actions."""
+    """Map a batch of vectors to predictions with optional action conditioning.
+
+    Args:
+        input_dim: Observation width before appending any action.
+        output_dim: Width of the final linear layer.
+        hidden_sizes: Hidden layer widths. An empty sequence gives a linear map.
+        activation: Zero-argument factory for each hidden activation.
+        cond: Width of the vector passed via ``action=``, such as a critic's action.
+        head: Optional zero-argument factory for a layer after the last linear map.
+
+    Examples:
+        Score five candidate actions for each of two observations.
+
+        >>> import torch
+        >>> from tianshou.utils.net import MLP
+        >>> critic = MLP(3, 1, cond=2)
+        >>> q, state = critic(torch.zeros(2, 3), action=torch.zeros(2, 5, 2))
+        >>> tuple(q.shape), state
+        ((2, 5, 1), None)
+    """
 
     def __init__(
         self,
@@ -89,4 +118,5 @@ class MLP(nn.Sequential):
         *,
         action: Tensor | None = None,
     ) -> tuple[Tensor, None]:
+        """Return predictions and None. A candidate action axis is preserved."""
         return super().forward(with_action(input.float(), action)), None

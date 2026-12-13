@@ -41,6 +41,8 @@ class _ACArgs(_ACFields, closed=True): ...
 
 
 class _ActorCritic(NStepPolicy):
+    """Share the critic update and target networks across actor-critic methods."""
+
     delay = 1
     use_actor_target = True
     critic_count: int | None = 2
@@ -116,6 +118,17 @@ class _ActorCritic(NStepPolicy):
 
 
 class DDPGPolicy(_ActorCritic):
+    """Train a deterministic continuous actor with one Q-network.
+
+    Args:
+        actor: Predicts one pre-tanh value per action coordinate.
+        critics: A one-element sequence. The critic accepts ``action=`` and
+            returns one Q-value per row.
+        exploration_noise: Standard deviation of Gaussian noise in normalized
+            action units during training. None disables noise.
+        **opts: Shared actor-critic and n-step options.
+    """
+
     critic_count = 1
 
     def __init__(
@@ -132,6 +145,7 @@ class DDPGPolicy(_ActorCritic):
         self.exploration_noise = exploration_noise
 
     def act(self, obs: Input, state: State, valid: Tensor | None) -> tuple[Tensor, State]:
+        """Squash the actor output and add clipped exploration during training."""
         z, state = _forward(self.actor, obs, state)
         a = z.tanh()
         if self.training and self.exploration_noise:
@@ -139,15 +153,18 @@ class DDPGPolicy(_ActorCritic):
         return a, state
 
     def target_q(self, y: Input, valid: Tensor | None) -> Tensor:
+        """Evaluate the target actor's action with the target critic."""
         assert self.actor_old is not None
         action = _forward(self.actor_old, y)[0].tanh()
         return self.values(self.critics_old, y, action)[0]
 
     def actor_loss(self, x: Input, a: Tensor, valid: Tensor | None) -> Tensor:
+        """Maximize the first critic's mean value at the actor's actions."""
         action = _forward(self.actor, x)[0].tanh()
         return -_forward(self.critics[0], x, action=action)[0].mean()
 
     def update_actor(self, x: Input, a: Tensor, valid: Tensor | None) -> dict[str, float]:
+        """Take one deterministic policy gradient step."""
         return {"actor": optimize(self.actor_optim, self.actor_loss(x, a, valid))}
 
 
@@ -165,6 +182,17 @@ class _TD3Args(_DDPGFields, total=False, closed=True):
 
 
 class TD3Policy(DDPGPolicy):
+    """Train twin critics with target policy smoothing and delayed actor updates.
+
+    Args:
+        actor: Deterministic actor as in DDPG.
+        critics: Two distinct action-conditioned Q-networks.
+        policy_noise: Standard deviation of noise added to the target action.
+        noise_clip: Bound on the magnitude of the noise per coordinate.
+        update_actor_freq: Critic steps per actor and target update.
+        **opts: DDPG exploration, actor-critic and n-step options.
+    """
+
     critic_count = 2
 
     def __init__(
@@ -185,6 +213,7 @@ class TD3Policy(DDPGPolicy):
         self.policy_noise, self.noise_clip, self.delay = policy_noise, noise_clip, update_actor_freq
 
     def target_q(self, y: Input, valid: Tensor | None) -> Tensor:
+        """Use the smaller target Q-value at a smoothed action."""
         assert self.actor_old is not None
         a = _forward(self.actor_old, y)[0].tanh()
         if self.policy_noise and self.noise_clip:
@@ -202,7 +231,17 @@ class _SACArgs(_ACFields, total=False, closed=True):
 
 
 class SACPolicy(_ActorCritic):
-    """A fixed entropy coefficient, or a learnable one initialized at alpha."""
+    """Optimize a tanh-squashed Gaussian actor and two soft Q-functions.
+
+    Args:
+        actor: Predicts means followed by log standard deviations.
+        critics: Two distinct networks accepting ``action=`` and returning
+            a scalar Q-value for each observation and action.
+        alpha: Entropy coefficient, or its positive initial value when tuning.
+        target_entropy: Set a target in nats to learn ``alpha``. Omit for fixed temperature.
+        alpha_lr: Learning rate for the log temperature.
+        **opts: Shared actor-critic and n-step options.
+    """
 
     use_actor_target = False
     critic_coef = 0.5
@@ -234,11 +273,13 @@ class SACPolicy(_ActorCritic):
 
     @property
     def alpha(self) -> float | Tensor:
+        """Current entropy coefficient, detached from the temperature update."""
         return self._alpha if self.target_entropy is None else self.log_alpha.detach().exp()
 
     def draw(
         self, x: Input, state: State = None, *, candidates: int | None = None
     ) -> tuple[Tensor, Tensor, State]:
+        """Sample normalized actions and return their log densities and the next memory."""
         params, state = _forward(self.actor, x, state)
         if candidates is not None:
             params = params[:, None].expand(-1, candidates, -1)
@@ -249,6 +290,7 @@ class SACPolicy(_ActorCritic):
         return a, logp, state
 
     def act(self, obs: Input, state: State, valid: Tensor | None) -> tuple[Tensor, State]:
+        """Sample during training and apply tanh to the Gaussian mean during evaluation."""
         if self.training:
             a, _, state = self.draw(obs, state)
             return a, state
@@ -258,11 +300,13 @@ class SACPolicy(_ActorCritic):
     def policy_terms(
         self, nets: Iterable[nn.Module], x: Input, valid: Tensor | None, mode: str
     ) -> tuple[Tensor, Tensor]:
+        """Return the aggregated Q-value and log density of a fresh action per row."""
         a, logp, _ = self.draw(x)
         q = self.values(nets, x, a)
         return (q.mean(0) if mode == "mean" else q.amin(0)), logp
 
     def soft_value(self, nets: Iterable[nn.Module], x: Input, valid: Tensor | None) -> Tensor:
+        """Include the entropy bonus when using a soft Bellman backup."""
         q, logp = self.policy_terms(nets, x, valid, self.target_mode)
         return q - self.alpha * logp if self._soft_backup else q
 
@@ -299,9 +343,21 @@ class SACPolicy(_ActorCritic):
         reward.index_add_(0, torch.as_tensor(rows, device=reward.device), bonus.to(reward))
 
     def target_q(self, y: Input, valid: Tensor | None) -> Tensor:
+        """Evaluate the current policy with the target critics."""
         return self.soft_value(self.critics_old, y, valid)
 
     def actor_loss(self, q: Tensor, logp: Tensor) -> Tensor:
+        """Compute the entropy-regularized actor objective.
+
+        Args:
+            q: One aggregated action value per row.
+            logp: Matching log densities. Discrete SAC averages both arguments
+                under the current action probabilities.
+
+        Returns:
+            A scalar loss. Override it to customize the actor step while
+            leaving temperature tuning to the policy.
+        """
         return (self.alpha * logp - q).mean()
 
     def _tune(self, coefficient: Tensor, logp: Tensor) -> dict[str, float]:
@@ -316,6 +372,7 @@ class SACPolicy(_ActorCritic):
         return self._tune(self.log_alpha.exp(), logp)
 
     def update_actor(self, x: Input, a: Tensor, valid: Tensor | None) -> dict[str, float]:
+        """Optimize the actor and update the optional temperature."""
         q, logp = self.policy_terms(self.critics, x, valid, self.actor_mode)
         stats = {"actor": optimize(self.actor_optim, self.actor_loss(q, logp))}
         if self.target_entropy is not None:
@@ -324,7 +381,19 @@ class SACPolicy(_ActorCritic):
 
 
 class REDQPolicy(SACPolicy):
-    """Use update_per_step=20 in OffpolicyTrainer for the paper's UTD ratio."""
+    """Fit an ensemble with a fresh random subset of target critics per update.
+
+    The actor uses the mean over the full ensemble. Set ``update_per_step``
+    on the trainer to control the number of critic updates per environment step.
+
+    Args:
+        actor: Gaussian actor as in SAC.
+        critics: Ensemble of distinct action-conditioned networks.
+        subset_size: Number of target critics drawn without replacement.
+        actor_delay: Critic updates per actor update. Targets follow every critic step.
+        target_mode: Use the minimum over the subset, or the mean as a variant.
+        **opts: SAC temperature, actor-critic and n-step options.
+    """
 
     actor_mode = "mean"
     critic_count = None
@@ -348,6 +417,7 @@ class REDQPolicy(SACPolicy):
         self.subset_size, self.delay, self.target_mode = subset_size, actor_delay, target_mode
 
     def target_q(self, y: Input, valid: Tensor | None) -> Tensor:
+        """Form the soft value from a random subset of the target critics."""
         ids = np.random.choice(len(self.critics_old), self.subset_size, replace=False)
         return self.soft_value((self.critics_old[i] for i in ids), y, valid)
 
@@ -357,6 +427,7 @@ class REDQPolicy(SACPolicy):
     def optimize_batch(
         self, batch: Columns, x: Input, returns: NStepReturn
     ) -> tuple[dict[str, float], Tensor]:
+        """Update all critics and their targets before any scheduled actor step."""
         stats, priority = self._step_critic(batch, x, returns)
         self._sync_targets()
         if self.updates % self.delay == 0:
@@ -385,6 +456,17 @@ def _categorical_terms(
 
 
 class DiscreteSACPolicy(SACPolicy):
+    """Compute SAC expectations by summing over legal actions.
+
+    Args:
+        actor: Predicts one logit per action.
+        critics: Two distinct networks, each predicting one Q-value per action.
+        alpha: Fixed temperature or initial value when tuning.
+        target_entropy: Desired categorical entropy in nats, or None to fix ``alpha``.
+        alpha_lr: Learning rate for the log temperature.
+        **opts: Shared actor-critic and n-step options.
+    """
+
     def _tune_after_actor(self, x: Input, logp: Tensor) -> dict[str, float]:
         return self._tune(self.log_alpha.exp(), logp)
 
@@ -392,12 +474,15 @@ class DiscreteSACPolicy(SACPolicy):
         return Categorical(logits=masked(params, valid)).entropy()
 
     def act(self, obs: Input, state: State, valid: Tensor | None) -> tuple[Tensor, State]:
+        """Sample a legal action in training and pick the most likely one in evaluation."""
         return _categorical_action(self.actor, obs, state, valid, self.training)
 
     def values(self, nets: Iterable[nn.Module], x: Input, a: Tensor) -> Tensor:
+        """Select each critic's scalar value at the recorded action."""
         return torch.stack([index(_forward(net, x)[0], a) for net in nets])
 
     def policy_terms(
         self, nets: Iterable[nn.Module], x: Input, valid: Tensor | None, mode: str
     ) -> tuple[Tensor, Tensor]:
+        """Sum the minimum Q-value and the log probability under the masked policy."""
         return _categorical_terms(self.actor, nets, x, valid)
