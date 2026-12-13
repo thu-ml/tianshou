@@ -1,11 +1,13 @@
 from collections.abc import Callable
+from copy import deepcopy
 from unittest.mock import Mock
 
 import gymnasium as gym
+import numpy as np
 import pytest
 import torch
 
-from tianshou.algorithm import DQN, PPO, ICMOnPolicyWrapper
+from tianshou.algorithm import DQN, PPO, ICMOffPolicyWrapper, ICMOnPolicyWrapper
 from tianshou.algorithm.algorithm_base import (
     OffPolicyAlgorithm,
     OffPolicyWrapperAlgorithm,
@@ -131,6 +133,54 @@ def test_icm_without_scheduler_steps_ppo_lr_once_per_update() -> None:
 
     assert minibatch_lrs == pytest.approx([3e-4] * 6)
     assert optimizer.param_groups[0]["lr"] == pytest.approx(2e-4)
+
+
+@pytest.mark.parametrize("n_step", [1, 3])
+def test_icm_off_policy_targets_include_intrinsic_rewards(n_step: int) -> None:
+    torch.manual_seed(0)
+    policy = DiscreteQLearningPolicy(
+        model=Net(state_shape=2, action_shape=2, hidden_sizes=[4]),
+        action_space=gym.spaces.Discrete(2),
+    )
+    dqn = DQN(policy=policy, optim=AdamOptimizerFactory(), gamma=0.9, n_step_return_horizon=n_step)
+    icm = ICMOffPolicyWrapper(
+        wrapped_algorithm=dqn,
+        model=IntrinsicCuriosityModule(
+            feature_net=torch.nn.Identity(), feature_dim=2, action_dim=2
+        ),
+        optim=AdamOptimizerFactory(),
+        lr_scale=1.0,
+        reward_scale=0.5,
+        forward_loss_weight=0.2,
+    )
+    rng = np.random.default_rng(0)
+    buffer = ReplayBuffer(size=8)
+    # a finished episode of four steps, then an unfinished one
+    for t in range(6):
+        buffer.add(
+            Batch(
+                obs=rng.random(2),
+                act=t % 2,
+                rew=1.0,
+                terminated=t == 3,
+                truncated=False,
+                obs_next=rng.random(2),
+            )
+        )
+    stored_rew = buffer.rew.copy()
+
+    # the targets of the wrapped algorithm when the buffer holds the rewards with curiosity bonus
+    with torch.no_grad():
+        mse_loss, _ = icm.model(buffer.obs, buffer.act, buffer.obs_next)
+    expected_buffer = deepcopy(buffer)
+    expected_buffer.rew[:] = stored_rew + 0.5 * mse_loss.numpy()
+    batch, indices = buffer.sample(0)
+    expected = dqn._preprocess_batch(deepcopy(batch), expected_buffer, indices).returns
+
+    returns = icm._preprocess_batch(batch, buffer, indices).returns
+
+    assert torch.allclose(returns, expected)
+    np.testing.assert_array_equal(buffer.rew, stored_rew)
 
 
 @pytest.mark.parametrize("on_policy", [True, False], ids=["ppo", "dqn"])

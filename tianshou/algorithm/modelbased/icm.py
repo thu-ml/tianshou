@@ -164,8 +164,38 @@ class ICMOffPolicyWrapper(OffPolicyWrapperAlgorithm[TPolicy], _ICMMixin):
         buffer: ReplayBuffer,
         indices: np.ndarray,
     ) -> RolloutBatchProtocol:
+        """Add the intrinsic rewards, then pre-process the batch with the wrapped algorithm.
+
+        Off-policy algorithms compute their (n-step) targets from the rewards stored in the
+        buffer rather than from ``batch.rew``. The intrinsic rewards of the sampled
+        transitions and of the successors within the wrapped algorithm's n-step horizon are
+        therefore added to the buffer while the wrapped algorithm pre-processes the batch,
+        and the stored rewards are restored afterwards.
+        """
         self._icm_preprocess_batch(batch)
-        return super()._preprocess_batch(batch, buffer, indices)
+        reward_indices = self._reward_indices(buffer, indices)
+        stored_rew = buffer.rew[reward_indices]
+        with torch.no_grad():
+            transitions = buffer[reward_indices]
+            mse_loss, _ = self.model(transitions.obs, transitions.act, transitions.obs_next)
+        buffer.rew[reward_indices] = stored_rew + to_numpy(mse_loss * self.reward_scale)
+        try:
+            return super()._preprocess_batch(batch, buffer, indices)
+        finally:
+            buffer.rew[reward_indices] = stored_rew
+
+    def _reward_indices(self, buffer: ReplayBuffer, indices: np.ndarray) -> np.ndarray:
+        """Return the unique indices of the rewards that the n-step targets of `indices` use."""
+        horizon = 1
+        for name in ("n_step", "n_step_return_horizon"):
+            value = getattr(self.wrapped_algorithm, name, None)
+            if isinstance(value, int):
+                horizon = value
+                break
+        indices_by_step = [np.asarray(indices)]
+        for _ in range(1, horizon):
+            indices_by_step.append(buffer.next(indices_by_step[-1]))
+        return np.unique(np.concatenate(indices_by_step))
 
     def _postprocess_batch(
         self,
