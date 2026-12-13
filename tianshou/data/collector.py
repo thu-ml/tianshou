@@ -1317,12 +1317,19 @@ class AsyncCollector(Collector[CollectStats]):
             except Exception:
                 ready_env_ids_R = np.array([i["env_id"] for i in info_R])
 
+            # A policy without hidden state usually has no "policy" entry, and an empty Batch
+            # cannot be indexed.
+            policy_R = (
+                self._current_policy_in_all_envs_E[ready_env_ids_R]
+                if self._current_policy_in_all_envs_E
+                else Batch()
+            )
             current_iteration_batch = cast(
                 RolloutBatchProtocol,
                 Batch(
                     obs=self._current_obs_in_all_envs_EO[ready_env_ids_R],
                     act=self._current_action_in_all_envs_EA[ready_env_ids_R],
-                    policy=self._current_policy_in_all_envs_E[ready_env_ids_R],
+                    policy=policy_R,
                     obs_next=obs_next_RO,
                     rew=rew_R,
                     terminated=terminated_R,
@@ -1353,7 +1360,7 @@ class AsyncCollector(Collector[CollectStats]):
             last_obs_RO = copy(obs_next_RO)
             last_info_R = copy(info_R)
             last_hidden_state_RH = copy(
-                self._current_hidden_state_in_all_envs_EH[ready_env_ids_R],  # type: ignore[index]
+                _nullable_slice(self._current_hidden_state_in_all_envs_EH, ready_env_ids_R),
             )
             if num_episodes_done_this_iter:
                 env_ind_local_D = np.where(done_R)[0]

@@ -1061,6 +1061,25 @@ def test_collector_resets_hidden_state_of_finished_envs(
     assert first_hidden.tolist() == [[1], [1]]
 
 
+@pytest.mark.parametrize("wait_num", [1, 2])
+def test_async_collector_with_stateless_policy(wait_num: int) -> None:
+    """A policy that returns neither a hidden state nor a ``policy`` entry, like DQN with an MLP."""
+    env_fns = [lambda x=i: MoveToRightEnv(size=x, sleep=0) for i in [1, 2, 3]]
+    env = BaseVectorEnv(env_fns, WaitNumDummyEnvWorker, wait_num=wait_num)
+    buffer = VectorReplayBuffer(total_size=90, buffer_num=3)
+    collector = AsyncCollector(MaxActionPolicy(need_state=False), env, buffer)
+    collector.reset()
+    step_stats = collector.collect(n_step=10)
+    episode_stats = collector.collect(n_episode=4)
+    assert step_stats.n_collected_steps >= 10
+    assert episode_stats.n_collected_episodes >= 4
+    assert len(buffer) == step_stats.n_collected_steps + episode_stats.n_collected_steps
+    # Every action moves right by one, also for envs that waited between two calls.
+    batch = buffer[buffer.sample_indices(0)]
+    obs, obs_next = np.asarray(batch.obs), np.asarray(batch.obs_next)
+    assert np.array_equal(obs_next, obs + 1)
+
+
 class StepHookAddFieldToBatch(StepHook):
     def __call__(
         self,
