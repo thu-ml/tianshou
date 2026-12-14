@@ -7,6 +7,9 @@
   absolute value of the signed sum, so errors of opposite sign in different branches cancelled:
   a transition with branch errors `(2, -2)` got priority `eps` instead of `4` and was almost
   never replayed.
+* `ExperimentBuilder.with_score_function` lets on-policy and off-policy experiments
+  select the best model and stop training using a custom score. Each experiment
+  keeps the callbacks configured when it was built.
 * `PrioritizedReplayBuffer` and `PrioritizedVectorReplayBuffer` now respect `sample_avail=True`
   when stacking frames. Only transitions with a complete stack determine sampling
   probabilities and importance weights, even after circular overwrites. Requesting a
