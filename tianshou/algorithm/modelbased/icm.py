@@ -1,3 +1,5 @@
+from typing import Any
+
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -77,10 +79,14 @@ class _ICMMixin:
     def _icm_preprocess_batch(
         self,
         batch: RolloutBatchProtocol,
-    ) -> None:
+    ) -> np.ndarray:
+        """Add the intrinsic rewards to `batch.rew` and return them."""
         mse_loss, act_hat = self.model(batch.obs, batch.act, batch.obs_next)
         batch.policy = Batch(orig_rew=batch.rew, act_hat=act_hat, mse_loss=mse_loss)
-        batch.rew += to_numpy(mse_loss * self.reward_scale)
+        intrinsic_rew = to_numpy(mse_loss * self.reward_scale)
+        # not in place: batch.policy.orig_rew is the same array
+        batch.rew = batch.rew + intrinsic_rew
+        return intrinsic_rew
 
     @staticmethod
     def _icm_postprocess_batch(batch: BatchProtocol) -> None:
@@ -168,32 +174,74 @@ class ICMOffPolicyWrapper(OffPolicyWrapperAlgorithm[TPolicy], _ICMMixin):
 
         Off-policy algorithms compute their (n-step) targets from the rewards stored in the
         buffer rather than from ``batch.rew``. The intrinsic rewards of the sampled
-        transitions and of the successors within the wrapped algorithm's n-step horizon are
-        therefore added to the buffer while the wrapped algorithm pre-processes the batch,
-        and the stored rewards are restored afterwards.
+        transitions and of the successors within the n-step horizon are therefore added to
+        the buffer while the wrapped algorithm pre-processes the batch, and the stored rewards
+        are restored afterwards, also if pre-processing fails.
+
+        The sampled transitions keep the intrinsic rewards computed for the ICM losses (one
+        value per buffer row if a row is sampled several times), so that the targets use
+        the same rewards as ``batch.rew``. Only the successors outside the batch are evaluated
+        again.
         """
-        self._icm_preprocess_batch(batch)
-        reward_indices = self._reward_indices(buffer, indices)
-        stored_rew = buffer.rew[reward_indices]
-        with torch.no_grad():
-            transitions = buffer[reward_indices]
-            mse_loss, _ = self.model(transitions.obs, transitions.act, transitions.obs_next)
-        buffer.rew[reward_indices] = stored_rew + to_numpy(mse_loss * self.reward_scale)
+        intrinsic_rew = self._icm_preprocess_batch(batch)
+        indices = np.asarray(indices)
+        sampled_rows, first_sample, sample_to_row = np.unique(
+            indices, return_index=True, return_inverse=True
+        )
+        row_rew = intrinsic_rew[first_sample]
+        batch.rew = batch.policy.orig_rew + row_rew[sample_to_row.reshape(-1)]
+
+        successor_rows = np.setdiff1d(self._reward_indices(buffer, indices), sampled_rows)
+        if len(successor_rows) > 0:
+            successors = buffer[successor_rows]
+            obs = self._as_batch_obs(successors.obs, batch.obs)
+            obs_next = self._as_batch_obs(successors.obs_next, batch.obs_next)
+            with torch.no_grad():
+                mse_loss, _ = self.model(obs, successors.act, obs_next)
+            row_rew = np.concatenate([row_rew, to_numpy(mse_loss * self.reward_scale)])
+        rows = np.concatenate([sampled_rows, successor_rows])
+
+        stored_rew = buffer.rew[rows]
         try:
+            buffer.rew[rows] = stored_rew + row_rew
             return super()._preprocess_batch(batch, buffer, indices)
         finally:
-            buffer.rew[reward_indices] = stored_rew
+            buffer.rew[rows] = stored_rew
+
+    @staticmethod
+    def _as_batch_obs(stored_obs: Any, batch_obs: Any) -> Any:
+        """Give observations read from the buffer the structure of the batch's observations.
+
+        For agents without action masks, :class:`~tianshou.algorithm.multiagent.marl.MARLDispatcher`
+        replaces the observations ``Batch(agent_id=..., obs=...)`` of the batch with their
+        ``obs`` field, but the buffer still holds the full observations.
+        """
+
+        def has_agent_id(obs: Any) -> bool:
+            return isinstance(obs, Batch) and "agent_id" in obs.get_keys()
+
+        if has_agent_id(stored_obs) and not has_agent_id(batch_obs):
+            return stored_obs.obs
+        return stored_obs
+
+    def _n_step_return_horizon(self) -> int:
+        """Return the n-step horizon of the first algorithm in the wrapper chain that defines one."""
+        algorithm: Any = self.wrapped_algorithm
+        while algorithm is not None:
+            for name in ("n_step", "n_step_return_horizon"):
+                value = getattr(algorithm, name, None)
+                if isinstance(value, int):
+                    return value
+            algorithm = getattr(algorithm, "wrapped_algorithm", None)
+        return 1
 
     def _reward_indices(self, buffer: ReplayBuffer, indices: np.ndarray) -> np.ndarray:
-        """Return the unique indices of the rewards that the n-step targets of `indices` use."""
-        horizon = 1
-        for name in ("n_step", "n_step_return_horizon"):
-            value = getattr(self.wrapped_algorithm, name, None)
-            if isinstance(value, int):
-                horizon = value
-                break
+        """Return the unique indices of the rewards that the n-step targets of `indices` use.
+
+        These are the same successor indices as in :meth:`Algorithm.compute_nstep_return`.
+        """
         indices_by_step = [np.asarray(indices)]
-        for _ in range(1, horizon):
+        for _ in range(1, self._n_step_return_horizon()):
             indices_by_step.append(buffer.next(indices_by_step[-1]))
         return np.unique(np.concatenate(indices_by_step))
 

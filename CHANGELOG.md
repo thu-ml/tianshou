@@ -4,7 +4,10 @@
 
 * `ICMOffPolicyWrapper` now adds the intrinsic rewards to the targets of the wrapped algorithm.
   Off-policy algorithms compute n-step targets from the rewards stored in the buffer, so the
-  intrinsic rewards added to the sampled batch used to be ignored.
+  intrinsic rewards added to the sampled batch used to be ignored. The n-step horizon is
+  found through nested wrappers, and the targets reuse the intrinsic rewards of the batch.
+  `MultiAgentOffPolicyAlgorithm` and `MultiAgentOnPolicyAlgorithm` restore the buffer's
+  rewards if an agent's pre-processing fails.
 * `ExperimentBuilder.with_score_function` lets on-policy and off-policy experiments
   select the best model and stop training using a custom score. Each experiment
   keeps the callbacks configured when it was built.

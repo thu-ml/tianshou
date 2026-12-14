@@ -183,6 +183,167 @@ def test_icm_off_policy_targets_include_intrinsic_rewards(n_step: int) -> None:
     np.testing.assert_array_equal(buffer.rew, stored_rew)
 
 
+class FixedCuriosity(torch.nn.Module):
+    """Curiosity model whose intrinsic reward is the first observation component."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.scale = torch.nn.Parameter(torch.ones(1))
+
+    def forward(
+        self, s1: np.ndarray, act: np.ndarray, s2: np.ndarray
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        obs = torch.as_tensor(np.asarray(s1), dtype=torch.float32)
+        return obs[:, 0] * self.scale, torch.zeros(len(obs), 2) * self.scale
+
+
+@pytest.mark.parametrize("wrapped", [False, True], ids=["dqn", "wrapped-dqn"])
+def test_icm_off_policy_targets_use_horizon_of_nested_algorithm(wrapped: bool) -> None:
+    dqn = DQN(
+        policy=DiscreteQLearningPolicy(
+            model=Net(state_shape=2, action_shape=2), action_space=gym.spaces.Discrete(2)
+        ),
+        optim=AdamOptimizerFactory(),
+        gamma=1.0,
+        n_step_return_horizon=3,
+    )
+    icm = ICMOffPolicyWrapper(
+        wrapped_algorithm=ScheduledOffPolicyWrapper(dqn) if wrapped else dqn,
+        model=FixedCuriosity(),  # type: ignore[arg-type]
+        optim=AdamOptimizerFactory(),
+        lr_scale=1.0,
+        reward_scale=1.0,
+        forward_loss_weight=0.2,
+    )
+    buffer = ReplayBuffer(size=3)
+    for t, bonus in enumerate([0.5, 2.0, 4.5]):
+        buffer.add(
+            Batch(
+                obs=[bonus, 0.0],
+                act=0,
+                rew=0.0,
+                terminated=t == 2,
+                truncated=False,
+                obs_next=[0.0, 0.0],
+            )
+        )
+    # sample only the first transition, so its successors are not part of the batch
+    indices = np.array([0])
+
+    returns = icm._preprocess_batch(buffer[indices], buffer, indices).returns
+
+    assert returns.flatten().tolist() == pytest.approx([7.0])
+    np.testing.assert_array_equal(buffer.rew, np.zeros(3))
+
+
+def test_icm_off_policy_targets_reuse_intrinsic_rewards_of_batch() -> None:
+    torch.manual_seed(0)
+    dqn = DQN(
+        policy=DiscreteQLearningPolicy(
+            model=Net(state_shape=2, action_shape=2), action_space=gym.spaces.Discrete(2)
+        ),
+        optim=AdamOptimizerFactory(),
+    )
+    feature_net = torch.nn.Sequential(torch.nn.Linear(2, 8), torch.nn.Dropout(0.5))
+    icm = ICMOffPolicyWrapper(
+        wrapped_algorithm=dqn,
+        model=IntrinsicCuriosityModule(feature_net=feature_net, feature_dim=8, action_dim=2),
+        optim=AdamOptimizerFactory(),
+        lr_scale=1.0,
+        reward_scale=1.0,
+        forward_loss_weight=0.2,
+    )
+    rng = np.random.default_rng(0)
+    buffer = ReplayBuffer(size=16)
+    for t in range(16):
+        buffer.add(
+            Batch(
+                obs=rng.random(2),
+                act=t % 2,
+                rew=0.0,
+                terminated=True,
+                truncated=False,
+                obs_next=rng.random(2),
+            )
+        )
+    # the one-step targets of terminal transitions are their rewards, sampled twice
+    indices = np.concatenate([np.arange(16), np.arange(16)])
+
+    batch = icm._preprocess_batch(buffer[indices], buffer, indices)
+
+    np.testing.assert_allclose(batch.returns.flatten().numpy(), batch.rew, rtol=1e-6)
+    np.testing.assert_array_equal(batch.rew[:16], batch.rew[16:])
+    np.testing.assert_array_equal(buffer.rew, np.zeros(16))
+
+
+def make_icm_dqn(model: torch.nn.Module) -> ICMOffPolicyWrapper:
+    dqn = DQN(
+        policy=DiscreteQLearningPolicy(
+            model=Net(state_shape=2, action_shape=2), action_space=gym.spaces.Discrete(2)
+        ),
+        optim=AdamOptimizerFactory(),
+        n_step_return_horizon=2,
+    )
+    return ICMOffPolicyWrapper(
+        wrapped_algorithm=dqn,
+        model=model,  # type: ignore[arg-type]
+        optim=AdamOptimizerFactory(),
+        lr_scale=1.0,
+        reward_scale=1.0,
+        forward_loss_weight=0.2,
+    )
+
+
+def create_multi_agent_buffer() -> ReplayBuffer:
+    buffer = ReplayBuffer(size=4)
+    for t in range(4):
+        buffer.add(
+            Batch(
+                obs=Batch(agent_id="ab"[t % 2], obs=[t + 1.0, 0.0]),
+                obs_next=Batch(agent_id="ba"[t % 2], obs=[t + 2.0, 0.0]),
+                act=0,
+                rew=[1.0, 2.0],
+                terminated=t == 3,
+                truncated=False,
+            )
+        )
+    return buffer
+
+
+def test_multi_agent_icm_off_policy_update_with_agent_ids() -> None:
+    env = Mock(agents=["a", "b"], agent_idx={"a": 0, "b": 1})
+    marl = MultiAgentOffPolicyAlgorithm(
+        algorithms=[make_icm_dqn(FixedCuriosity()), make_icm_dqn(FixedCuriosity())], env=env
+    )
+    buffer = create_multi_agent_buffer()
+    stored_rew = buffer.rew.copy()
+
+    with policy_within_training_step(marl.policy):
+        marl.update(buffer, sample_size=0)
+
+    np.testing.assert_array_equal(buffer.rew, stored_rew)
+
+
+def test_multi_agent_off_policy_restores_rewards_after_failed_update() -> None:
+    class FailingCuriosity(FixedCuriosity):
+        def forward(
+            self, s1: np.ndarray, act: np.ndarray, s2: np.ndarray
+        ) -> tuple[torch.Tensor, torch.Tensor]:
+            raise RuntimeError("curiosity failed")
+
+    env = Mock(agents=["a", "b"], agent_idx={"a": 0, "b": 1})
+    marl = MultiAgentOffPolicyAlgorithm(
+        algorithms=[make_icm_dqn(FixedCuriosity()), make_icm_dqn(FailingCuriosity())], env=env
+    )
+    buffer = create_multi_agent_buffer()
+    stored_rew = buffer.rew.copy()
+
+    with policy_within_training_step(marl.policy), pytest.raises(RuntimeError, match="curiosity"):
+        marl.update(buffer, sample_size=0)
+
+    np.testing.assert_array_equal(buffer.rew, stored_rew)
+
+
 @pytest.mark.parametrize("on_policy", [True, False], ids=["ppo", "dqn"])
 def test_multi_agent_steps_schedulers_once_per_updated_algorithm(on_policy: bool) -> None:
     env = Mock(agents=["a", "b", "c"], agent_idx={"a": 0, "b": 1, "c": 2})
