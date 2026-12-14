@@ -94,7 +94,9 @@ class BDQN(QLearningOffPolicyAlgorithm[BDQNPolicy]):
         q = self.policy(batch).logits.gather(-1, act)
         td_error = (batch.returns.gather(-1, act) - q).squeeze(-1)
         loss = (td_error.pow(2).mean(-1) * weight).mean()
-        batch.weight = td_error.sum(-1)  # prio-buffer
+        # Sum of absolute per-branch TD errors (eq. 8 of arXiv:1711.08946), so that
+        # errors of opposite sign in different branches do not cancel.
+        batch.weight = td_error.abs().sum(-1)  # prio-buffer
         self.optim.step(loss)
 
         return SimpleLossTrainingStats(loss=loss.item())
