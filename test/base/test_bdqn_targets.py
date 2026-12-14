@@ -151,7 +151,7 @@ def test_bdqn_priorities_sum_absolute_branch_errors() -> None:
     with policy_within_training_step(policy):
         algorithm.update(buffer, sample_size=0)
     # Errors of opposite sign in different branches must not cancel.
-    np.testing.assert_allclose([buffer.weight[0], buffer.weight[1]], [4.0, 4.0])
+    np.testing.assert_allclose(buffer.weight[np.arange(2)], [4.0, 4.0])
 
 
 def test_bdqn_legal_action_at_mask_fill_value() -> None:
