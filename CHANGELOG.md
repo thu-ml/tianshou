@@ -21,6 +21,10 @@
 * `AsyncCollector` now works with policies that return neither a hidden state nor a `policy`
   entry, such as `DiscreteQLearningPolicy` with an MLP. Its first `collect` call used to
   raise `IndexError: Cannot access item from empty Batch object.`
+  It also keeps a `policy` entry and hidden state for every environment when they first appear
+  while only some environments are stepped (e.g. after `collect(random=True)`), and stores
+  vector actions (e.g. SAC on `Pendulum-v1`), which used to fail when written into a cache of
+  scalar actions.
 * `QRDQN`, `IQN`, `FQF` and `DiscreteCQL` skip bootstrapping when no next action is legal.
   This also prevents NaN returns when all terminal quantiles are `-inf`.
   `IQN` and `FQF` now prefer legal actions even when their scores tie the mask's fill value.

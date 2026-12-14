@@ -24,6 +24,7 @@ from tianshou.data import (
     VectorReplayBuffer,
     to_numpy,
 )
+from tianshou.data.batch import create_value
 from tianshou.data.buffer.buffer_base import MalformedBufferError
 from tianshou.data.stats import compute_dim_to_summary_stats
 from tianshou.data.types import (
@@ -262,6 +263,29 @@ def _nullable_slice(obj: _TArrLike, indices: np.ndarray) -> _TArrLike:
     if obj is not None:
         return obj[indices]  # type: ignore[index, return-value]
     return None  # type: ignore[unreachable]
+
+
+def _store_rows_of_all_envs(
+    storage_E: _TArrLike | None,
+    values_R: _TArrLike,
+    env_ids_R: np.ndarray,
+    num_envs: int,
+) -> _TArrLike:
+    """Write the values of the stepped envs into a storage that has one row per env.
+
+    The storage is created when it doesn't exist yet, and recreated when its rows don't have the
+    shape of the values (e.g. vector actions written into the initial scalar action storage).
+    Only the given rows are written, so the storage covers all envs even if the values first
+    appear when just a subset of the envs is stepped.
+    """
+    if storage_E is None or (
+        isinstance(storage_E, np.ndarray | torch.Tensor)
+        and isinstance(values_R, np.ndarray | torch.Tensor)
+        and tuple(storage_E.shape[1:]) != tuple(values_R.shape[1:])
+    ):
+        storage_E = cast(_TArrLike, create_value(values_R, num_envs, stack=False))
+    storage_E[env_ids_R] = values_R  # type: ignore[index, assignment]
+    return storage_E
 
 
 def _detached_copy(
@@ -1282,25 +1306,28 @@ class AsyncCollector(Collector[CollectStats]):
             )
 
             # save act_RA/policy_R/ hidden_state_RH before env.step
-            self._current_action_in_all_envs_EA[ready_env_ids_R] = collect_batch_R.act
-            if self._current_policy_in_all_envs_E:
-                self._current_policy_in_all_envs_E[ready_env_ids_R] = collect_batch_R.policy_entry
-            else:
-                self._current_policy_in_all_envs_E = collect_batch_R.policy_entry  # first iteration
+            # The storages cover all envs. A field can first appear when only some envs are
+            # stepped, e.g. after random steps, so it is written row by row.
+            self._current_action_in_all_envs_EA = _store_rows_of_all_envs(
+                self._current_action_in_all_envs_EA,
+                to_numpy(collect_batch_R.act),
+                ready_env_ids_R,
+                self.env_num,
+            )
+            if self._current_policy_in_all_envs_E or collect_batch_R.policy_entry:
+                self._current_policy_in_all_envs_E = _store_rows_of_all_envs(
+                    self._current_policy_in_all_envs_E,
+                    collect_batch_R.policy_entry,
+                    ready_env_ids_R,
+                    self.env_num,
+                )
             if collect_batch_R.hidden_state is not None:
-                if self._current_hidden_state_in_all_envs_EH is not None:
-                    # Need to cast since if it's a Tensor, the assignment might in fact fail if hidden_state_RH is not
-                    # a tensor as well. This is hard to express with proper typing, even using @overload, so we cheat
-                    # and hope that if one of the two is a tensor, the other one is as well.
-                    self._current_hidden_state_in_all_envs_EH = cast(
-                        np.ndarray | Batch,
-                        self._current_hidden_state_in_all_envs_EH,
-                    )
-                    self._current_hidden_state_in_all_envs_EH[ready_env_ids_R] = (
-                        collect_batch_R.hidden_state
-                    )
-                else:
-                    self._current_hidden_state_in_all_envs_EH = collect_batch_R.hidden_state
+                self._current_hidden_state_in_all_envs_EH = _store_rows_of_all_envs(
+                    self._current_hidden_state_in_all_envs_EH,
+                    collect_batch_R.hidden_state,
+                    ready_env_ids_R,
+                    self.env_num,
+                )
 
             # step in env
             obs_next_RO, rew_R, terminated_R, truncated_R, info_R = self.env.step(

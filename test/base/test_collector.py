@@ -1080,6 +1080,49 @@ def test_async_collector_with_stateless_policy(wait_num: int) -> None:
     assert np.array_equal(obs_next, obs + 1)
 
 
+def test_async_collector_switch_from_random_to_stateful_policy() -> None:
+    """Policy and hidden-state fields first appear when only one of three envs is stepped."""
+    env_fns = [lambda x=i: MoveToRightEnv(size=x, sleep=0) for i in [2, 3, 4]]
+    env = BaseVectorEnv(env_fns, WaitNumDummyEnvWorker, wait_num=1)
+    buffer = VectorReplayBuffer(total_size=90, buffer_num=3)
+    collector = AsyncCollector(MaxActionPolicy(need_state=True), env, buffer)
+    collector.reset()
+    collector.collect(n_step=3, random=True)
+    stats = collector.collect(n_step=12)
+    assert stats.n_collected_steps >= 12
+    hidden_state = collector._current_hidden_state_in_all_envs_EH
+    assert hidden_state is not None
+    assert len(hidden_state) == 3
+
+
+class _VectorActionPolicy(MaxActionPolicy):
+    """Returns one action vector of shape (1,) per env, like SAC on Pendulum."""
+
+    def forward(
+        self,
+        batch: ObsBatchProtocol,
+        state: dict | BatchProtocol | np.ndarray | None = None,
+        **kwargs: Any,
+    ) -> Batch:
+        return Batch(act=np.full((len(batch.obs), 1), 0.5))
+
+
+@pytest.mark.parametrize("random", [False, True])
+def test_async_collector_with_vector_actions(random: bool) -> None:
+    env_fns = [lambda: gym.make("Pendulum-v1") for _ in range(4)]
+    env = BaseVectorEnv(env_fns, WaitNumDummyEnvWorker, wait_num=2)
+    buffer = VectorReplayBuffer(total_size=80, buffer_num=4)
+    policy = _VectorActionPolicy(action_space=gym.spaces.Box(-2, 2, (1,)), need_state=False)
+    collector = AsyncCollector(policy, env, buffer)
+    collector.reset()
+    stats = collector.collect(n_step=10, random=random)
+    assert stats.n_collected_steps >= 10
+    acts = buffer[buffer.sample_indices(0)].act
+    assert acts.shape[1:] == (1,)
+    if not random:
+        assert np.allclose(acts, 0.5)
+
+
 class StepHookAddFieldToBatch(StepHook):
     def __call__(
         self,
