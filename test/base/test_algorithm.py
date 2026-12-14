@@ -165,3 +165,27 @@ def test_multi_agent_steps_schedulers_once_per_updated_algorithm(on_policy: bool
 
         lrs = [owner.lr_schedulers[0].optimizer.param_groups[0]["lr"] for owner in owners]
         assert lrs == pytest.approx([shared_lr, shared_lr, other_lr])
+
+
+@pytest.mark.parametrize("make_algorithm", [make_ppo, make_dqn])
+def test_load_state_dict_restores_lr_schedulers(
+    make_algorithm: Callable[[], PPO | DQN],
+) -> None:
+    def update(algorithm: PPO | DQN) -> None:
+        with policy_within_training_step(algorithm.policy):
+            if isinstance(algorithm, PPO):
+                algorithm.update(create_replay_buffer(), batch_size=2, repeat=1)
+            else:
+                algorithm.update(create_replay_buffer(), sample_size=0)
+
+    def lr(algorithm: PPO | DQN) -> float:
+        return algorithm.lr_schedulers[0].optimizer.param_groups[0]["lr"]
+
+    saved = make_algorithm()
+    update(saved)
+    resumed = make_algorithm()
+    resumed.load_state_dict(saved.state_dict())
+    update(resumed)
+
+    # the linear decay continues from the checkpoint (3e-4 -> 2e-4 -> 1e-4)
+    assert lr(resumed) == pytest.approx(1e-4)
