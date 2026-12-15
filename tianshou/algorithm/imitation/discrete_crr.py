@@ -139,16 +139,17 @@ class DiscreteCRR(
         act_target, _ = self.policy.actor(batch.obs)
         dist = Categorical(logits=act_target)
         expected_policy_q = (q_t * dist.probs).sum(-1, keepdim=True)
-        advantage = qa_t - expected_policy_q
+        # CRR uses a fixed regression weight for each sampled action (eq. 2).
+        advantage = (qa_t - expected_policy_q).detach()
         if self._policy_improvement_mode == "binary":
             actor_loss_coef = (advantage > 0).float()
         elif self._policy_improvement_mode == "exp":
             actor_loss_coef = (advantage / self._beta).exp().clamp(0, self._ratio_upper_bound)
         else:
             actor_loss_coef = 1.0  # effectively behavior cloning
-        actor_loss = (-dist.log_prob(act) * actor_loss_coef).mean()
+        actor_loss = (-dist.log_prob(act).unsqueeze(1) * actor_loss_coef).mean()
         # CQL loss/regularizer
-        min_q_loss = (q_t.logsumexp(1) - qa_t).mean()
+        min_q_loss = (q_t.logsumexp(1, keepdim=True) - qa_t).mean()
         loss = actor_loss + critic_loss + self._min_q_weight * min_q_loss
         self.optim.step(loss)
         self._iter += 1
