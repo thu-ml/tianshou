@@ -319,9 +319,14 @@ def test_icm_off_policy_targets_reuse_intrinsic_rewards_of_batch() -> None:
     np.testing.assert_array_equal(buffer.rew, np.zeros(16))
 
 
-def test_icm_off_policy_evaluates_lone_successor_with_batch_norm() -> None:
+@pytest.mark.parametrize("track_running_stats", [True, False])
+def test_icm_off_policy_evaluates_lone_successor_with_batch_norm(
+    track_running_stats: bool,
+) -> None:
     torch.manual_seed(0)
-    batch_norm = torch.nn.BatchNorm1d(1)
+    batch_norm = torch.nn.BatchNorm1d(
+        1, affine=track_running_stats, track_running_stats=track_running_stats
+    )
     icm = make_icm_dqn(
         IntrinsicCuriosityModule(
             feature_net=torch.nn.Sequential(torch.nn.Linear(2, 1), batch_norm),
@@ -353,10 +358,11 @@ def test_icm_off_policy_evaluates_lone_successor_with_batch_norm() -> None:
     # the extra row neither changes the mode of the model nor updates its running statistics
     assert icm.model.training
     assert batch_norm.training
-    # only the loss pass, which applies the feature net to obs and obs_next, updates the statistics
-    num_batches_tracked = batch_norm.num_batches_tracked
-    assert num_batches_tracked is not None
-    assert num_batches_tracked.item() == 2
+    if track_running_stats:
+        # only the loss pass, which applies the feature net to obs and obs_next, updates them
+        num_batches_tracked = batch_norm.num_batches_tracked
+        assert num_batches_tracked is not None
+        assert num_batches_tracked.item() == 2
     np.testing.assert_array_equal(buffer.rew, np.ones(3))
 
 

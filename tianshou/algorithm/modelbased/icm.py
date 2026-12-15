@@ -184,8 +184,10 @@ class ICMOffPolicyWrapper(OffPolicyWrapperAlgorithm[TPolicy], _ICMMixin):
         The sampled transitions keep the intrinsic rewards computed for the ICM losses (one
         value per buffer row if a row is sampled several times), so that the targets use
         the same rewards as ``batch.rew``. Only the successors outside the batch are evaluated
-        again, with the model in evaluation mode, so that they neither depend on the size of
-        this extra batch (e.g. with batch normalization) nor change the model's state.
+        again. They are evaluated with the model in evaluation mode, so that they do not change
+        the model's state, and together with the sampled transitions, so that layers that
+        still use batch statistics in evaluation mode (e.g. batch normalization without
+        running statistics) never see a single row.
 
         For buffers created with ``ignore_obs_next=True``, the "obs_next" of a transition with
         ``buffer.next(i) == i`` (the end of an episode or the newest transition) is the
@@ -198,7 +200,7 @@ class ICMOffPolicyWrapper(OffPolicyWrapperAlgorithm[TPolicy], _ICMMixin):
         )
         sampled_row_rew = intrinsic_rew[first_sample] * self._has_obs_next(buffer, sampled_rows)
         batch.rew = batch.policy.orig_rew + sampled_row_rew[sample_to_row.reshape(-1)]
-        batch_obs, batch_obs_next = batch.obs, batch.obs_next
+        batch_inputs = Batch(obs=batch.obs, act=batch.act, obs_next=batch.obs_next)
 
         def intrinsic_rewards(reward_indices: np.ndarray) -> np.ndarray:
             successor_rows = np.setdiff1d(reward_indices, sampled_rows)
@@ -207,11 +209,21 @@ class ICMOffPolicyWrapper(OffPolicyWrapperAlgorithm[TPolicy], _ICMMixin):
             evaluated = self._has_obs_next(buffer, successor_rows)
             if evaluated.any():
                 successors = buffer[successor_rows[evaluated]]
-                obs = self._as_batch_obs(successors.obs, batch_obs)
-                obs_next = self._as_batch_obs(successors.obs_next, batch_obs_next)
+                inputs = Batch.cat(
+                    [
+                        batch_inputs,
+                        Batch(
+                            obs=self._as_batch_obs(successors.obs, batch_inputs.obs),
+                            act=successors.act,
+                            obs_next=self._as_batch_obs(successors.obs_next, batch_inputs.obs_next),
+                        ),
+                    ]
+                )
                 with torch.no_grad(), torch_train_mode(self.model, False):
-                    mse_loss, _ = self.model(obs, successors.act, obs_next)
-                successor_rew[evaluated] = to_numpy(mse_loss * self.reward_scale)
+                    mse_loss, _ = self.model(inputs.obs, inputs.act, inputs.obs_next)
+                successor_rew[evaluated] = to_numpy(
+                    mse_loss[len(batch_inputs) :] * self.reward_scale
+                )
             rows = np.concatenate([sampled_rows, successor_rows])
             row_rew = np.concatenate([sampled_row_rew, successor_rew])
             order = np.argsort(rows)

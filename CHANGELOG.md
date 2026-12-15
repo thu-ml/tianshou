@@ -8,8 +8,10 @@
   floating point to the rewards that `Algorithm.compute_nstep_return` gathers (see
   `nstep_reward_bonus`), so the buffer and its reward dtype are left unchanged, and the
   targets reuse the intrinsic rewards of the batch. Successors outside the batch are evaluated
-  with the ICM model in evaluation mode. With `ignore_obs_next=True`, transitions whose
-  `obs_next` is their own observation (`buffer.next(i) == i`) get no intrinsic reward.
+  with the ICM model in evaluation mode, together with the sampled transitions, so layers that
+  use batch statistics in evaluation mode never see a single row. With `ignore_obs_next=True`,
+  transitions whose `obs_next` is their own observation (`buffer.next(i) == i`) get no
+  intrinsic reward.
   `MultiAgentOffPolicyAlgorithm` and `MultiAgentOnPolicyAlgorithm` restore the buffer's
   rewards if an agent's pre-processing fails.
 * `DiscreteCRR` now weights each sampled action's log probability by its own advantage
