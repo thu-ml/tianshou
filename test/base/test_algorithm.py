@@ -8,6 +8,7 @@ import torch
 
 from tianshou.algorithm import DQN, PPO, ICMOnPolicyWrapper
 from tianshou.algorithm.algorithm_base import (
+    Algorithm,
     OffPolicyAlgorithm,
     OffPolicyWrapperAlgorithm,
     OnPolicyAlgorithm,
@@ -134,6 +135,23 @@ def test_icm_without_scheduler_steps_ppo_lr_once_per_update() -> None:
     assert optimizer.param_groups[0]["lr"] == pytest.approx(2e-4)
 
 
+def update_agents(
+    marl: MultiAgentOnPolicyAlgorithm | MultiAgentOffPolicyAlgorithm, active_agents: list[str]
+) -> None:
+    """Performs one update of the multi-agent algorithm with transitions of the given agents."""
+    buffer = ReplayBuffer(size=2 * len(active_agents))
+    for i, agent_id in enumerate(active_agents * 2):
+        obs = Batch(agent_id=agent_id, obs=[i])
+        buffer.add(
+            Batch(obs=obs, obs_next=obs, act=0, rew=[1.0] * 3, terminated=True, truncated=False)
+        )
+    with policy_within_training_step(marl.policy):
+        if isinstance(marl, MultiAgentOnPolicyAlgorithm):
+            marl.update(buffer, batch_size=2, repeat=2)
+        else:
+            marl.update(buffer, sample_size=0)
+
+
 @pytest.mark.parametrize("on_policy", [True, False], ids=["ppo", "dqn"])
 def test_multi_agent_steps_schedulers_once_per_updated_algorithm(on_policy: bool) -> None:
     env = Mock(agents=["a", "b", "c"], agent_idx={"a": 0, "b": 1, "c": 2})
@@ -152,17 +170,7 @@ def test_multi_agent_steps_schedulers_once_per_updated_algorithm(on_policy: bool
         (["c"], 2e-4, 2e-4),
         (["b", "c"], 1e-4, 1e-4),
     ]:
-        buffer = ReplayBuffer(size=2 * len(active_agents))
-        for i, agent_id in enumerate(active_agents * 2):
-            obs = Batch(agent_id=agent_id, obs=[i])
-            buffer.add(
-                Batch(obs=obs, obs_next=obs, act=0, rew=[1.0] * 3, terminated=True, truncated=False)
-            )
-        with policy_within_training_step(marl.policy):
-            if isinstance(marl, MultiAgentOnPolicyAlgorithm):
-                marl.update(buffer, batch_size=2, repeat=2)
-            else:
-                marl.update(buffer, sample_size=0)
+        update_agents(marl, active_agents)
 
         lrs = [owner.lr_schedulers[0].optimizer.param_groups[0]["lr"] for owner in owners]
         assert lrs == pytest.approx([shared_lr, shared_lr, other_lr])
@@ -201,44 +209,72 @@ def test_state_dict_without_lr_schedulers_omits_key() -> None:
     make_dqn().load_state_dict(state, strict=True)
 
 
-@pytest.mark.parametrize("on_policy", [True, False], ids=["ppo", "dqn"])
-def test_load_state_dict_restores_nested_algorithms(on_policy: bool, tmp_path: Path) -> None:
-    env = Mock(agents=["a", "b", "c"], agent_idx={"a": 0, "b": 1, "c": 2})
+def make_multi_agent(
+    on_policy: bool, agents: list[str]
+) -> MultiAgentOnPolicyAlgorithm | MultiAgentOffPolicyAlgorithm:
+    """Creates a multi-agent algorithm, where the first two agents share an algorithm wrapped
+    twice (so that its states are saved under two paths) and every other agent has a plain one.
+    """
+    env = Mock(agents=agents, agent_idx={agent: i for i, agent in enumerate(agents)})
+    shared: ScheduledOnPolicyWrapper | ScheduledOffPolicyWrapper
+    if on_policy:
+        shared = ScheduledOnPolicyWrapper(ScheduledOnPolicyWrapper(make_ppo()))
+        return MultiAgentOnPolicyAlgorithm(
+            algorithms=[shared, shared, *(make_ppo() for _ in agents[2:])], env=env
+        )
+    shared = ScheduledOffPolicyWrapper(ScheduledOffPolicyWrapper(make_dqn()))
+    return MultiAgentOffPolicyAlgorithm(
+        algorithms=[shared, shared, *(make_dqn() for _ in agents[2:])], env=env
+    )
 
-    def make_marl() -> MultiAgentOnPolicyAlgorithm | MultiAgentOffPolicyAlgorithm:
-        # agents a and b share an algorithm wrapped twice, so its states are saved under two paths
-        if on_policy:
-            shared = ScheduledOnPolicyWrapper(ScheduledOnPolicyWrapper(make_ppo()))
-            return MultiAgentOnPolicyAlgorithm(algorithms=[shared, shared, make_ppo()], env=env)
-        shared = ScheduledOffPolicyWrapper(ScheduledOffPolicyWrapper(make_dqn()))
-        return MultiAgentOffPolicyAlgorithm(algorithms=[shared, shared, make_dqn()], env=env)
 
-    def update(marl: MultiAgentOnPolicyAlgorithm | MultiAgentOffPolicyAlgorithm) -> None:
-        buffer = ReplayBuffer(size=6)
-        for i, agent_id in enumerate(["a", "b", "c"] * 2):
-            obs = Batch(agent_id=agent_id, obs=[i])
-            buffer.add(
-                Batch(obs=obs, obs_next=obs, act=0, rew=[1.0] * 3, terminated=True, truncated=False)
-            )
-        with policy_within_training_step(marl.policy):
-            if isinstance(marl, MultiAgentOnPolicyAlgorithm):
-                marl.update(buffer, batch_size=2, repeat=1)
-            else:
-                marl.update(buffer, sample_size=0)
-
-    saved = make_marl()
-    update(saved)
-    checkpoint_path = tmp_path / "checkpoint.pt"
-    torch.save(saved.state_dict(), checkpoint_path)
-    resumed = make_marl()
-    resumed.load_state_dict(torch.load(checkpoint_path, weights_only=True), strict=True)
-    update(resumed)
-
-    outer = resumed.get_algorithm("a")
+def nested_algorithms(
+    marl: MultiAgentOnPolicyAlgorithm | MultiAgentOffPolicyAlgorithm,
+) -> list[Algorithm]:
+    outer = marl.get_algorithm("a")
     assert isinstance(outer, ScheduledOnPolicyWrapper | ScheduledOffPolicyWrapper)
     inner = outer.wrapped_algorithm
     assert isinstance(inner, ScheduledOnPolicyWrapper | ScheduledOffPolicyWrapper)
-    owners = (outer, inner, inner.wrapped_algorithm, resumed.get_algorithm("c"))
+    return [outer, inner, inner.wrapped_algorithm, marl.get_algorithm("c")]
+
+
+@pytest.mark.parametrize("on_policy", [True, False], ids=["ppo", "dqn"])
+def test_load_state_dict_restores_nested_algorithms(on_policy: bool, tmp_path: Path) -> None:
+    agents = ["a", "b", "c"]
+    saved = make_multi_agent(on_policy, agents)
+    update_agents(saved, agents)
+    checkpoint_path = tmp_path / "checkpoint.pt"
+    torch.save(saved.state_dict(), checkpoint_path)
+    resumed = make_multi_agent(on_policy, agents)
+    state = torch.load(checkpoint_path, weights_only=True)
+    resumed.load_state_dict(state, strict=True)
+
+    for saved_algorithm, resumed_algorithm in zip(
+        nested_algorithms(saved), nested_algorithms(resumed), strict=True
+    ):
+        # the optimizer states (e.g. Adam's moments and step counts) are restored
+        torch.testing.assert_close(
+            resumed_algorithm.lr_schedulers[0].optimizer.state_dict()["state"],
+            saved_algorithm.lr_schedulers[0].optimizer.state_dict()["state"],
+        )
+
     # the linear decay of every nested algorithm continues from the checkpoint
-    lrs = [owner.lr_schedulers[0].optimizer.param_groups[0]["lr"] for owner in owners]
+    update_agents(resumed, agents)
+    lrs = [
+        algorithm.lr_schedulers[0].optimizer.param_groups[0]["lr"]
+        for algorithm in nested_algorithms(resumed)
+    ]
     assert lrs == pytest.approx([1e-4] * 4)
+
+    # the given state dict is not modified, so it can be loaded again
+    make_multi_agent(on_policy, agents).load_state_dict(state, strict=True)
+
+
+def test_load_state_dict_reports_missing_optimizer_states_of_nested_algorithms() -> None:
+    state = make_multi_agent(False, ["a", "b"]).state_dict()
+    # the third agent's states are missing in the state dict of a two-agent algorithm
+    with pytest.raises(RuntimeError, match=r"Missing key\(s\).*_submodules\.2\._optimizers"):
+        make_multi_agent(False, ["a", "b", "c"]).load_state_dict(state)
+    result = make_multi_agent(False, ["a", "b", "c"]).load_state_dict(state, strict=False)
+    assert "_submodules.2._optimizers" in result.missing_keys
+    assert result.unexpected_keys == []

@@ -20,7 +20,9 @@
   states of nested algorithms, such as the algorithm inside a wrapper like `ICMOffPolicyWrapper`
   and the agents' algorithms in `MultiAgentOffPolicyAlgorithm`/`MultiAgentOnPolicyAlgorithm`.
   Their state dicts contain these states under prefixed keys, which used to make loading fail
-  with unexpected keys. With `strict=False`, the nested states were silently dropped.
+  with unexpected keys. With `strict=False`, the nested states were silently dropped. Absent
+  optimizer states are now reported as missing keys, so `strict` decides whether they raise,
+  and the given state dict is no longer modified.
 * `BDQN` now sets the prioritized replay priority of a transition to the sum of its absolute
   per-branch TD errors, as in eq. 8 of the BDQ paper (arXiv:1711.08946). It used to take the
   absolute value of the signed sum, so errors of opposite sign in different branches cancelled:
