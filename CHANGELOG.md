@@ -2,6 +2,10 @@
 
 ## Algorithms and training
 
+* `DiscreteCRR` now weights each sampled action's log probability by its own advantage
+  coefficient in `binary` and `exp` modes. Previously, every action received the batch's
+  mean weight, so even actions with negative advantage affected the binary policy update.
+  The actor loss no longer backpropagates through the exponential weights.
 * `BDQN` now sets the prioritized replay priority of a transition to the sum of its absolute
   per-branch TD errors, as in eq. 8 of the BDQ paper (arXiv:1711.08946). It used to take the
   absolute value of the signed sum, so errors of opposite sign in different branches cancelled:
