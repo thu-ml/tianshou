@@ -283,28 +283,28 @@ class BasePolicy(nn.Module):
         def load() -> tuple[list[tuple[Tensor, Obs, Tensor]], State]:
             if buffer is None or indices is None:
                 raise ValueError("a sampled history requires its replay buffer and indices")
-            path = buffer.history(indices, length)
+            path_BT = buffer.history(indices, length)
             before = None
             if state is not None:
-                starts = path[np.arange(len(path)), (path >= 0).argmax(1)]
-                memory = buffer.read(starts, ("state",))["state"]
+                starts_B = path_BT[np.arange(len(path_BT)), (path_BT >= 0).argmax(1)]
+                memory = buffer.read(starts_B, ("state",))["state"]
                 if "state_key" in batch:
                     memory = memory[batch["state_key"]]
                 before = as_state(memory, device)
             if tail is None:
-                path = path[:, :-1]
+                path_BT = path_BT[:, :-1]
             if extra is not None:
-                path = np.concatenate((path, extra), axis=1)
-            valid = path >= 0
-            ids = path[valid]
-            if not len(ids):
+                path_BT = np.concatenate((path_BT, extra), axis=1)
+            valid_BT = path_BT >= 0
+            flat_ids = path_BT[valid_BT]
+            if not len(flat_ids):
                 return [], before
-            sizes = valid.sum(axis=1)
-            past = buffer.read(ids, ("obs", "act"))
+            sizes_B = valid_BT.sum(axis=1)
+            past = buffer.read(flat_ids, ("obs", "act"))
             if goal is not None:
-                past.obs["desired_goal"] = np.repeat(goal, sizes, 0)
+                past.obs["desired_goal"] = np.repeat(goal, sizes_B, 0)
             x, a = features(past.obs, device), features(past.act, device)
-            return split_history(x, a, sizes), before
+            return split_history(x, a, sizes_B), before
 
         return History(current, load), load()[1] if state is not None else None
 

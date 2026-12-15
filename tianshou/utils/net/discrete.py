@@ -106,8 +106,8 @@ class Dueling(nn.Module):
 
     def forward(self, z: Tensor) -> Tensor:
         """Return flattened action scores with the atom index varying fastest."""
-        a = self.advantage(z).view(len(z), -1, self.num_atoms)
-        return (self.value(z)[:, None] + a - a.mean(1, keepdim=True)).flatten(1)
+        adv_BAZ = self.advantage(z).view(len(z), -1, self.num_atoms)
+        return (self.value(z)[:, None] + adv_BAZ - adv_BAZ.mean(1, keepdim=True)).flatten(1)
 
 
 class QuantileHead(nn.Module):
@@ -150,7 +150,8 @@ class QuantileHead(nn.Module):
     def forward(self, h: Tensor, tau: Tensor) -> Tensor:
         """Map encoded features and fractions to values of shape ``[batch, actions, fractions]``."""
         cos = (self.frequencies * tau[..., None]).cos()
-        return self.head(self.embedding(cos) * h[:, None]).transpose(1, 2)
+        q_BNA = self.head(self.embedding(cos) * h[:, None])
+        return q_BNA.transpose(1, 2)
 
 
 class IntrinsicCuriosityModule(nn.Module):

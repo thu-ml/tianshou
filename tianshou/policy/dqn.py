@@ -115,14 +115,14 @@ class DQNPolicy(NStepPolicy):
         y, valid = returns.obs_next, returns.mask_next
         with torch.no_grad():
             if self.is_double:
-                v = index(_forward(self.model_old, y)[0], self.greedy(y, valid))
+                v_B = index(_forward(self.model_old, y)[0], self.greedy(y, valid))
             else:
-                v = self._action_scores(self.model_old, y, valid=valid)[0].amax(-1)
-            target = bootstrap(returns.reward, returns.discount, v)
-        q = _forward(self.model, x)[0]
-        chosen = index(q, a)
-        error = chosen - target
-        return self.td_loss(masked(q, current), chosen, error), error
+                v_B = self._action_scores(self.model_old, y, valid=valid)[0].amax(-1)
+            target_B = bootstrap(returns.reward, returns.discount, v_B)
+        q_BA = _forward(self.model, x)[0]
+        chosen_B = index(q_BA, a)
+        error_B = chosen_B - target_B
+        return self.td_loss(masked(q_BA, current), chosen_B, error_B), error_B
 
     def td_loss(self, q: Tensor, chosen: Tensor, error: Tensor) -> Tensor:
         """Compute the per-row scalar DQN loss before importance weighting.
@@ -194,8 +194,9 @@ class BranchingDQNPolicy(DQNPolicy):
         return masked(self._advantages(z), valid), state
 
     def _values(self, z: Tensor, action: Tensor) -> Tensor:
-        adv = self._advantages(z)
-        return z[:, :1] + adv.gather(-1, action[..., None]).squeeze(-1) - adv.mean(-1)
+        # Each of the D branches has A choices.
+        adv_BDA = self._advantages(z)
+        return z[:, :1] + adv_BDA.gather(-1, action[..., None]).squeeze(-1) - adv_BDA.mean(-1)
 
     def objective(
         self, x: Input, a: Tensor, returns: NStepReturn, current: Tensor | None = None
@@ -204,14 +205,14 @@ class BranchingDQNPolicy(DQNPolicy):
         y, valid = returns.obs_next, returns.mask_next
         with torch.no_grad():
             z, _ = _forward(self.model_old, y)
-            action = (
+            act_BD = (
                 self.greedy(y, valid)
                 if self.is_double
                 else masked(self._advantages(z), valid).argmax(-1)
             )
-            target = bootstrap(returns.reward, returns.discount, self._values(z, action).mean(-1))
-        error = self._values(_forward(self.model, x)[0], a) - target[:, None]
-        return error.square().mean(-1), error.abs().sum(-1)
+            target_B = bootstrap(returns.reward, returns.discount, self._values(z, act_BD).mean(-1))
+        error_BD = self._values(_forward(self.model, x)[0], a) - target_B[:, None]
+        return error_BD.square().mean(-1), error_BD.abs().sum(-1)
 
 
 def _support(num_atoms: int, low: float, high: float, device: torch.device) -> Tensor:
@@ -228,22 +229,22 @@ def _support(num_atoms: int, low: float, high: float, device: torch.device) -> T
 def _categorical_loss(
     z: Tensor, logits: Tensor, prob: Tensor, returns: NStepReturn
 ) -> tuple[Tensor, Tensor]:
-    r, d = returns.reward, returns.discount
-    prob = torch.where(d[:, None] == 0, 1 / len(z), prob)
-    ret = (r[:, None] + d[:, None] * z).clamp(z[0], z[-1])
-    hi = torch.searchsorted(z, ret).clamp_(1, len(z) - 1)
+    reward_B, discount_B = returns.reward, returns.discount
+    prob = torch.where(discount_B[:, None] == 0, 1 / len(z), prob)
+    target_BZ = (reward_B[:, None] + discount_B[:, None] * z).clamp(z[0], z[-1])
+    hi = torch.searchsorted(z, target_BZ).clamp_(1, len(z) - 1)
     lo = hi - 1
-    right = (ret - z[lo]) / (z[hi] - z[lo])
-    mass = torch.zeros_like(prob)
-    mass.scatter_add_(1, lo, prob * (1 - right))
-    mass.scatter_add_(1, hi, prob * right)
-    logp = logits.log_softmax(-1)
-    ce = -(mass * logp.masked_fill(mass == 0, 0)).sum(-1)
+    right = (target_BZ - z[lo]) / (z[hi] - z[lo])
+    mass_BZ = torch.zeros_like(prob)
+    mass_BZ.scatter_add_(1, lo, prob * (1 - right))
+    mass_BZ.scatter_add_(1, hi, prob * right)
+    logp_BZ = logits.log_softmax(-1)
+    ce_B = -(mass_BZ * logp_BZ.masked_fill(mass_BZ == 0, 0)).sum(-1)
     # Sum m log(m/p) + p - m. This avoids subtracting two entropies near equality.
-    m = mass.clamp_min(torch.finfo(mass.dtype).tiny)
-    diff = logp.detach() - m.log()
-    kl = torch.where(mass > 0, m * (diff.expm1() - diff), logp.detach().exp())
-    return ce, kl.sum(-1).clamp_min(0)
+    m = mass_BZ.clamp_min(torch.finfo(mass_BZ.dtype).tiny)
+    diff = logp_BZ.detach() - m.log()
+    kl_BZ = torch.where(mass_BZ > 0, m * (diff.expm1() - diff), logp_BZ.detach().exp())
+    return ce_B, kl_BZ.sum(-1).clamp_min(0)
 
 
 class C51Policy(DQNPolicy):
@@ -280,8 +281,8 @@ class C51Policy(DQNPolicy):
     def _action_scores(
         self, net: nn.Module, obs: Input, state: State = None, valid: Tensor | None = None
     ) -> tuple[Tensor, State]:
-        logits, state = self.logits(net, obs, state)
-        return masked(logits.softmax(-1) @ self.support, valid), state
+        logits_BAZ, state = self.logits(net, obs, state)
+        return masked(logits_BAZ.softmax(-1) @ self.support, valid), state
 
     def objective(
         self, x: Input, a: Tensor, returns: NStepReturn, current: Tensor | None = None
@@ -289,14 +290,14 @@ class C51Policy(DQNPolicy):
         """Project the target onto the support. Return cross-entropy loss and KL priority."""
         y, valid = returns.obs_next, returns.mask_next
         with torch.no_grad():
-            logits, _ = self.logits(self.model_old, y)
+            logits_BAZ, _ = self.logits(self.model_old, y)
             if self.is_double:
-                prob = index(logits, self.greedy(y, valid)).softmax(-1)
+                prob_BZ = index(logits_BAZ, self.greedy(y, valid)).softmax(-1)
             else:
-                dist = logits.softmax(-1)
-                prob = index(dist, masked(dist @ self.support, valid).argmax(-1))
-        chosen = index(self.logits(self.model, x)[0], a)
-        return _categorical_loss(self.support, chosen, prob, returns)
+                dist_BAZ = logits_BAZ.softmax(-1)
+                prob_BZ = index(dist_BAZ, masked(dist_BAZ @ self.support, valid).argmax(-1))
+        chosen_BZ = index(self.logits(self.model, x)[0], a)
+        return _categorical_loss(self.support, chosen_BZ, prob_BZ, returns)
 
 
 class Quantiles(TypedDict):
@@ -331,28 +332,29 @@ class _QuantilePolicy(DQNPolicy):
     def _prediction_and_target(self, x: Input, returns: NStepReturn) -> tuple[Quantiles, Tensor]:
         out, _ = self.distribution(self.model, x)
         with torch.no_grad():
-            v = self._target_quantiles(returns.obs_next, returns.mask_next, out["tau"])
-            target = bootstrap(returns.reward[:, None], returns.discount[:, None], v)
-        return out, target
+            v_BM = self._target_quantiles(returns.obs_next, returns.mask_next, out["tau"])
+            target_BM = bootstrap(returns.reward[:, None], returns.discount[:, None], v_BM)
+        return out, target_BM
 
     def objective(
         self, x: Input, a: Tensor, returns: NStepReturn, current: Tensor | None = None
     ) -> tuple[Tensor, Tensor]:
-        out, target = self._prediction_and_target(x, returns)
-        return self.quantile_loss(out, a, target, current)
+        out, target_BM = self._prediction_and_target(x, returns)
+        return self.quantile_loss(out, a, target_BM, current)
 
     def quantile_loss(
         self, out: Quantiles, a: Tensor, target: Tensor, current: Tensor | None
     ) -> tuple[Tensor, Tensor]:
-        pred = index(out["q"], a)
-        diff = target[:, None, :] - pred[:, :, None]
-        huber = F.smooth_l1_loss(diff, torch.zeros_like(diff), reduction="none")
-        quantile = (out["tau"][:, :, None] - (diff.detach() < 0).float()).abs()
-        loss = (huber * quantile).mean(-1).sum(-1)
-        priority = loss.detach()
+        # Average over M target quantiles, then sum over N predictions per row.
+        pred_BN = index(out["q"], a)
+        diff_BNM = target[:, None, :] - pred_BN[:, :, None]
+        huber_BNM = F.smooth_l1_loss(diff_BNM, torch.zeros_like(diff_BNM), reduction="none")
+        weight_BNM = (out["tau"][:, :, None] - (diff_BNM.detach() < 0).float()).abs()
+        loss_B = (huber_BNM * weight_BNM).mean(-1).sum(-1)
+        priority_B = loss_B.detach()
         if "loss" in out:
-            loss = loss + index(out["loss"], a)
-        return loss, priority
+            loss_B = loss_B + index(out["loss"], a)
+        return loss_B, priority_B
 
 
 class QRDQNPolicy(_QuantilePolicy):
@@ -376,9 +378,13 @@ class QRDQNPolicy(_QuantilePolicy):
     ) -> tuple[Quantiles, State]:
         """Pair the predictions with fixed interval midpoints and uniform mass."""
         raw, state = _forward(net, x, state)
-        tau = (torch.arange(self.num_quantiles, device=raw.device) + 0.5) / self.num_quantiles
-        q = raw.view(len(raw), -1, self.num_quantiles)
-        return {"q": q, "tau": tau.expand(len(raw), -1), "mass": 1 / self.num_quantiles}, state
+        tau_N = (torch.arange(self.num_quantiles, device=raw.device) + 0.5) / self.num_quantiles
+        q_BAN = raw.view(len(raw), -1, self.num_quantiles)
+        return {
+            "q": q_BAN,
+            "tau": tau_N.expand(len(raw), -1),
+            "mass": 1 / self.num_quantiles,
+        }, state
 
 
 class IQNPolicy(QRDQNPolicy):
@@ -401,9 +407,9 @@ class IQNPolicy(QRDQNPolicy):
     ) -> tuple[Quantiles, State]:
         """Draw uniform fractions and evaluate the head at each fraction."""
         net = cast(QuantileHead, net)
-        tau = torch.rand(batch_size(x), self.num_quantiles, device=self.device)
+        tau_BN = torch.rand(batch_size(x), self.num_quantiles, device=self.device)
         h, state = _forward(net.encoder, x, state)
-        return {"q": net(h, tau), "tau": tau, "mass": 1 / self.num_quantiles}, state
+        return {"q": net(h, tau_BN), "tau": tau_BN, "mass": 1 / self.num_quantiles}, state
 
 
 class FQFPolicy(_QuantilePolicy):
@@ -456,15 +462,15 @@ class FQFPolicy(_QuantilePolicy):
         """Return values at proposed midpoints and the gradient for interior boundaries."""
         net = cast(QuantileHead, net)
         h, state = _forward(net.encoder, x, state)
-        mass = net.proposal(h.detach()).softmax(-1)
-        edges = mass.cumsum(-1)
-        tau = (edges - 0.5 * mass).detach()
-        q = net(h, tau)
-        out: Quantiles = {"q": q, "tau": tau, "mass": mass.detach()[:, None]}
+        mass_BN = net.proposal(h.detach()).softmax(-1)
+        edges_BN = mass_BN.cumsum(-1)
+        tau_BN = (edges_BN - 0.5 * mass_BN).detach()
+        q_BAN = net(h, tau_BN)
+        out: Quantiles = {"q": q_BAN, "tau": tau_BN, "mass": mass_BN.detach()[:, None]}
         if torch.is_grad_enabled():
-            interior = edges[:, :-1]
+            interior_BI = edges_BN[:, :-1]  # I = N - 1 interior boundaries.
             with torch.no_grad():
-                grad = 2 * net(h, interior) - q[:, :, :-1] - q[:, :, 1:]
+                grad_BAI = 2 * net(h, interior_BI) - q_BAN[:, :, :-1] - q_BAN[:, :, 1:]
             # Inject the prescribed derivative without adding an arbitrary value to L.
-            out["loss"] = ((interior - interior.detach())[:, None] * grad).sum(-1)
+            out["loss"] = ((interior_BI - interior_BI.detach())[:, None] * grad_BAI).sum(-1)
         return out, state

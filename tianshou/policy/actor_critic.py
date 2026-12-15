@@ -94,13 +94,14 @@ class _ActorCritic(NStepPolicy):
     ) -> tuple[dict[str, float], Tensor]:
         a = batch["act"]
         with torch.no_grad():
-            v = self.target_q(returns.obs_next, returns.mask_next)
-            target = bootstrap(returns.reward, returns.discount, v)
-        q = self.values(self.critics, x, a)
-        td = q - target
-        stats = self.update_critic(batch, x, returns.obs_next, q, td)
+            v_B = self.target_q(returns.obs_next, returns.mask_next)
+            target_B = bootstrap(returns.reward, returns.discount, v_B)
+        # All C critics share one target per batch row.
+        q_CB = self.values(self.critics, x, a)
+        td_CB = q_CB - target_B
+        stats = self.update_critic(batch, x, returns.obs_next, q_CB, td_CB)
         self.updates += 1
-        return stats, td.detach().abs().amax(0)
+        return stats, td_CB.detach().abs().amax(0)
 
     def _sync_targets(self) -> None:
         soft_update(self.critics_old, self.critics, self.tau)
@@ -301,9 +302,9 @@ class SACPolicy(_ActorCritic):
         self, nets: Iterable[nn.Module], x: Input, valid: Tensor | None, mode: str
     ) -> tuple[Tensor, Tensor]:
         """Return the aggregated Q-value and log density of a fresh action per row."""
-        a, logp, _ = self.draw(x)
-        q = self.values(nets, x, a)
-        return (q.mean(0) if mode == "mean" else q.amin(0)), logp
+        act_BA, logp_B, _ = self.draw(x)
+        q_CB = self.values(nets, x, act_BA)
+        return (q_CB.mean(0) if mode == "mean" else q_CB.amin(0)), logp_B
 
     def soft_value(self, nets: Iterable[nn.Module], x: Input, valid: Tensor | None) -> Tensor:
         """Include the entropy bonus when using a soft Bellman backup."""
@@ -446,13 +447,13 @@ def _categorical_action(
 def _categorical_terms(
     actor: nn.Module, nets: Iterable[nn.Module], x: Input, valid: Tensor | None
 ) -> tuple[Tensor, Tensor]:
-    q = torch.stack([_forward(net, x)[0] for net in nets]).amin(0).detach()
-    logp = masked(_forward(actor, x)[0], valid).log_softmax(-1)
-    prob = logp.exp()
-    zero = prob == 0
-    q = q.masked_fill(zero, 0)
-    logp = logp.masked_fill(zero, 0)
-    return (prob * q).sum(-1), (prob * logp).sum(-1)
+    q_BA = torch.stack([_forward(net, x)[0] for net in nets]).amin(0).detach()
+    logp_BA = masked(_forward(actor, x)[0], valid).log_softmax(-1)
+    prob_BA = logp_BA.exp()
+    zero_BA = prob_BA == 0
+    q_BA = q_BA.masked_fill(zero_BA, 0)
+    logp_BA = logp_BA.masked_fill(zero_BA, 0)
+    return (prob_BA * q_BA).sum(-1), (prob_BA * logp_BA).sum(-1)
 
 
 class DiscreteSACPolicy(SACPolicy):

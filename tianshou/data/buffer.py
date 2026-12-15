@@ -252,16 +252,16 @@ class ReplayBuffer:
 
     def _stack(self, ids: Array, after: bool) -> Array:
         assert self.stack_num is not None
-        slots = (
+        slots_BT = (
             self.history(ids, self.stack_num)
             if after
             else self.history(ids, self.stack_num + 1)[:, :-1]
         )
-        frames = self.data["frame"][slots]
+        frames = self.data["frame"][slots_BT]
         # On an episode start, splice only the missing leading frames.
-        for row in np.flatnonzero(slots[:, 0] < 0):
-            n = int((slots[row] < 0).sum())
-            first = ids[row] if n == self.stack_num else slots[row, n]
+        for row in np.flatnonzero(slots_BT[:, 0] < 0):
+            n = int((slots_BT[row] < 0).sum())
+            first = ids[row] if n == self.stack_num else slots_BT[row, n]
             frames[row, :n] = list(self.prefix[first])[-n:]
         return frames.reshape(len(ids), self.stack_num * frames.shape[2], *frames.shape[3:])
 

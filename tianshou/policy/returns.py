@@ -174,28 +174,29 @@ class NStepPolicy(BasePolicy):
         chain = [ids]
         for _ in range(1, self.n_step):
             chain.append(buffer.next(chain[-1]))
-        links = np.stack(chain)
-        valid = np.ones_like(links, dtype=bool)
-        valid[1:] = links[1:] != links[:-1]
-        t, col = np.nonzero(valid)
+        slots_TB = np.stack(chain)
+        valid_TB = np.ones_like(slots_TB, dtype=bool)
+        valid_TB[1:] = slots_TB[1:] != slots_TB[:-1]
+        t, row = np.nonzero(valid_TB)
         fields = None if self.her or self.icm else ("rew", "terminated")
-        path = buffer.read(links[t, col], fields)
+        path = buffer.read(slots_TB[t, row], fields)
         if self.her:
-            relabel(buffer, ids, col, batch, path, self.her, self.her_ratio)
-        stop = np.full(len(ids), self.n_step, np.intp)
+            relabel(buffer, ids, row, batch, path, self.her, self.her_ratio)
+        stop_B = np.full(len(ids), self.n_step, np.intp)
         terminated = np.asarray(path["terminated"], dtype=bool)
-        np.minimum.at(stop, col[terminated], t[terminated])
-        keep = t <= stop[col]
-        t, col = t[keep], col[keep]
+        np.minimum.at(stop_B, row[terminated], t[terminated])
+        keep = t <= stop_B[row]
+        t, row = t[keep], row[keep]
         path = take(path, keep)
-        k = np.bincount(col, minlength=len(ids))
-        discount = self.gamma**k * (stop == self.n_step)
-        last = links[k - 1, np.arange(len(ids))]
-        tail = buffer.read(last, ("obs_next", "info_next"))
-        extra = None
+        steps_B = np.bincount(row, minlength=len(ids))
+        discount = self.gamma**steps_B * (stop_B == self.n_step)
+        last_B = slots_TB[steps_B - 1, np.arange(len(ids))]
+        tail = buffer.read(last_B, ("obs_next", "info_next"))
+        extra_BT = None
         if self.n_step > 1:
-            extra = np.where(np.arange(1, self.n_step) < k[:, None], links[1:].T, -1)
-        d, y, valid_actions = self._bootstrap_inputs(batch, buffer, ids, tail, discount, extra)
+            # History is batch-first and already includes the sampled step.
+            extra_BT = np.where(np.arange(1, self.n_step) < steps_B[:, None], slots_TB[1:].T, -1)
+        d, y, valid_actions = self._bootstrap_inputs(batch, buffer, ids, tail, discount, extra_BT)
         rewards, loss = path.rew, None
         if self.icm is not None:
             if preview:
@@ -204,10 +205,10 @@ class NStepPolicy(BasePolicy):
                 rewards, loss = torch.func.functional_call(self.icm, buffers, (path,))
             else:
                 rewards, loss = self.icm(path)
-        total = np.bincount(col, self.gamma**t * rewards, minlength=len(ids))
-        reward = torch.as_tensor(total, dtype=torch.float32, device=d.device)
-        if extra is not None:
-            self._add_intermediate_rewards(reward, batch, buffer, ids, extra, preview)
+        total_B = np.bincount(row, self.gamma**t * rewards, minlength=len(ids))
+        reward = torch.as_tensor(total_B, dtype=torch.float32, device=d.device)
+        if extra_BT is not None:
+            self._add_intermediate_rewards(reward, batch, buffer, ids, extra_BT, preview)
         return NStepReturn(reward, d, y, valid_actions), loss
 
     def _add_intermediate_rewards(

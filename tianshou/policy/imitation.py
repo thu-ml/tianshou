@@ -207,15 +207,16 @@ class CQLPolicy(SACPolicy):
     def penalty(self, x: Input, q: Tensor) -> Tensor:
         """Estimate the weighted Q gap using policy and uniform proposals."""
         with torch.no_grad():
-            act, logp, _ = self.draw(x, candidates=self.num_repeat_actions)
-            random = torch.empty_like(act).uniform_(-1, 1)
+            act_BRA, logp_BR, _ = self.draw(x, candidates=self.num_repeat_actions)
+            uniform_BRA = torch.empty_like(act_BRA).uniform_(-1, 1)
         # CQL Appendix F estimates the integral by averaging exp(Q / T) / density.
-        log_uniform = torch.full_like(logp, -act.shape[-1] * math.log(2))
-        value = self.values(self.critics, x, torch.cat([act, random], 1))
-        scores = (value - q[..., None]) / self.temperature - torch.cat([logp, log_uniform], 1)
-        return (
-            self.cql_weight * self.temperature * (scores.logsumexp(-1) - math.log(scores.size(-1)))
-        )
+        # K = 2R candidates per row, R from each proposal. q has shape [C, B].
+        log_uniform_BR = torch.full_like(logp_BR, -act_BRA.shape[-1] * math.log(2))
+        q_CBK = self.values(self.critics, x, torch.cat([act_BRA, uniform_BRA], 1))
+        log_density_BK = torch.cat([logp_BR, log_uniform_BR], 1)
+        scores_CBK = (q_CBK - q[..., None]) / self.temperature - log_density_BK
+        log_mean_CB = scores_CBK.logsumexp(-1) - math.log(scores_CBK.size(-1))
+        return self.cql_weight * self.temperature * log_mean_CB
 
     def update_actor(self, x: Input, a: Tensor, valid: Tensor | None) -> dict[str, float]:
         """Tune the optional temperature before weighting the actor's current draw."""
@@ -232,13 +233,13 @@ class CQLPolicy(SACPolicy):
         if self.cql_weight == 0:
             return super().update_critic(batch, x, y, q, td)
         weight = batch.get("weight")
-        gaps = self.penalty(x, q)
+        gaps_CB = self.penalty(x, q)
         stats = {}
         if self.lagrange_threshold is None:
-            penalty = weighted(gaps, weight)
+            penalty = weighted(gaps_CB, weight)
         else:
             # The budget and Q gap refer to the same distribution of states.
-            gap = weighted(gaps - self.lagrange_threshold, weight)
+            gap = weighted(gaps_CB - self.lagrange_threshold, weight)
             multiplier = self.cql_log_alpha.exp()
             stats["cql_alpha_loss"] = optimize(self.cql_alpha_optim, -multiplier * gap.detach())
             with torch.no_grad():
@@ -330,23 +331,23 @@ class BCQPolicy(_ActorCritic):
     def act(self, obs: Input, state: State, valid: Tensor | None) -> tuple[Tensor, State]:
         """Select the first critic's best candidate and carry memory for the chosen action."""
         d0, h0, c0 = split_state(state, 3)
-        a, d, h = self.perturb(self.actor, obs, self.forward_sampled_times, d0, h0)
-        scores, c = _forward(self.critics[0], obs, c0, action=a)
-        chosen = index(a, scores.squeeze(-1).argmax(-1))
+        act_BKA, d, h = self.perturb(self.actor, obs, self.forward_sampled_times, d0, h0)
+        scores, c = _forward(self.critics[0], obs, c0, action=act_BKA)
+        chosen_BA = index(act_BKA, scores.squeeze(-1).argmax(-1))
         # Only actor and critic memory can depend on the chosen action.
         if h is not None:
-            _, h = _forward(self.actor, obs, h0, action=chosen)
+            _, h = _forward(self.actor, obs, h0, action=chosen_BA)
         if c is not None:
-            _, c = _forward(self.critics[0], obs, c0, action=chosen)
-        return chosen, states(d, h, c)
+            _, c = _forward(self.critics[0], obs, c0, action=chosen_BA)
+        return chosen_BA, states(d, h, c)
 
     def target_q(self, y: Input, valid: Tensor | None) -> Tensor:
         """Maximize the weighted twin-critic value over sampled candidate actions."""
         assert self.actor_old is not None
-        a, _, _ = self.perturb(self.actor_old, y, candidates=self.num_sampled_action)
-        q = self.values(self.critics_old, y, a)
-        value = self.lmbda * q.amin(0) + (1 - self.lmbda) * q.amax(0)
-        return value.amax(-1)
+        act_BKA, _, _ = self.perturb(self.actor_old, y, candidates=self.num_sampled_action)
+        q_CBK = self.values(self.critics_old, y, act_BKA)
+        value_BK = self.lmbda * q_CBK.amin(0) + (1 - self.lmbda) * q_CBK.amax(0)
+        return value_BK.amax(-1)
 
     def actor_loss(self, x: Input, a: Tensor, valid: Tensor | None) -> Tensor:
         """Optimize perturbations against the first critic with the decoder held fixed."""
@@ -461,14 +462,14 @@ class DiscreteCQLPolicy(QRDQNPolicy):
     def _fit(
         self, batch: Columns, x: Input, returns: NStepReturn
     ) -> tuple[dict[str, float], Tensor]:
-        out, target = self._prediction_and_target(x, returns)
+        out, target_BM = self._prediction_and_target(x, returns)
         a = discrete_action(batch["act"])
         valid = mask(batch.get("info", {}))
-        td, priority = self.quantile_loss(out, a, target, valid)
+        td, priority = self.quantile_loss(out, a, target_BM, valid)
         loss = weighted(td, batch.get("weight"))
         if self.min_q_weight:
-            q = masked(out["q"].mean(-1), valid)
-            loss = loss + self.min_q_weight * F.cross_entropy(q, a)
+            q_BA = masked(out["q"].mean(-1), valid)
+            loss = loss + self.min_q_weight * F.cross_entropy(q_BA, a)
         return {"loss": optimize(self.optim, loss)}, priority
 
 
@@ -546,9 +547,9 @@ class DiscreteCRRPolicy(_ActorCritic):
 
     def _target_distribution(self, y: Input, valid: Tensor | None) -> Tensor:
         assert self.actor_old is not None and self.support is not None
-        p = masked(_forward(self.actor_old, y)[0], valid).softmax(-1).unsqueeze(-1)
-        z = _forward(self.critics_old[0], y)[0].view(len(p), -1, len(self.support))
-        return (p * z.softmax(-1).masked_fill(p == 0, 0)).sum(1)
+        prob_BA1 = masked(_forward(self.actor_old, y)[0], valid).softmax(-1).unsqueeze(-1)
+        logits_BAZ = _forward(self.critics_old[0], y)[0].view(len(prob_BA1), -1, len(self.support))
+        return (prob_BA1 * logits_BAZ.softmax(-1).masked_fill(prob_BA1 == 0, 0)).sum(1)
 
     def optimize_batch(
         self, batch: Columns, x: Input, returns: NStepReturn
@@ -560,10 +561,10 @@ class DiscreteCRRPolicy(_ActorCritic):
             stats, priority = self._step_critic(batch, x, returns)
         else:
             with torch.no_grad():
-                prob = self._target_distribution(returns.obs_next, returns.mask_next)
-            logits = _forward(self.critics[0], x)[0].view(len(prob), -1, len(self.support))
+                prob_BZ = self._target_distribution(returns.obs_next, returns.mask_next)
+            logits_BAZ = _forward(self.critics[0], x)[0].view(len(prob_BZ), -1, len(self.support))
             ce, priority = _categorical_loss(
-                self.support, index(logits, batch["act"]), prob, returns
+                self.support, index(logits_BAZ, batch["act"]), prob_BZ, returns
             )
             stats = {"critic": optimize(self.critic_optim, weighted(ce, batch.get("weight")))}
             self.updates += 1
