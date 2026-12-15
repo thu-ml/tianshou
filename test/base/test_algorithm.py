@@ -151,6 +151,16 @@ class FixedCuriosity(torch.nn.Module):
         return obs[:, 0] * self.scale, torch.zeros(len(obs), 2) * self.scale
 
 
+class NextObsCuriosity(FixedCuriosity):
+    """Curiosity model whose intrinsic reward is half the squared first component of `obs_next`."""
+
+    def forward(
+        self, s1: np.ndarray, act: np.ndarray, s2: np.ndarray
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        obs_next = torch.as_tensor(np.asarray(s2), dtype=torch.float32)
+        return 0.5 * obs_next[:, 0] ** 2 * self.scale, torch.zeros(len(obs_next), 2) * self.scale
+
+
 class ConstantQ(torch.nn.Module):
     """Q network that gives every action the same fixed value."""
 
@@ -388,6 +398,39 @@ def test_icm_off_policy_targets_keep_intrinsic_rewards_in_floating_point(
     assert returns.flatten().tolist() == expected
     assert buffer.rew.dtype == rew_dtype
     np.testing.assert_array_equal(buffer.rew, columns["rew"])
+
+
+@pytest.mark.parametrize("ignore_obs_next", [False, True])
+@pytest.mark.parametrize(
+    ("indices", "expected"),
+    [([0], [9.0]), ([1], [1.0]), ([0, 1], [9.0, 1.0])],
+    ids=["first", "last", "both"],
+)
+def test_icm_off_policy_skips_bonus_of_synthesised_obs_next(
+    ignore_obs_next: bool, indices: list[int], expected: list[float]
+) -> None:
+    icm = make_icm_dqn(NextObsCuriosity(), gamma=1.0)
+    buffer = ReplayBuffer(size=2, ignore_obs_next=ignore_obs_next)
+    # the episode 2 -> 4 -> 0 with rewards 0 and 1 and bonuses 0.5 * obs_next**2 = 8 and 0
+    for t, (obs, obs_next) in enumerate([(2.0, 4.0), (4.0, 0.0)]):
+        buffer.add(
+            Batch(
+                obs=[obs, 0.0],
+                act=0,
+                rew=float(t),
+                terminated=t == 1,
+                truncated=False,
+                obs_next=[obs_next, 0.0],
+            )
+        )
+    # without obs_next, the buffer returns obs as obs_next of the last transition: 4 -> 4
+    assert buffer[1].obs_next[0] == (4.0 if ignore_obs_next else 0.0)
+    sampled = np.array(indices)
+
+    batch = icm._preprocess_batch(buffer[sampled], buffer, sampled)
+
+    assert batch.returns.flatten().tolist() == expected
+    np.testing.assert_array_equal(buffer.rew, [0.0, 1.0])
 
 
 def create_multi_agent_buffer() -> ReplayBuffer:

@@ -186,32 +186,51 @@ class ICMOffPolicyWrapper(OffPolicyWrapperAlgorithm[TPolicy], _ICMMixin):
         the same rewards as ``batch.rew``. Only the successors outside the batch are evaluated
         again, with the model in evaluation mode, so that they neither depend on the size of
         this extra batch (e.g. with batch normalization) nor change the model's state.
+
+        For buffers created with ``ignore_obs_next=True``, the "obs_next" of a transition with
+        ``buffer.next(i) == i`` (the end of an episode or the newest transition) is the
+        observation of the transition itself, so such transitions get no intrinsic reward.
         """
         intrinsic_rew = self._icm_preprocess_batch(batch)
         indices = np.asarray(indices)
         sampled_rows, first_sample, sample_to_row = np.unique(
             indices, return_index=True, return_inverse=True
         )
-        sampled_row_rew = intrinsic_rew[first_sample]
+        sampled_row_rew = intrinsic_rew[first_sample] * self._has_obs_next(buffer, sampled_rows)
         batch.rew = batch.policy.orig_rew + sampled_row_rew[sample_to_row.reshape(-1)]
         batch_obs, batch_obs_next = batch.obs, batch.obs_next
 
         def intrinsic_rewards(reward_indices: np.ndarray) -> np.ndarray:
             successor_rows = np.setdiff1d(reward_indices, sampled_rows)
-            rows, row_rew = sampled_rows, sampled_row_rew
-            if len(successor_rows) > 0:
-                successors = buffer[successor_rows]
+            # successors without an actual obs_next (see _has_obs_next) get no intrinsic reward
+            successor_rew = np.zeros(len(successor_rows), dtype=sampled_row_rew.dtype)
+            evaluated = self._has_obs_next(buffer, successor_rows)
+            if evaluated.any():
+                successors = buffer[successor_rows[evaluated]]
                 obs = self._as_batch_obs(successors.obs, batch_obs)
                 obs_next = self._as_batch_obs(successors.obs_next, batch_obs_next)
                 with torch.no_grad(), torch_train_mode(self.model, False):
                     mse_loss, _ = self.model(obs, successors.act, obs_next)
-                rows = np.concatenate([rows, successor_rows])
-                row_rew = np.concatenate([row_rew, to_numpy(mse_loss * self.reward_scale)])
+                successor_rew[evaluated] = to_numpy(mse_loss * self.reward_scale)
+            rows = np.concatenate([sampled_rows, successor_rows])
+            row_rew = np.concatenate([sampled_row_rew, successor_rew])
             order = np.argsort(rows)
             return row_rew[order][np.searchsorted(rows[order], reward_indices)]
 
         with nstep_reward_bonus(buffer, intrinsic_rewards):
             return super()._preprocess_batch(batch, buffer, indices)
+
+    @staticmethod
+    def _has_obs_next(buffer: ReplayBuffer, indices: np.ndarray) -> np.ndarray:
+        """Return whether the "obs_next" of buffer[indices] is an actual next observation.
+
+        A buffer created with ``ignore_obs_next=True`` reads "obs_next" from
+        :meth:`ReplayBuffer.next`, which returns the index itself at the end of an episode and
+        for the newest transition. There "obs_next" is the transition's own observation.
+        """
+        if buffer.options["ignore_obs_next"]:
+            return buffer.next(indices) != indices
+        return np.ones(len(indices), dtype=bool)
 
     @staticmethod
     def _as_batch_obs(stored_obs: Any, batch_obs: Any) -> Any:
