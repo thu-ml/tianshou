@@ -199,3 +199,46 @@ def test_state_dict_without_lr_schedulers_omits_key() -> None:
     assert DQN._STATE_DICT_KEY_LR_SCHEDULERS not in state
     # state dicts without the key, as in older checkpoints, still load with schedulers
     make_dqn().load_state_dict(state, strict=True)
+
+
+@pytest.mark.parametrize("on_policy", [True, False], ids=["ppo", "dqn"])
+def test_load_state_dict_restores_nested_algorithms(on_policy: bool, tmp_path: Path) -> None:
+    env = Mock(agents=["a", "b", "c"], agent_idx={"a": 0, "b": 1, "c": 2})
+
+    def make_marl() -> MultiAgentOnPolicyAlgorithm | MultiAgentOffPolicyAlgorithm:
+        # agents a and b share an algorithm wrapped twice, so its states are saved under two paths
+        if on_policy:
+            shared = ScheduledOnPolicyWrapper(ScheduledOnPolicyWrapper(make_ppo()))
+            return MultiAgentOnPolicyAlgorithm(algorithms=[shared, shared, make_ppo()], env=env)
+        shared = ScheduledOffPolicyWrapper(ScheduledOffPolicyWrapper(make_dqn()))
+        return MultiAgentOffPolicyAlgorithm(algorithms=[shared, shared, make_dqn()], env=env)
+
+    def update(marl: MultiAgentOnPolicyAlgorithm | MultiAgentOffPolicyAlgorithm) -> None:
+        buffer = ReplayBuffer(size=6)
+        for i, agent_id in enumerate(["a", "b", "c"] * 2):
+            obs = Batch(agent_id=agent_id, obs=[i])
+            buffer.add(
+                Batch(obs=obs, obs_next=obs, act=0, rew=[1.0] * 3, terminated=True, truncated=False)
+            )
+        with policy_within_training_step(marl.policy):
+            if isinstance(marl, MultiAgentOnPolicyAlgorithm):
+                marl.update(buffer, batch_size=2, repeat=1)
+            else:
+                marl.update(buffer, sample_size=0)
+
+    saved = make_marl()
+    update(saved)
+    checkpoint_path = tmp_path / "checkpoint.pt"
+    torch.save(saved.state_dict(), checkpoint_path)
+    resumed = make_marl()
+    resumed.load_state_dict(torch.load(checkpoint_path, weights_only=True), strict=True)
+    update(resumed)
+
+    outer = resumed.get_algorithm("a")
+    assert isinstance(outer, ScheduledOnPolicyWrapper | ScheduledOffPolicyWrapper)
+    inner = outer.wrapped_algorithm
+    assert isinstance(inner, ScheduledOnPolicyWrapper | ScheduledOffPolicyWrapper)
+    owners = (outer, inner, inner.wrapped_algorithm, resumed.get_algorithm("c"))
+    # the linear decay of every nested algorithm continues from the checkpoint
+    lrs = [owner.lr_schedulers[0].optimizer.param_groups[0]["lr"] for owner in owners]
+    assert lrs == pytest.approx([1e-4] * 4)

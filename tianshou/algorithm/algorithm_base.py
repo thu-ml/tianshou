@@ -538,17 +538,15 @@ class Algorithm(torch.nn.Module, Generic[TPolicy, TTrainerParams], ABC):
 
         return d
 
-    def load_state_dict(
-        self, state_dict: Mapping[str, Any], strict: bool = True, assign: bool = False
-    ) -> _IncompatibleKeys:
-        # don't override type in annotation since it's is declared as Mapping in nn.Module
-        state_dict = cast(dict[str, Any], state_dict)
-        # restore optimizer states
-        optimizers_state_dict = state_dict.pop(self._STATE_DICT_KEY_OPTIMIZERS)
+    def _restore_optimizer_states(self, state_dict: dict[str, Any], prefix: str) -> None:
+        """Removes the optimizer and learning rate scheduler states of this algorithm from the
+        given state dict and restores them.
+        """
+        optimizers_state_dict = state_dict.pop(prefix + self._STATE_DICT_KEY_OPTIMIZERS)
         for optim, optim_state in zip(self._optimizers, optimizers_state_dict, strict=True):
             optim.load_state_dict(optim_state)
         # restore learning rate scheduler states (absent in checkpoints of older versions)
-        lr_scheduler_states = state_dict.pop(self._STATE_DICT_KEY_LR_SCHEDULERS, None)
+        lr_scheduler_states = state_dict.pop(prefix + self._STATE_DICT_KEY_LR_SCHEDULERS, None)
         if lr_scheduler_states is not None:
             if len(lr_scheduler_states) == len(self.lr_schedulers):
                 for lr_scheduler, lr_scheduler_state in zip(
@@ -557,10 +555,22 @@ class Algorithm(torch.nn.Module, Generic[TPolicy, TTrainerParams], ABC):
                     lr_scheduler.load_state_dict(lr_scheduler_state)
             else:
                 logger.warning(
-                    f"Not restoring learning rate schedulers: the state dict contains "
-                    f"{len(lr_scheduler_states)}, but the algorithm has {len(self.lr_schedulers)}.",
+                    f"Not restoring learning rate schedulers{f' of {prefix[:-1]}' if prefix else ''}: "
+                    f"the state dict contains {len(lr_scheduler_states)}, but the algorithm has "
+                    f"{len(self.lr_schedulers)}.",
                 )
 
+    def load_state_dict(
+        self, state_dict: Mapping[str, Any], strict: bool = True, assign: bool = False
+    ) -> _IncompatibleKeys:
+        # don't override type in annotation since it's is declared as Mapping in nn.Module
+        state_dict = cast(dict[str, Any], state_dict)
+        # restore the states of this algorithm and of nested algorithms (e.g. the algorithms of
+        # wrapper and multi-agent algorithms), whose keys have the module path as prefix.
+        # Duplicates are kept, as the states of a shared algorithm are saved under every path.
+        for name, module in self.named_modules(remove_duplicate=False):
+            if isinstance(module, Algorithm):
+                module._restore_optimizer_states(state_dict, prefix=f"{name}." if name else "")
         return super().load_state_dict(state_dict, strict=strict, assign=assign)
 
     def _preprocess_batch(
