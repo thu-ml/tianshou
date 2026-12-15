@@ -151,16 +151,6 @@ class FixedCuriosity(torch.nn.Module):
         return obs[:, 0] * self.scale, torch.zeros(len(obs), 2) * self.scale
 
 
-class NextObsCuriosity(FixedCuriosity):
-    """Curiosity model whose intrinsic reward is half the squared first component of `obs_next`."""
-
-    def forward(
-        self, s1: np.ndarray, act: np.ndarray, s2: np.ndarray
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        obs_next = torch.as_tensor(np.asarray(s2), dtype=torch.float32)
-        return 0.5 * obs_next[:, 0] ** 2 * self.scale, torch.zeros(len(obs_next), 2) * self.scale
-
-
 class ConstantQ(torch.nn.Module):
     """Q network that gives every action the same fixed value."""
 
@@ -429,9 +419,10 @@ def test_icm_off_policy_targets_keep_intrinsic_rewards_in_floating_point(
 def test_icm_off_policy_skips_bonus_of_synthesised_obs_next(
     ignore_obs_next: bool, indices: list[int], expected: list[float]
 ) -> None:
-    icm = make_icm_dqn(NextObsCuriosity(), gamma=1.0)
+    icm = make_icm_dqn(make_zero_forward_icm_module(), gamma=1.0)
     buffer = ReplayBuffer(size=2, ignore_obs_next=ignore_obs_next)
-    # the episode 2 -> 4 -> 0 with rewards 0 and 1 and bonuses 0.5 * obs_next**2 = 8 and 0
+    # the episode 2 -> 4 -> 0 with rewards 0 and 1; the forward loss of the real module,
+    # 0.5 * |obs_next|**2 here, gives the bonuses 8 and 0
     for t, (obs, obs_next) in enumerate([(2.0, 4.0), (4.0, 0.0)]):
         buffer.add(
             Batch(
