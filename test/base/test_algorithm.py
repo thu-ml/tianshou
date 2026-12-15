@@ -1,4 +1,5 @@
 from collections.abc import Callable
+from pathlib import Path
 from unittest.mock import Mock
 
 import gymnasium as gym
@@ -44,11 +45,11 @@ def make_ppo() -> PPO:
     return PPO(policy=policy, critic=DiscreteCritic(preprocess_net=net), optim=scheduled_adam())
 
 
-def make_dqn() -> DQN:
+def make_dqn(optim: AdamOptimizerFactory | None = None) -> DQN:
     policy = DiscreteQLearningPolicy(
         model=Net(state_shape=1, action_shape=2), action_space=gym.spaces.Discrete(2)
     )
-    return DQN(policy=policy, optim=scheduled_adam())
+    return DQN(policy=policy, optim=optim or scheduled_adam())
 
 
 def create_replay_buffer() -> ReplayBuffer:
@@ -165,3 +166,36 @@ def test_multi_agent_steps_schedulers_once_per_updated_algorithm(on_policy: bool
 
         lrs = [owner.lr_schedulers[0].optimizer.param_groups[0]["lr"] for owner in owners]
         assert lrs == pytest.approx([shared_lr, shared_lr, other_lr])
+
+
+@pytest.mark.parametrize("make_algorithm", [make_ppo, make_dqn])
+def test_load_state_dict_restores_lr_schedulers(
+    make_algorithm: Callable[[], PPO | DQN],
+    tmp_path: Path,
+) -> None:
+    def update(algorithm: PPO | DQN) -> None:
+        with policy_within_training_step(algorithm.policy):
+            if isinstance(algorithm, PPO):
+                algorithm.update(create_replay_buffer(), batch_size=2, repeat=1)
+            else:
+                algorithm.update(create_replay_buffer(), sample_size=0)
+
+    saved = make_algorithm()
+    update(saved)
+    # round trip through disk with the default safe loading of PyTorch >= 2.6
+    checkpoint_path = tmp_path / "checkpoint.pt"
+    torch.save(saved.state_dict(), checkpoint_path)
+    resumed = make_algorithm()
+    resumed.load_state_dict(torch.load(checkpoint_path, weights_only=True))
+    update(resumed)
+
+    # the linear decay continues from the checkpoint (3e-4 -> 2e-4 -> 1e-4)
+    assert resumed.lr_schedulers[0].optimizer.param_groups[0]["lr"] == pytest.approx(1e-4)
+
+
+def test_state_dict_without_lr_schedulers_omits_key() -> None:
+    # keeps state dicts of unscheduled runs loadable by older versions
+    state = make_dqn(optim=AdamOptimizerFactory(lr=3e-4)).state_dict()
+    assert DQN._STATE_DICT_KEY_LR_SCHEDULERS not in state
+    # state dicts without the key, as in older checkpoints, still load with schedulers
+    make_dqn().load_state_dict(state, strict=True)

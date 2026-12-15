@@ -6,6 +6,16 @@
   coefficient in `binary` and `exp` modes. Previously, every action received the batch's
   mean weight, so even actions with negative advantage affected the binary policy update.
   The actor loss no longer backpropagates through the exponential weights.
+* `Algorithm.state_dict()` now includes the state of the learning rate schedulers, and
+  `Algorithm.load_state_dict()` restores it. Resuming from a checkpoint used to restart the
+  schedule: with `LRSchedulerFactoryLinear` over 10 updates, a run resumed after 3 updates
+  had a learning rate of 0.7 times the initial one after 6 updates instead of 0.4.
+  State dicts without scheduler states still load. The new `_lr_schedulers` key is only
+  written for algorithms with schedulers; older Tianshou versions reject it unless
+  `strict=False` is passed. `LRSchedulerFactoryLinear` now
+  computes the learning rate as a Python float rather than a NumPy scalar, so checkpoints of
+  runs with linear decay load with `torch.load(..., weights_only=True)`, the default since
+  PyTorch 2.6.
 * `BDQN` now sets the prioritized replay priority of a transition to the sum of its absolute
   per-branch TD errors, as in eq. 8 of the BDQ paper (arXiv:1711.08946). It used to take the
   absolute value of the signed sum, so errors of opposite sign in different branches cancelled:

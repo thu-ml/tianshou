@@ -1,8 +1,8 @@
+import math
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable
 from typing import Any, Self, TypeAlias
 
-import numpy as np
 import torch
 from sensai.util.string import ToStringMixin
 from torch.optim import Adam, RMSprop
@@ -36,7 +36,7 @@ class LRSchedulerFactoryLinear(LRSchedulerFactory):
     class _LRLambda:
         def __init__(self, parent: "LRSchedulerFactoryLinear"):
             self.max_update_num = (
-                np.ceil(parent.epoch_num_steps / parent.collection_step_num_env_steps)
+                math.ceil(parent.epoch_num_steps / parent.collection_step_num_env_steps)
                 * parent.num_epochs
             )
 
