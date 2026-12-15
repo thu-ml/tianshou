@@ -452,13 +452,11 @@ def test_icm_off_policy_discards_overflowing_bonus_of_synthesised_obs_next() -> 
         Batch(obs=[1e19, 0.0], act=0, rew=1.0, terminated=True, truncated=False, obs_next=[0, 0])
     )
     indices = np.array([0])
-    # obs_next is the transition's own observation, whose bonus 8 * 0.5 * 1e38 overflows
-    with torch.no_grad():
-        mse_loss, _ = icm.model(buffer.obs, buffer.act, buffer.obs)
-    assert torch.isinf(mse_loss * 8.0).all()
 
     batch = icm._preprocess_batch(buffer[indices], buffer, indices)
 
+    # obs_next is the transition's own observation, whose bonus 8 * 0.5 * 1e38 overflows
+    assert torch.isinf(batch.policy.mse_loss * icm.reward_scale).all()
     assert batch.rew.tolist() == [1.0]
     assert batch.returns.flatten().tolist() == [1.0]
 
