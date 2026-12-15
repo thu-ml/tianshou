@@ -362,7 +362,7 @@ def test_icm_off_policy_targets_keep_intrinsic_rewards_in_floating_point(
         reward_scale=1.0,
         forward_loss_weight=0.2,
     )
-    columns = {
+    columns: dict[str, np.ndarray] = {
         "obs": np.array([[b, 0.0] for b in bonus], dtype=np.float32),
         "act": np.zeros(3, dtype=np.int64),
         "rew": np.array(rew, dtype=rew_dtype),
