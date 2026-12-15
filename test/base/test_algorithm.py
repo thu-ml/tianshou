@@ -1,6 +1,5 @@
 from collections.abc import Callable
 from pathlib import Path
-from typing import Any
 from unittest.mock import Mock
 
 import gymnasium as gym
@@ -151,20 +150,6 @@ class FixedCuriosity(torch.nn.Module):
         return obs[:, 0] * self.scale, torch.zeros(len(obs), 2) * self.scale
 
 
-class ConstantQ(torch.nn.Module):
-    """Q network that gives every action the same fixed value."""
-
-    def __init__(self, value: float) -> None:
-        super().__init__()
-        self.value = value
-        self.bias = torch.nn.Parameter(torch.zeros(2))
-
-    def forward(
-        self, obs: np.ndarray, state: Any = None, info: Any = None
-    ) -> tuple[torch.Tensor, Any]:
-        return torch.full((len(obs), 2), self.value) + 0 * self.bias, state
-
-
 def make_icm_dqn(
     model: torch.nn.Module,
     gamma: float = 0.99,
@@ -208,20 +193,12 @@ def make_zero_forward_icm_module() -> IntrinsicCuriosityModule:
 def test_icm_off_policy_targets_include_intrinsic_rewards(
     n_step: int, expected: list[float]
 ) -> None:
-    dqn = DQN(
-        policy=DiscreteQLearningPolicy(model=ConstantQ(4.0), action_space=gym.spaces.Discrete(2)),
-        optim=AdamOptimizerFactory(),
-        gamma=0.5,
-        n_step_return_horizon=n_step,
-    )
-    icm = ICMOffPolicyWrapper(
-        wrapped_algorithm=dqn,
-        model=FixedCuriosity(),  # type: ignore[arg-type]
-        optim=AdamOptimizerFactory(),
-        lr_scale=1.0,
-        reward_scale=1.0,
-        forward_loss_weight=0.2,
-    )
+    icm = make_icm_dqn(FixedCuriosity(), gamma=0.5, n_step=n_step)
+    # this assumes that the helper's Q network is a single linear layer: Q = 4 for all inputs
+    weight, bias = icm.wrapped_algorithm.policy.parameters()
+    with torch.no_grad():
+        weight.zero_()
+        bias.fill_(4.0)
     buffer = ReplayBuffer(size=6)
     # a finished episode of four steps, then an unfinished one; rewards 1 plus these bonuses
     for t, bonus in enumerate([0.5, 0.25, 1.0, 2.0, 0.75, 1.5]):
@@ -285,20 +262,9 @@ def test_icm_off_policy_targets_use_horizon_of_nested_algorithm(wrapped: bool) -
 
 def test_icm_off_policy_targets_reuse_intrinsic_rewards_of_batch() -> None:
     torch.manual_seed(0)
-    dqn = DQN(
-        policy=DiscreteQLearningPolicy(
-            model=Net(state_shape=2, action_shape=2), action_space=gym.spaces.Discrete(2)
-        ),
-        optim=AdamOptimizerFactory(),
-    )
     feature_net = torch.nn.Sequential(torch.nn.Linear(2, 8), torch.nn.Dropout(0.5))
-    icm = ICMOffPolicyWrapper(
-        wrapped_algorithm=dqn,
-        model=IntrinsicCuriosityModule(feature_net=feature_net, feature_dim=8, action_dim=2),
-        optim=AdamOptimizerFactory(),
-        lr_scale=1.0,
-        reward_scale=1.0,
-        forward_loss_weight=0.2,
+    icm = make_icm_dqn(
+        IntrinsicCuriosityModule(feature_net=feature_net, feature_dim=8, action_dim=2), n_step=1
     )
     rng = np.random.default_rng(0)
     buffer = ReplayBuffer(size=16)
