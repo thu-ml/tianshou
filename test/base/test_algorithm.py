@@ -8,6 +8,7 @@ import torch
 
 from tianshou.algorithm import DQN, PPO, ICMOnPolicyWrapper
 from tianshou.algorithm.algorithm_base import (
+    Algorithm,
     OffPolicyAlgorithm,
     OffPolicyWrapperAlgorithm,
     OnPolicyAlgorithm,
@@ -180,9 +181,6 @@ def test_load_state_dict_restores_lr_schedulers(
             else:
                 algorithm.update(create_replay_buffer(), sample_size=0)
 
-    def lr(algorithm: PPO | DQN) -> float:
-        return algorithm.lr_schedulers[0].optimizer.param_groups[0]["lr"]
-
     saved = make_algorithm()
     update(saved)
     # round trip through disk with the default safe loading of PyTorch >= 2.6
@@ -193,4 +191,13 @@ def test_load_state_dict_restores_lr_schedulers(
     update(resumed)
 
     # the linear decay continues from the checkpoint (3e-4 -> 2e-4 -> 1e-4)
-    assert lr(resumed) == pytest.approx(1e-4)
+    assert resumed.lr_schedulers[0].optimizer.param_groups[0]["lr"] == pytest.approx(1e-4)
+
+
+def test_state_dict_without_lr_schedulers_omits_key() -> None:
+    # keeps state dicts of unscheduled runs loadable by older versions
+    policy = DiscreteQLearningPolicy(
+        model=Net(state_shape=1, action_shape=2), action_space=gym.spaces.Discrete(2)
+    )
+    dqn = DQN(policy=policy, optim=AdamOptimizerFactory(lr=3e-4))
+    assert Algorithm._STATE_DICT_KEY_LR_SCHEDULERS not in dqn.state_dict()

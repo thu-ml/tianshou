@@ -529,10 +529,12 @@ class Algorithm(torch.nn.Module, Generic[TPolicy, TTrainerParams], ABC):
         assert opt_key not in d
         d[opt_key] = [o.state_dict() for o in self._optimizers]
 
-        # add learning rate scheduler states
-        lr_scheduler_key = prefix + self._STATE_DICT_KEY_LR_SCHEDULERS
-        assert lr_scheduler_key not in d
-        d[lr_scheduler_key] = [s.state_dict() for s in self.lr_schedulers]
+        # add learning rate scheduler states (omitted without schedulers, so that such state
+        # dicts remain loadable by older versions)
+        if self.lr_schedulers:
+            lr_scheduler_key = prefix + self._STATE_DICT_KEY_LR_SCHEDULERS
+            assert lr_scheduler_key not in d
+            d[lr_scheduler_key] = [s.state_dict() for s in self.lr_schedulers]
 
         return d
 
