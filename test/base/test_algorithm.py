@@ -1,4 +1,5 @@
 from collections.abc import Callable
+from pathlib import Path
 from unittest.mock import Mock
 
 import gymnasium as gym
@@ -170,6 +171,7 @@ def test_multi_agent_steps_schedulers_once_per_updated_algorithm(on_policy: bool
 @pytest.mark.parametrize("make_algorithm", [make_ppo, make_dqn])
 def test_load_state_dict_restores_lr_schedulers(
     make_algorithm: Callable[[], PPO | DQN],
+    tmp_path: Path,
 ) -> None:
     def update(algorithm: PPO | DQN) -> None:
         with policy_within_training_step(algorithm.policy):
@@ -183,8 +185,11 @@ def test_load_state_dict_restores_lr_schedulers(
 
     saved = make_algorithm()
     update(saved)
+    # round trip through disk with the default safe loading of PyTorch >= 2.6
+    checkpoint_path = tmp_path / "checkpoint.pt"
+    torch.save(saved.state_dict(), checkpoint_path)
     resumed = make_algorithm()
-    resumed.load_state_dict(saved.state_dict())
+    resumed.load_state_dict(torch.load(checkpoint_path, weights_only=True))
     update(resumed)
 
     # the linear decay continues from the checkpoint (3e-4 -> 2e-4 -> 1e-4)
