@@ -278,6 +278,10 @@ class QLearningOffPolicyAlgorithm(
             next_q.masked_fill_(~has_action, 0.0)
         return next_q
 
+    @property
+    def _return_horizon(self) -> int:
+        return self.n_step
+
     def _preprocess_batch(
         self,
         batch: RolloutBatchProtocol,

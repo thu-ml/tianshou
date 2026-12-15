@@ -176,6 +176,10 @@ class DiscreteBCQ(
             self.model_old = self._add_lagged_network(self.policy.model)
         self._weight_reg = imitation_logits_penalty
 
+    @property
+    def _return_horizon(self) -> int:
+        return self.n_step
+
     def _preprocess_batch(
         self,
         batch: RolloutBatchProtocol,

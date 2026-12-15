@@ -276,6 +276,10 @@ class ActorCriticOffPolicyAlgorithm(
         optimizer.step(critic_loss)
         return td, critic_loss
 
+    @property
+    def _return_horizon(self) -> int:
+        return self.n_step_return_horizon
+
     def _preprocess_batch(
         self,
         batch: RolloutBatchProtocol,

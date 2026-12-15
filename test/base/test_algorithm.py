@@ -155,6 +155,7 @@ def make_icm_dqn(
     gamma: float = 0.99,
     n_step: int = 2,
     reward_scale: float = 1.0,
+    wrap: Callable[[DQN], OffPolicyAlgorithm] | None = None,
 ) -> ICMOffPolicyWrapper:
     dqn = DQN(
         policy=DiscreteQLearningPolicy(
@@ -165,7 +166,7 @@ def make_icm_dqn(
         n_step_return_horizon=n_step,
     )
     return ICMOffPolicyWrapper(
-        wrapped_algorithm=dqn,
+        wrapped_algorithm=dqn if wrap is None else wrap(dqn),
         model=model,  # type: ignore[arg-type]
         optim=AdamOptimizerFactory(),
         lr_scale=1.0,
@@ -223,21 +224,15 @@ def test_icm_off_policy_targets_include_intrinsic_rewards(
 
 @pytest.mark.parametrize("wrapped", [False, True], ids=["dqn", "wrapped-dqn"])
 def test_icm_off_policy_targets_use_horizon_of_nested_algorithm(wrapped: bool) -> None:
-    dqn = DQN(
-        policy=DiscreteQLearningPolicy(
-            model=Net(state_shape=2, action_shape=2), action_space=gym.spaces.Discrete(2)
-        ),
-        optim=AdamOptimizerFactory(),
-        gamma=1.0,
-        n_step_return_horizon=3,
-    )
-    icm = ICMOffPolicyWrapper(
-        wrapped_algorithm=ScheduledOffPolicyWrapper(dqn) if wrapped else dqn,
-        model=FixedCuriosity(),  # type: ignore[arg-type]
-        optim=AdamOptimizerFactory(),
-        lr_scale=1.0,
-        reward_scale=1.0,
-        forward_loss_weight=0.2,
+    class ReverseSamples(ScheduledOffPolicyWrapper):
+        def _preprocess_batch(
+            self, batch: RolloutBatchProtocol, buffer: ReplayBuffer, indices: np.ndarray
+        ) -> RolloutBatchProtocol:
+            order = np.array([1, 0])
+            return super()._preprocess_batch(batch[order], buffer, indices[order])
+
+    icm = make_icm_dqn(
+        FixedCuriosity(), gamma=1.0, n_step=3, wrap=ReverseSamples if wrapped else None
     )
     buffer = ReplayBuffer(size=3)
     for t, bonus in enumerate([0.5, 2.0, 4.5]):
@@ -251,12 +246,12 @@ def test_icm_off_policy_targets_use_horizon_of_nested_algorithm(wrapped: bool) -
                 obs_next=[0.0, 0.0],
             )
         )
-    # sample only the first transition, so its successors are not part of the batch
-    indices = np.array([0])
+    # The last row is outside the batch. The wrapper also reorders the sampled rewards.
+    indices = np.array([0, 1] if wrapped else [0])
 
     returns = icm._preprocess_batch(buffer[indices], buffer, indices).returns
 
-    assert returns.flatten().tolist() == pytest.approx([7.0])
+    assert returns.flatten().tolist() == ([6.5, 7.0] if wrapped else [7.0])
     np.testing.assert_array_equal(buffer.rew, np.zeros(3))
 
 
@@ -337,17 +332,20 @@ def test_icm_off_policy_evaluates_lone_successor_with_batch_norm(
 
 
 @pytest.mark.parametrize(
-    ("rew_dtype", "rew", "bonus", "expected"),
+    ("rew", "bonus", "expected"),
     [
-        (np.int16, [1, 1, 1], [0.5, 0.5, 0.25], [1.5, 2.75]),
-        (np.float16, [2048.0, 2048.0, 0.0], [0.5, 0.5, 0.0], [2048.5, 2048.5]),
-        (np.float16, [65504.0, 65504.0, 0.0], [14499.0, 14499.0, 0.0], [80003.0, 80003.0]),
+        (np.array([[1], [2], [3]], dtype=np.int16), [0.5, 0.5, 0.25], [1.5, 5.75]),
+        (np.array([2048, 2048, 0], dtype=np.float16), [0.5, 0.5, 0.0], [2048.5, 2048.5]),
+        (
+            np.array([65504, 65504, 0], dtype=np.float16),
+            [14499.0, 14499.0, 0.0],
+            [80003.0, 80003.0],
+        ),
     ],
     ids=["int16", "float16-rounding", "float16-overflow"],
 )
 def test_icm_off_policy_targets_keep_intrinsic_rewards_in_floating_point(
-    rew_dtype: type,
-    rew: list[float],
+    rew: np.ndarray,
     bonus: list[float],
     expected: list[float],
     tmp_path: Path,
@@ -356,7 +354,7 @@ def test_icm_off_policy_targets_keep_intrinsic_rewards_in_floating_point(
     columns: dict[str, np.ndarray] = {
         "obs": np.array([[b, 0.0] for b in bonus], dtype=np.float32),
         "act": np.zeros(3, dtype=np.int64),
-        "rew": np.array(rew, dtype=rew_dtype),
+        "rew": rew,
         "terminated": np.array([True, False, True]),
         "truncated": np.array([False, False, False]),
         "done": np.array([True, False, True]),
@@ -372,8 +370,7 @@ def test_icm_off_policy_targets_keep_intrinsic_rewards_in_floating_point(
     returns = icm._preprocess_batch(buffer[indices], buffer, indices).returns
 
     assert returns.flatten().tolist() == expected
-    assert buffer.rew.dtype == rew_dtype
-    np.testing.assert_array_equal(buffer.rew, columns["rew"])
+    np.testing.assert_array_equal(buffer.rew, rew, strict=True)
 
 
 @pytest.mark.parametrize("ignore_obs_next", [False, True])

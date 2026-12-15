@@ -13,7 +13,7 @@ from tianshou.algorithm.algorithm_base import (
     TPolicy,
     TrainingStats,
     TrainingStatsWrapper,
-    nstep_reward_bonus,
+    _nstep_inputs,
 )
 from tianshou.algorithm.optim import OptimizerFactory
 from tianshou.data import Batch, ReplayBuffer, to_numpy, to_torch
@@ -173,68 +173,49 @@ class ICMOffPolicyWrapper(OffPolicyWrapperAlgorithm[TPolicy], _ICMMixin):
         buffer: ReplayBuffer,
         indices: np.ndarray,
     ) -> RolloutBatchProtocol:
-        """Add the intrinsic rewards, then pre-process the batch with the wrapped algorithm.
+        """Prepare rewards for the wrapped algorithm without changing replay."""
+        steps, rewards = _nstep_inputs(batch, buffer, indices, self._return_horizon)
+        bonus = self._intrinsic_rewards(batch, buffer, steps)
+        rewards = rewards.astype(np.result_type(rewards, np.float32), copy=False) + bonus
+        batch.rew = rewards[0]
+        # Store samples on the leading axis, so subsetting or reordering the batch is safe.
+        batch["nstep_input"] = Batch(indices=steps.T, rew=rewards.T)
+        try:
+            processed = super()._preprocess_batch(batch, buffer, indices)
+        finally:
+            batch.pop("nstep_input")
+        if processed is not batch:
+            processed.pop("nstep_input")
+        return processed
 
-        Off-policy algorithms compute their (n-step) targets from the rewards stored in the
-        buffer rather than from ``batch.rew``. While the wrapped algorithm pre-processes the
-        batch, the intrinsic rewards are therefore added to the rewards that
-        :meth:`~tianshou.algorithm.algorithm_base.Algorithm.compute_nstep_return` gathers from
-        the buffer (see :func:`~tianshou.algorithm.algorithm_base.nstep_reward_bonus`). This
-        happens in floating point, and the rewards stored in the buffer are not modified.
-
-        The sampled transitions keep the intrinsic rewards computed for the ICM losses (one
-        value per buffer row if a row is sampled several times), so that the targets use
-        the same rewards as ``batch.rew``. Only the successors outside the batch are evaluated
-        again. They are evaluated with the model in evaluation mode, so that they do not change
-        the model's state, and together with the sampled transitions, so that layers that
-        still use batch statistics in evaluation mode (e.g. batch normalization without
-        running statistics) never see a single row.
-
-        For buffers created with ``ignore_obs_next=True``, the "obs_next" of a transition with
-        ``buffer.next(i) == i`` (the end of an episode or the newest transition) is the
-        observation of the transition itself, so such transitions get no intrinsic reward.
-        """
-        intrinsic_rew = self._icm_preprocess_batch(batch)
-        indices = np.asarray(indices)
-        sampled_rows, first_sample, sample_to_row = np.unique(
-            indices, return_index=True, return_inverse=True
-        )
-        # select rather than multiply, so that a discarded inf or NaN bonus does not become NaN
-        sampled_row_rew = np.where(
-            self._has_obs_next(buffer, sampled_rows), intrinsic_rew[first_sample], 0.0
-        ).astype(intrinsic_rew.dtype)
-        batch.rew = batch.policy.orig_rew + sampled_row_rew[sample_to_row.reshape(-1)]
-        batch_inputs = Batch(obs=batch.obs, act=batch.act, obs_next=batch.obs_next)
-
-        def intrinsic_rewards(reward_indices: np.ndarray) -> np.ndarray:
-            successor_rows = np.setdiff1d(reward_indices, sampled_rows)
-            # successors without an actual obs_next (see _has_obs_next) get no intrinsic reward
-            successor_rew = np.zeros(len(successor_rows), dtype=sampled_row_rew.dtype)
-            evaluated = self._has_obs_next(buffer, successor_rows)
-            if evaluated.any():
-                successors = buffer[successor_rows[evaluated]]
-                inputs = Batch.cat(
-                    [
-                        batch_inputs,
-                        Batch(
-                            obs=self._as_batch_obs(successors.obs, batch_inputs.obs),
-                            act=successors.act,
-                            obs_next=self._as_batch_obs(successors.obs_next, batch_inputs.obs_next),
-                        ),
-                    ]
-                )
-                with torch.no_grad(), torch_train_mode(self.model, False):
-                    mse_loss, _ = self.model(inputs.obs, inputs.act, inputs.obs_next)
-                successor_rew[evaluated] = to_numpy(
-                    mse_loss[len(batch_inputs) :] * self.reward_scale
-                )
-            rows = np.concatenate([sampled_rows, successor_rows])
-            row_rew = np.concatenate([sampled_row_rew, successor_rew])
-            order = np.argsort(rows)
-            return row_rew[order][np.searchsorted(rows[order], reward_indices)]
-
-        with nstep_reward_bonus(buffer, intrinsic_rewards):
-            return super()._preprocess_batch(batch, buffer, indices)
+    def _intrinsic_rewards(
+        self, batch: RolloutBatchProtocol, buffer: ReplayBuffer, steps: np.ndarray
+    ) -> np.ndarray:
+        sampled = self._icm_preprocess_batch(batch)
+        rows, first, inverse = np.unique(steps, return_index=True, return_inverse=True)
+        valid = self._has_obs_next(buffer, rows)
+        bonus = np.zeros(len(rows), dtype=sampled.dtype)
+        # Step zero consists exactly of the sampled rows. Reuse their first loss pass.
+        known = valid & (first < len(sampled))
+        bonus[known] = sampled[first[known]]
+        extra = valid & ~known
+        if extra.any():
+            successors = buffer[rows[extra]]
+            inputs = Batch.cat(
+                [
+                    Batch(obs=batch.obs, act=batch.act, obs_next=batch.obs_next),
+                    Batch(
+                        obs=self._as_batch_obs(successors.obs, batch.obs),
+                        act=successors.act,
+                        obs_next=self._as_batch_obs(successors.obs_next, batch.obs_next),
+                    ),
+                ]
+            )
+            # Include the sampled rows for BatchNorm when there is only one extra row.
+            with torch.no_grad(), torch_train_mode(self.model, False):
+                mse_loss, _ = self.model(inputs.obs, inputs.act, inputs.obs_next)
+            bonus[extra] = to_numpy(mse_loss[len(sampled) :] * self.reward_scale)
+        return bonus[inverse].reshape(steps.shape)
 
     @staticmethod
     def _has_obs_next(buffer: ReplayBuffer, indices: np.ndarray) -> np.ndarray:

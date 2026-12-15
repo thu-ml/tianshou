@@ -2,17 +2,13 @@
 
 ## Algorithms and training
 
-* `ICMOffPolicyWrapper` now adds the intrinsic rewards to the targets of the wrapped algorithm.
-  Off-policy algorithms compute n-step targets from the rewards stored in the buffer, so the
-  intrinsic rewards added to the sampled batch used to be ignored. They are now added in
-  floating point to the rewards that `Algorithm.compute_nstep_return` gathers (see
-  `nstep_reward_bonus`), so the buffer and its reward dtype are left unchanged, and the
-  targets reuse the intrinsic rewards of the batch. Successors outside the batch are evaluated
-  with the ICM model in evaluation mode, together with the sampled transitions, so layers that
-  use batch statistics in evaluation mode never see a single row. With `ignore_obs_next=True`,
-  transitions whose `obs_next` is their own observation (`buffer.next(i) == i`) get no
-  intrinsic reward.
-  `MultiAgentOffPolicyAlgorithm` and `MultiAgentOnPolicyAlgorithm` restore the buffer's
+* `ICMOffPolicyWrapper` now includes the curiosity bonus at every step of an n-step target.
+  Previously, `compute_nstep_return` read only the environment rewards from replay.
+  ICM prepares floating-point rewards in the sampled batch and leaves replay unchanged.
+  With `ignore_obs_next=True`, a transition without a real next observation gets no bonus.
+  Custom multi-step algorithms used with ICM should expose the horizon they pass to
+  `compute_nstep_return` via `_return_horizon`. Off-policy wrappers forward it automatically.
+* `MultiAgentOffPolicyAlgorithm` and `MultiAgentOnPolicyAlgorithm` restore the buffer's
   rewards if an agent's pre-processing fails.
 * `DiscreteCRR` now weights each sampled action's log probability by its own advantage
   coefficient in `binary` and `exp` modes. Previously, every action received the batch's

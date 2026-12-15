@@ -1,9 +1,7 @@
 import logging
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterator, Mapping
-from contextlib import contextmanager
-from contextvars import ContextVar
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar, cast
 
@@ -62,31 +60,28 @@ logger = logging.getLogger(__name__)
 
 TArrOrActBatch = TypeVar("TArrOrActBatch", bound="np.ndarray | ActBatchProtocol")
 
-_NSTEP_REWARD_BONUSES: ContextVar[
-    tuple[tuple[ReplayBuffer, Callable[[np.ndarray], np.ndarray]], ...]
-] = ContextVar("_NSTEP_REWARD_BONUSES", default=())
 
-
-@contextmanager
-def nstep_reward_bonus(
-    buffer: ReplayBuffer,
-    bonus_fn: Callable[[np.ndarray], np.ndarray],
-) -> Iterator[None]:
-    """Add a bonus to the rewards of `buffer` that :meth:`Algorithm.compute_nstep_return` uses.
-
-    Within this context, the rewards that :meth:`Algorithm.compute_nstep_return` gathers from
-    `buffer` are promoted to floating point and ``bonus_fn(indices)`` is added to them, where
-    `indices` are the buffer indices of the rewards and the result has the same shape. The
-    rewards stored in the buffer are not modified. Nested contexts add their bonuses.
-
-    :param buffer: the buffer whose rewards receive the bonus.
-    :param bonus_fn: a function mapping an array of buffer indices to the bonuses of these rows.
-    """
-    token = _NSTEP_REWARD_BONUSES.set((*_NSTEP_REWARD_BONUSES.get(), (buffer, bonus_fn)))
-    try:
-        yield
-    finally:
-        _NSTEP_REWARD_BONUSES.reset(token)
+def _nstep_inputs(
+    batch: RolloutBatchProtocol, buffer: ReplayBuffer, indices: np.ndarray, n_step: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return indices and rewards in (step, sample) order."""
+    prepared = batch.get("nstep_input")
+    if prepared is not None:
+        rows = prepared.indices.T
+        rewards = prepared.rew.T
+        if (
+            rows.shape != (n_step, len(indices))
+            or rewards.shape != rows.shape
+            or not np.array_equal(rows[0], indices)
+        ):
+            raise ValueError("Prepared rewards do not match the requested horizon or samples")
+        # Indexing the batch can leave strided rows that Numba cannot reshape.
+        return rows, np.ascontiguousarray(_to_numba_array(rewards))
+    by_step = [indices]
+    for _ in range(1, n_step):
+        by_step.append(buffer.next(by_step[-1]))
+    rows = np.stack(by_step)
+    return rows, _to_numba_array(buffer.rew[rows]).reshape(rows.shape)
 
 
 @dataclass(kw_only=True)
@@ -835,18 +830,15 @@ class Algorithm(torch.nn.Module, Generic[TPolicy, TTrainerParams], ABC):
         :param n_step: the number of estimation step, should be an int greater
             than 0.
         :return: the batch with ``returns`` shaped as (batch size, target components).
-            Rewards receive the bonuses registered with :func:`nstep_reward_bonus`.
+            An optional ``batch.nstep_input`` supplies replay indices and rewards
+            shaped as (batch size, n_step) for this update.
             Half-precision inputs are promoted for Numba. The returned tensor
             uses the target Q tensor's dtype and device.
         """
         if len(indices) != len(batch):
             raise ValueError(f"Batch size {len(batch)} and indices size {len(indices)} mismatch.")
 
-        # Stack N steps for each of the I samples. An endpoint may have multiple target values.
-        indices_by_step = [indices]
-        for _ in range(1, n_step):
-            indices_by_step.append(buffer.next(indices_by_step[-1]))
-        stacked_indices_NI = np.stack(indices_by_step)
+        stacked_indices_NI, rew_NI = _nstep_inputs(batch, buffer, indices, n_step)
         last_indices = stacked_indices_NI[-1]
 
         with torch.no_grad():
@@ -855,13 +847,6 @@ class Algorithm(torch.nn.Module, Generic[TPolicy, TTrainerParams], ABC):
         bootstrap = Algorithm.value_mask(buffer, last_indices).reshape(-1, 1)
         end_flag_B = buffer.done.copy()
         end_flag_B[buffer.unfinished_index()] = True
-        # Gather first so only the sampled rewards need to be promoted from float16.
-        rew_NI = _to_numba_array(buffer.rew[stacked_indices_NI])
-        for bonus_buffer, bonus_fn in _NSTEP_REWARD_BONUSES.get():
-            if bonus_buffer is buffer:
-                rew_NI = rew_NI.astype(np.result_type(rew_NI, np.float32)) + bonus_fn(
-                    stacked_indices_NI
-                )
         n_step_return_IA = _nstep_return(
             rew_NI,
             end_flag_B[stacked_indices_NI] > 0,
@@ -929,6 +914,15 @@ class OffPolicyAlgorithm(
     ABC,
 ):
     """Base class for off-policy RL algorithms."""
+
+    @property
+    def _return_horizon(self) -> int:
+        """Number of rewards a wrapper should prepare for each sample.
+
+        Multi-step algorithms should return the horizon they pass to
+        :meth:`compute_nstep_return`.
+        """
+        return 1
 
     def create_trainer(self, params: "OffPolicyTrainerParams") -> "OffPolicyTrainer":
         from tianshou.trainer import OffPolicyTrainer
@@ -1088,6 +1082,10 @@ class OffPolicyWrapperAlgorithm(
     ):
         super().__init__(policy=wrapped_algorithm.policy)
         self.wrapped_algorithm = wrapped_algorithm
+
+    @property
+    def _return_horizon(self) -> int:
+        return self.wrapped_algorithm._return_horizon
 
     def _step_lr_schedulers(self) -> None:
         self.wrapped_algorithm._step_lr_schedulers()
