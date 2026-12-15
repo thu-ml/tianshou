@@ -82,13 +82,14 @@ class _ICMMixin:
         self,
         batch: RolloutBatchProtocol,
     ) -> np.ndarray:
-        """Add the intrinsic rewards to `batch.rew` and return them."""
+        """Compute and return the intrinsic rewards of `batch`.
+
+        The original rewards and the ICM outputs that :meth:`_icm_update` needs are saved in
+        `batch.policy`. Each wrapper adds the intrinsic rewards to `batch.rew` itself.
+        """
         mse_loss, act_hat = self.model(batch.obs, batch.act, batch.obs_next)
         batch.policy = Batch(orig_rew=batch.rew, act_hat=act_hat, mse_loss=mse_loss)
-        intrinsic_rew = to_numpy(mse_loss * self.reward_scale)
-        # not in place: batch.policy.orig_rew is the same array
-        batch.rew = batch.rew + intrinsic_rew
-        return intrinsic_rew
+        return to_numpy(mse_loss * self.reward_scale)
 
     @staticmethod
     def _icm_postprocess_batch(batch: BatchProtocol) -> None:
@@ -335,7 +336,9 @@ class ICMOnPolicyWrapper(OnPolicyWrapperAlgorithm[TPolicy], _ICMMixin):
         buffer: ReplayBuffer,
         indices: np.ndarray,
     ) -> RolloutBatchProtocol:
-        self._icm_preprocess_batch(batch)
+        intrinsic_rew = self._icm_preprocess_batch(batch)
+        # not in place: batch.policy.orig_rew is the same array
+        batch.rew = batch.rew + intrinsic_rew
         return super()._preprocess_batch(batch, buffer, indices)
 
     def _postprocess_batch(
