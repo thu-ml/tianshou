@@ -8,7 +8,6 @@ import torch
 
 from tianshou.algorithm import DQN, PPO, ICMOnPolicyWrapper
 from tianshou.algorithm.algorithm_base import (
-    Algorithm,
     OffPolicyAlgorithm,
     OffPolicyWrapperAlgorithm,
     OnPolicyAlgorithm,
@@ -46,11 +45,11 @@ def make_ppo() -> PPO:
     return PPO(policy=policy, critic=DiscreteCritic(preprocess_net=net), optim=scheduled_adam())
 
 
-def make_dqn() -> DQN:
+def make_dqn(optim: AdamOptimizerFactory | None = None) -> DQN:
     policy = DiscreteQLearningPolicy(
         model=Net(state_shape=1, action_shape=2), action_space=gym.spaces.Discrete(2)
     )
-    return DQN(policy=policy, optim=scheduled_adam())
+    return DQN(policy=policy, optim=optim or scheduled_adam())
 
 
 def create_replay_buffer() -> ReplayBuffer:
@@ -196,8 +195,7 @@ def test_load_state_dict_restores_lr_schedulers(
 
 def test_state_dict_without_lr_schedulers_omits_key() -> None:
     # keeps state dicts of unscheduled runs loadable by older versions
-    policy = DiscreteQLearningPolicy(
-        model=Net(state_shape=1, action_shape=2), action_space=gym.spaces.Discrete(2)
-    )
-    dqn = DQN(policy=policy, optim=AdamOptimizerFactory(lr=3e-4))
-    assert Algorithm._STATE_DICT_KEY_LR_SCHEDULERS not in dqn.state_dict()
+    state = make_dqn(optim=AdamOptimizerFactory(lr=3e-4)).state_dict()
+    assert DQN._STATE_DICT_KEY_LR_SCHEDULERS not in state
+    # state dicts without the key, as in older checkpoints, still load with schedulers
+    make_dqn().load_state_dict(state, strict=True)
