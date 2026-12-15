@@ -469,6 +469,7 @@ class Algorithm(torch.nn.Module, Generic[TPolicy, TTrainerParams], ABC):
     """
 
     _STATE_DICT_KEY_OPTIMIZERS = "_optimizers"
+    _STATE_DICT_KEY_LR_SCHEDULERS = "_lr_schedulers"
 
     def __init__(
         self,
@@ -556,6 +557,13 @@ class Algorithm(torch.nn.Module, Generic[TPolicy, TTrainerParams], ABC):
         assert opt_key not in d
         d[opt_key] = [o.state_dict() for o in self._optimizers]
 
+        # add learning rate scheduler states (omitted without schedulers, so that such state
+        # dicts remain loadable by older versions)
+        if self.lr_schedulers:
+            lr_scheduler_key = prefix + self._STATE_DICT_KEY_LR_SCHEDULERS
+            assert lr_scheduler_key not in d
+            d[lr_scheduler_key] = [s.state_dict() for s in self.lr_schedulers]
+
         return d
 
     def load_state_dict(
@@ -567,6 +575,19 @@ class Algorithm(torch.nn.Module, Generic[TPolicy, TTrainerParams], ABC):
         optimizers_state_dict = state_dict.pop(self._STATE_DICT_KEY_OPTIMIZERS)
         for optim, optim_state in zip(self._optimizers, optimizers_state_dict, strict=True):
             optim.load_state_dict(optim_state)
+        # restore learning rate scheduler states (absent in checkpoints of older versions)
+        lr_scheduler_states = state_dict.pop(self._STATE_DICT_KEY_LR_SCHEDULERS, None)
+        if lr_scheduler_states is not None:
+            if len(lr_scheduler_states) == len(self.lr_schedulers):
+                for lr_scheduler, lr_scheduler_state in zip(
+                    self.lr_schedulers, lr_scheduler_states, strict=True
+                ):
+                    lr_scheduler.load_state_dict(lr_scheduler_state)
+            else:
+                logger.warning(
+                    f"Not restoring learning rate schedulers: the state dict contains "
+                    f"{len(lr_scheduler_states)}, but the algorithm has {len(self.lr_schedulers)}.",
+                )
 
         return super().load_state_dict(state_dict, strict=strict, assign=assign)
 
