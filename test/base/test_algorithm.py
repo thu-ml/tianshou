@@ -1,6 +1,6 @@
 from collections.abc import Callable
-from copy import deepcopy
 from pathlib import Path
+from typing import Any
 from unittest.mock import Mock
 
 import gymnasium as gym
@@ -137,54 +137,6 @@ def test_icm_without_scheduler_steps_ppo_lr_once_per_update() -> None:
     assert optimizer.param_groups[0]["lr"] == pytest.approx(2e-4)
 
 
-@pytest.mark.parametrize("n_step", [1, 3])
-def test_icm_off_policy_targets_include_intrinsic_rewards(n_step: int) -> None:
-    torch.manual_seed(0)
-    policy = DiscreteQLearningPolicy(
-        model=Net(state_shape=2, action_shape=2, hidden_sizes=[4]),
-        action_space=gym.spaces.Discrete(2),
-    )
-    dqn = DQN(policy=policy, optim=AdamOptimizerFactory(), gamma=0.9, n_step_return_horizon=n_step)
-    icm = ICMOffPolicyWrapper(
-        wrapped_algorithm=dqn,
-        model=IntrinsicCuriosityModule(
-            feature_net=torch.nn.Identity(), feature_dim=2, action_dim=2
-        ),
-        optim=AdamOptimizerFactory(),
-        lr_scale=1.0,
-        reward_scale=0.5,
-        forward_loss_weight=0.2,
-    )
-    rng = np.random.default_rng(0)
-    buffer = ReplayBuffer(size=8)
-    # a finished episode of four steps, then an unfinished one
-    for t in range(6):
-        buffer.add(
-            Batch(
-                obs=rng.random(2),
-                act=t % 2,
-                rew=1.0,
-                terminated=t == 3,
-                truncated=False,
-                obs_next=rng.random(2),
-            )
-        )
-    stored_rew = buffer.rew.copy()
-
-    # the targets of the wrapped algorithm when the buffer holds the rewards with curiosity bonus
-    with torch.no_grad():
-        mse_loss, _ = icm.model(buffer.obs, buffer.act, buffer.obs_next)
-    expected_buffer = deepcopy(buffer)
-    expected_buffer.rew[:] = stored_rew + 0.5 * mse_loss.numpy()
-    batch, indices = buffer.sample(0)
-    expected = dqn._preprocess_batch(deepcopy(batch), expected_buffer, indices).returns
-
-    returns = icm._preprocess_batch(batch, buffer, indices).returns
-
-    assert torch.allclose(returns, expected)
-    np.testing.assert_array_equal(buffer.rew, stored_rew)
-
-
 class FixedCuriosity(torch.nn.Module):
     """Curiosity model whose intrinsic reward is the first observation component."""
 
@@ -197,6 +149,85 @@ class FixedCuriosity(torch.nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         obs = torch.as_tensor(np.asarray(s1), dtype=torch.float32)
         return obs[:, 0] * self.scale, torch.zeros(len(obs), 2) * self.scale
+
+
+class ConstantQ(torch.nn.Module):
+    """Q network that gives every action the same fixed value."""
+
+    def __init__(self, value: float) -> None:
+        super().__init__()
+        self.value = value
+        self.bias = torch.nn.Parameter(torch.zeros(2))
+
+    def forward(
+        self, obs: np.ndarray, state: Any = None, info: Any = None
+    ) -> tuple[torch.Tensor, Any]:
+        return torch.full((len(obs), 2), self.value) + 0 * self.bias, state
+
+
+def make_icm_dqn(model: torch.nn.Module, gamma: float = 0.99) -> ICMOffPolicyWrapper:
+    dqn = DQN(
+        policy=DiscreteQLearningPolicy(
+            model=Net(state_shape=2, action_shape=2), action_space=gym.spaces.Discrete(2)
+        ),
+        optim=AdamOptimizerFactory(),
+        gamma=gamma,
+        n_step_return_horizon=2,
+    )
+    return ICMOffPolicyWrapper(
+        wrapped_algorithm=dqn,
+        model=model,  # type: ignore[arg-type]
+        optim=AdamOptimizerFactory(),
+        lr_scale=1.0,
+        reward_scale=1.0,
+        forward_loss_weight=0.2,
+    )
+
+
+@pytest.mark.parametrize(
+    ("n_step", "expected"),
+    [
+        (1, [3.5, 3.25, 4.0, 3.0, 3.75, 4.5]),
+        (3, [3.125, 3.0, 3.5, 3.0, 4.0, 4.5]),
+    ],
+)
+def test_icm_off_policy_targets_include_intrinsic_rewards(
+    n_step: int, expected: list[float]
+) -> None:
+    dqn = DQN(
+        policy=DiscreteQLearningPolicy(model=ConstantQ(4.0), action_space=gym.spaces.Discrete(2)),
+        optim=AdamOptimizerFactory(),
+        gamma=0.5,
+        n_step_return_horizon=n_step,
+    )
+    icm = ICMOffPolicyWrapper(
+        wrapped_algorithm=dqn,
+        model=FixedCuriosity(),  # type: ignore[arg-type]
+        optim=AdamOptimizerFactory(),
+        lr_scale=1.0,
+        reward_scale=1.0,
+        forward_loss_weight=0.2,
+    )
+    buffer = ReplayBuffer(size=6)
+    # a finished episode of four steps, then an unfinished one; rewards 1 plus these bonuses
+    for t, bonus in enumerate([0.5, 0.25, 1.0, 2.0, 0.75, 1.5]):
+        buffer.add(
+            Batch(
+                obs=[bonus, 0.0],
+                act=0,
+                rew=1.0,
+                terminated=t == 3,
+                truncated=False,
+                obs_next=[0.0, 0.0],
+            )
+        )
+    indices = np.arange(6)
+
+    returns = icm._preprocess_batch(buffer[indices], buffer, indices).returns
+
+    # e.g. three steps from index 0: 1.5 + 0.5 * 1.25 + 0.25 * 2 + 0.125 * Q, with Q = 4
+    assert returns.flatten().tolist() == expected
+    np.testing.assert_array_equal(buffer.rew, np.ones(6))
 
 
 @pytest.mark.parametrize("wrapped", [False, True], ids=["dqn", "wrapped-dqn"])
@@ -280,25 +311,13 @@ def test_icm_off_policy_targets_reuse_intrinsic_rewards_of_batch() -> None:
 
 def test_icm_off_policy_evaluates_lone_successor_with_batch_norm() -> None:
     torch.manual_seed(0)
-    dqn = DQN(
-        policy=DiscreteQLearningPolicy(
-            model=Net(state_shape=2, action_shape=2), action_space=gym.spaces.Discrete(2)
-        ),
-        optim=AdamOptimizerFactory(),
-        n_step_return_horizon=2,
-    )
     batch_norm = torch.nn.BatchNorm1d(1)
-    icm = ICMOffPolicyWrapper(
-        wrapped_algorithm=dqn,
-        model=IntrinsicCuriosityModule(
+    icm = make_icm_dqn(
+        IntrinsicCuriosityModule(
             feature_net=torch.nn.Sequential(torch.nn.Linear(2, 1), batch_norm),
             feature_dim=1,
             action_dim=2,
-        ),
-        optim=AdamOptimizerFactory(),
-        lr_scale=1.0,
-        reward_scale=1.0,
-        forward_loss_weight=0.2,
+        )
     )
     rng = np.random.default_rng(0)
     buffer = ReplayBuffer(size=3)
@@ -320,6 +339,7 @@ def test_icm_off_policy_evaluates_lone_successor_with_batch_norm() -> None:
         batch = icm._preprocess_batch(buffer[indices], buffer, indices)
 
     assert batch.returns.shape == (2, 1)
+    assert torch.isfinite(batch.returns).all()
     # the extra row neither changes the mode of the model nor updates its running statistics
     assert icm.model.training
     assert batch_norm.training
@@ -346,22 +366,7 @@ def test_icm_off_policy_targets_keep_intrinsic_rewards_in_floating_point(
     expected: list[float],
     tmp_path: Path,
 ) -> None:
-    dqn = DQN(
-        policy=DiscreteQLearningPolicy(
-            model=Net(state_shape=2, action_shape=2), action_space=gym.spaces.Discrete(2)
-        ),
-        optim=AdamOptimizerFactory(),
-        gamma=1.0,
-        n_step_return_horizon=2,
-    )
-    icm = ICMOffPolicyWrapper(
-        wrapped_algorithm=dqn,
-        model=FixedCuriosity(),  # type: ignore[arg-type]
-        optim=AdamOptimizerFactory(),
-        lr_scale=1.0,
-        reward_scale=1.0,
-        forward_loss_weight=0.2,
-    )
+    icm = make_icm_dqn(FixedCuriosity(), gamma=1.0)
     columns: dict[str, np.ndarray] = {
         "obs": np.array([[b, 0.0] for b in bonus], dtype=np.float32),
         "act": np.zeros(3, dtype=np.int64),
@@ -383,24 +388,6 @@ def test_icm_off_policy_targets_keep_intrinsic_rewards_in_floating_point(
     assert returns.flatten().tolist() == expected
     assert buffer.rew.dtype == rew_dtype
     np.testing.assert_array_equal(buffer.rew, columns["rew"])
-
-
-def make_icm_dqn(model: torch.nn.Module) -> ICMOffPolicyWrapper:
-    dqn = DQN(
-        policy=DiscreteQLearningPolicy(
-            model=Net(state_shape=2, action_shape=2), action_space=gym.spaces.Discrete(2)
-        ),
-        optim=AdamOptimizerFactory(),
-        n_step_return_horizon=2,
-    )
-    return ICMOffPolicyWrapper(
-        wrapped_algorithm=dqn,
-        model=model,  # type: ignore[arg-type]
-        optim=AdamOptimizerFactory(),
-        lr_scale=1.0,
-        reward_scale=1.0,
-        forward_loss_weight=0.2,
-    )
 
 
 def create_multi_agent_buffer() -> ReplayBuffer:
