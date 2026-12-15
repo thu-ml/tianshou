@@ -1,8 +1,10 @@
 from collections.abc import Callable
 from copy import deepcopy
+from pathlib import Path
 from unittest.mock import Mock
 
 import gymnasium as gym
+import h5py
 import numpy as np
 import pytest
 import torch
@@ -274,6 +276,61 @@ def test_icm_off_policy_targets_reuse_intrinsic_rewards_of_batch() -> None:
     np.testing.assert_allclose(batch.returns.flatten().numpy(), batch.rew, rtol=1e-6)
     np.testing.assert_array_equal(batch.rew[:16], batch.rew[16:])
     np.testing.assert_array_equal(buffer.rew, np.zeros(16))
+
+
+@pytest.mark.parametrize(
+    ("rew_dtype", "rew", "bonus", "expected"),
+    [
+        (np.int16, [1, 1, 1], [0.5, 0.5, 0.25], [1.5, 2.75]),
+        (np.float16, [2048.0, 2048.0, 0.0], [0.5, 0.5, 0.0], [2048.5, 2048.5]),
+        (np.float16, [65504.0, 65504.0, 0.0], [14499.0, 14499.0, 0.0], [80003.0, 80003.0]),
+    ],
+    ids=["int16", "float16-rounding", "float16-overflow"],
+)
+def test_icm_off_policy_targets_keep_intrinsic_rewards_in_floating_point(
+    rew_dtype: type,
+    rew: list[float],
+    bonus: list[float],
+    expected: list[float],
+    tmp_path: Path,
+) -> None:
+    dqn = DQN(
+        policy=DiscreteQLearningPolicy(
+            model=Net(state_shape=2, action_shape=2), action_space=gym.spaces.Discrete(2)
+        ),
+        optim=AdamOptimizerFactory(),
+        gamma=1.0,
+        n_step_return_horizon=2,
+    )
+    icm = ICMOffPolicyWrapper(
+        wrapped_algorithm=dqn,
+        model=FixedCuriosity(),  # type: ignore[arg-type]
+        optim=AdamOptimizerFactory(),
+        lr_scale=1.0,
+        reward_scale=1.0,
+        forward_loss_weight=0.2,
+    )
+    columns = {
+        "obs": np.array([[b, 0.0] for b in bonus], dtype=np.float32),
+        "act": np.zeros(3, dtype=np.int64),
+        "rew": np.array(rew, dtype=rew_dtype),
+        "terminated": np.array([True, False, True]),
+        "truncated": np.array([False, False, False]),
+        "done": np.array([True, False, True]),
+        "obs_next": np.zeros((3, 2), dtype=np.float32),
+    }
+    with h5py.File(tmp_path / "data.hdf5", "w") as f:
+        for key, value in columns.items():
+            f.create_dataset(key, data=value)
+        buffer = ReplayBuffer.from_data(**{key: f[key] for key in columns})
+    # a terminal transition, then a two-step episode whose second transition is not sampled
+    indices = np.array([0, 1])
+
+    returns = icm._preprocess_batch(buffer[indices], buffer, indices).returns
+
+    assert returns.flatten().tolist() == expected
+    assert buffer.rew.dtype == rew_dtype
+    np.testing.assert_array_equal(buffer.rew, columns["rew"])
 
 
 def make_icm_dqn(model: torch.nn.Module) -> ICMOffPolicyWrapper:

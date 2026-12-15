@@ -1,7 +1,9 @@
 import logging
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar, cast
 
@@ -59,6 +61,32 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 TArrOrActBatch = TypeVar("TArrOrActBatch", bound="np.ndarray | ActBatchProtocol")
+
+_NSTEP_REWARD_BONUSES: ContextVar[
+    tuple[tuple[ReplayBuffer, Callable[[np.ndarray], np.ndarray]], ...]
+] = ContextVar("_NSTEP_REWARD_BONUSES", default=())
+
+
+@contextmanager
+def nstep_reward_bonus(
+    buffer: ReplayBuffer,
+    bonus_fn: Callable[[np.ndarray], np.ndarray],
+) -> Iterator[None]:
+    """Add a bonus to the rewards of `buffer` that :meth:`Algorithm.compute_nstep_return` uses.
+
+    Within this context, the rewards that :meth:`Algorithm.compute_nstep_return` gathers from
+    `buffer` are promoted to floating point and ``bonus_fn(indices)`` is added to them, where
+    `indices` are the buffer indices of the rewards and the result has the same shape. The
+    rewards stored in the buffer are not modified. Nested contexts add their bonuses.
+
+    :param buffer: the buffer whose rewards receive the bonus.
+    :param bonus_fn: a function mapping an array of buffer indices to the bonuses of these rows.
+    """
+    token = _NSTEP_REWARD_BONUSES.set((*_NSTEP_REWARD_BONUSES.get(), (buffer, bonus_fn)))
+    try:
+        yield
+    finally:
+        _NSTEP_REWARD_BONUSES.reset(token)
 
 
 @dataclass(kw_only=True)
@@ -786,6 +814,7 @@ class Algorithm(torch.nn.Module, Generic[TPolicy, TTrainerParams], ABC):
         :param n_step: the number of estimation step, should be an int greater
             than 0.
         :return: the batch with ``returns`` shaped as (batch size, target components).
+            Rewards receive the bonuses registered with :func:`nstep_reward_bonus`.
             Half-precision inputs are promoted for Numba. The returned tensor
             uses the target Q tensor's dtype and device.
         """
@@ -806,8 +835,14 @@ class Algorithm(torch.nn.Module, Generic[TPolicy, TTrainerParams], ABC):
         end_flag_B = buffer.done.copy()
         end_flag_B[buffer.unfinished_index()] = True
         # Gather first so only the sampled rewards need to be promoted from float16.
+        rew_NI = _to_numba_array(buffer.rew[stacked_indices_NI])
+        for bonus_buffer, bonus_fn in _NSTEP_REWARD_BONUSES.get():
+            if bonus_buffer is buffer:
+                rew_NI = rew_NI.astype(np.result_type(rew_NI, np.float32)) + bonus_fn(
+                    stacked_indices_NI
+                )
         n_step_return_IA = _nstep_return(
-            _to_numba_array(buffer.rew[stacked_indices_NI]),
+            rew_NI,
             end_flag_B[stacked_indices_NI] > 0,
             np.where(bootstrap, target_q_IA, 0),
             _to_numba_scalar(gamma),
