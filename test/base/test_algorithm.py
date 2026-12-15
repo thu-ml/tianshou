@@ -175,23 +175,37 @@ class ConstantQ(torch.nn.Module):
         return torch.full((len(obs), 2), self.value) + 0 * self.bias, state
 
 
-def make_icm_dqn(model: torch.nn.Module, gamma: float = 0.99) -> ICMOffPolicyWrapper:
+def make_icm_dqn(
+    model: torch.nn.Module,
+    gamma: float = 0.99,
+    n_step: int = 2,
+    reward_scale: float = 1.0,
+) -> ICMOffPolicyWrapper:
     dqn = DQN(
         policy=DiscreteQLearningPolicy(
             model=Net(state_shape=2, action_shape=2), action_space=gym.spaces.Discrete(2)
         ),
         optim=AdamOptimizerFactory(),
         gamma=gamma,
-        n_step_return_horizon=2,
+        n_step_return_horizon=n_step,
     )
     return ICMOffPolicyWrapper(
         wrapped_algorithm=dqn,
         model=model,  # type: ignore[arg-type]
         optim=AdamOptimizerFactory(),
         lr_scale=1.0,
-        reward_scale=1.0,
+        reward_scale=reward_scale,
         forward_loss_weight=0.2,
     )
+
+
+def make_zero_forward_icm_module() -> IntrinsicCuriosityModule:
+    """ICM with identity features and a zero forward model: the bonus is 0.5 * |obs_next|**2."""
+    model = IntrinsicCuriosityModule(feature_net=torch.nn.Identity(), feature_dim=2, action_dim=2)
+    with torch.no_grad():
+        for param in model.forward_model.parameters():
+            param.zero_()
+    return model
 
 
 @pytest.mark.parametrize(
@@ -437,6 +451,30 @@ def test_icm_off_policy_skips_bonus_of_synthesised_obs_next(
 
     assert batch.returns.flatten().tolist() == expected
     np.testing.assert_array_equal(buffer.rew, [0.0, 1.0])
+
+
+def test_icm_off_policy_discards_overflowing_bonus_of_synthesised_obs_next() -> None:
+    torch.manual_seed(0)
+    icm = make_icm_dqn(make_zero_forward_icm_module(), n_step=1, reward_scale=8.0)
+    buffer = ReplayBuffer(size=1, ignore_obs_next=True)
+    buffer.add(
+        Batch(obs=[1e19, 0.0], act=0, rew=1.0, terminated=True, truncated=False, obs_next=[0, 0])
+    )
+    indices = np.array([0])
+    # obs_next is the transition's own observation, whose bonus 8 * 0.5 * 1e38 overflows
+    with torch.no_grad():
+        mse_loss, _ = icm.model(buffer.obs, buffer.act, buffer.obs)
+    assert torch.isinf(mse_loss * 8.0).all()
+
+    batch = icm._preprocess_batch(buffer[indices], buffer, indices)
+
+    assert batch.rew.tolist() == [1.0]
+    assert batch.returns.flatten().tolist() == [1.0]
+
+    with policy_within_training_step(icm.policy):
+        icm.update(buffer, sample_size=0)
+
+    assert all(torch.isfinite(param).all() for param in icm.wrapped_algorithm.parameters())
 
 
 def create_multi_agent_buffer() -> ReplayBuffer:

@@ -198,7 +198,10 @@ class ICMOffPolicyWrapper(OffPolicyWrapperAlgorithm[TPolicy], _ICMMixin):
         sampled_rows, first_sample, sample_to_row = np.unique(
             indices, return_index=True, return_inverse=True
         )
-        sampled_row_rew = intrinsic_rew[first_sample] * self._has_obs_next(buffer, sampled_rows)
+        # select rather than multiply, so that a discarded inf or NaN bonus does not become NaN
+        sampled_row_rew = np.where(
+            self._has_obs_next(buffer, sampled_rows), intrinsic_rew[first_sample], 0.0
+        ).astype(intrinsic_rew.dtype)
         batch.rew = batch.policy.orig_rew + sampled_row_rew[sample_to_row.reshape(-1)]
         batch_inputs = Batch(obs=batch.obs, act=batch.act, obs_next=batch.obs_next)
 
