@@ -81,7 +81,7 @@ def _nstep_inputs(
     for _ in range(1, n_step):
         by_step.append(buffer.next(by_step[-1]))
     rows = np.stack(by_step)
-    return rows, _to_numba_array(buffer.rew[rows]).reshape(rows.shape)
+    return rows, _to_numba_array(buffer.rew[rows])
 
 
 @dataclass(kw_only=True)
@@ -815,7 +815,9 @@ class Algorithm(torch.nn.Module, Generic[TPolicy, TTrainerParams], ABC):
         Here :math:`d_t` indicates termination. A time limit still permits
         bootstrapping from the final observation.
 
-        :param batch: a data batch, which is equal to buffer[indices].
+        :param batch: the samples from ``buffer[indices]``. A reward wrapper may
+            supply ``batch.nstep_input.indices`` and ``batch.nstep_input.rew``,
+            both shaped as (batch size, n_step).
         :param buffer: the data buffer.
         :param indices: tell batch's location in buffer
         :param target_q_fn: a function which computes the target Q value
@@ -830,8 +832,6 @@ class Algorithm(torch.nn.Module, Generic[TPolicy, TTrainerParams], ABC):
         :param n_step: the number of estimation step, should be an int greater
             than 0.
         :return: the batch with ``returns`` shaped as (batch size, target components).
-            An optional ``batch.nstep_input`` supplies replay indices and rewards
-            shaped as (batch size, n_step) for this update.
             Half-precision inputs are promoted for Numba. The returned tensor
             uses the target Q tensor's dtype and device.
         """

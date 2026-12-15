@@ -23,6 +23,11 @@ from tianshou.utils.net.discrete import IntrinsicCuriosityModule
 from tianshou.utils.torch_utils import torch_train_mode
 
 
+def _add_bonus(rew: np.ndarray, bonus: np.ndarray) -> np.ndarray:
+    """Add one bonus per reward, including scalar rewards stored as a column."""
+    return np.add(rew.reshape(bonus.shape), bonus, dtype=np.result_type(rew, bonus, np.float32))
+
+
 class ICMTrainingStats(TrainingStatsWrapper):
     def __init__(
         self,
@@ -176,7 +181,7 @@ class ICMOffPolicyWrapper(OffPolicyWrapperAlgorithm[TPolicy], _ICMMixin):
         """Prepare rewards for the wrapped algorithm without changing replay."""
         steps, rewards = _nstep_inputs(batch, buffer, indices, self._return_horizon)
         bonus = self._intrinsic_rewards(batch, buffer, steps)
-        rewards = rewards.astype(np.result_type(rewards, np.float32), copy=False) + bonus
+        rewards = _add_bonus(rewards, bonus)
         batch.rew = rewards[0]
         # Store samples on the leading axis, so subsetting or reordering the batch is safe.
         batch["nstep_input"] = Batch(indices=steps.T, rew=rewards.T)
@@ -317,9 +322,8 @@ class ICMOnPolicyWrapper(OnPolicyWrapperAlgorithm[TPolicy], _ICMMixin):
         buffer: ReplayBuffer,
         indices: np.ndarray,
     ) -> RolloutBatchProtocol:
-        intrinsic_rew = self._icm_preprocess_batch(batch)
-        # not in place: batch.policy.orig_rew is the same array
-        batch.rew = batch.rew + intrinsic_rew
+        bonus = self._icm_preprocess_batch(batch)
+        batch.rew = _add_bonus(batch.rew, bonus)
         return super()._preprocess_batch(batch, buffer, indices)
 
     def _postprocess_batch(
