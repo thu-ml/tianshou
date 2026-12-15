@@ -20,6 +20,7 @@ from tianshou.data import Batch, ReplayBuffer, to_numpy, to_torch
 from tianshou.data.batch import BatchProtocol
 from tianshou.data.types import RolloutBatchProtocol
 from tianshou.utils.net.discrete import IntrinsicCuriosityModule
+from tianshou.utils.torch_utils import torch_train_mode
 
 
 class ICMTrainingStats(TrainingStatsWrapper):
@@ -183,7 +184,8 @@ class ICMOffPolicyWrapper(OffPolicyWrapperAlgorithm[TPolicy], _ICMMixin):
         The sampled transitions keep the intrinsic rewards computed for the ICM losses (one
         value per buffer row if a row is sampled several times), so that the targets use
         the same rewards as ``batch.rew``. Only the successors outside the batch are evaluated
-        again.
+        again, with the model in evaluation mode, so that they neither depend on the size of
+        this extra batch (e.g. with batch normalization) nor change the model's state.
         """
         intrinsic_rew = self._icm_preprocess_batch(batch)
         indices = np.asarray(indices)
@@ -201,7 +203,7 @@ class ICMOffPolicyWrapper(OffPolicyWrapperAlgorithm[TPolicy], _ICMMixin):
                 successors = buffer[successor_rows]
                 obs = self._as_batch_obs(successors.obs, batch_obs)
                 obs_next = self._as_batch_obs(successors.obs_next, batch_obs_next)
-                with torch.no_grad():
+                with torch.no_grad(), torch_train_mode(self.model, False):
                     mse_loss, _ = self.model(obs, successors.act, obs_next)
                 rows = np.concatenate([rows, successor_rows])
                 row_rew = np.concatenate([row_rew, to_numpy(mse_loss * self.reward_scale)])

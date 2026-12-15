@@ -7,7 +7,8 @@
   intrinsic rewards added to the sampled batch used to be ignored. They are now added in
   floating point to the rewards that `Algorithm.compute_nstep_return` gathers (see
   `nstep_reward_bonus`), so the buffer and its reward dtype are left unchanged, and the
-  targets reuse the intrinsic rewards of the batch.
+  targets reuse the intrinsic rewards of the batch. Successors outside the batch are evaluated
+  with the ICM model in evaluation mode.
   `MultiAgentOffPolicyAlgorithm` and `MultiAgentOnPolicyAlgorithm` restore the buffer's
   rewards if an agent's pre-processing fails.
 * `DiscreteCRR` now weights each sampled action's log probability by its own advantage

@@ -278,6 +278,58 @@ def test_icm_off_policy_targets_reuse_intrinsic_rewards_of_batch() -> None:
     np.testing.assert_array_equal(buffer.rew, np.zeros(16))
 
 
+def test_icm_off_policy_evaluates_lone_successor_with_batch_norm() -> None:
+    torch.manual_seed(0)
+    dqn = DQN(
+        policy=DiscreteQLearningPolicy(
+            model=Net(state_shape=2, action_shape=2), action_space=gym.spaces.Discrete(2)
+        ),
+        optim=AdamOptimizerFactory(),
+        n_step_return_horizon=2,
+    )
+    batch_norm = torch.nn.BatchNorm1d(1)
+    icm = ICMOffPolicyWrapper(
+        wrapped_algorithm=dqn,
+        model=IntrinsicCuriosityModule(
+            feature_net=torch.nn.Sequential(torch.nn.Linear(2, 1), batch_norm),
+            feature_dim=1,
+            action_dim=2,
+        ),
+        optim=AdamOptimizerFactory(),
+        lr_scale=1.0,
+        reward_scale=1.0,
+        forward_loss_weight=0.2,
+    )
+    rng = np.random.default_rng(0)
+    buffer = ReplayBuffer(size=3)
+    for t in range(3):
+        buffer.add(
+            Batch(
+                obs=rng.random(2),
+                act=t % 2,
+                rew=1.0,
+                terminated=t == 2,
+                truncated=False,
+                obs_next=rng.random(2),
+            )
+        )
+    # the two-step targets of [0, 1] need the reward of index 2, which is a single extra row
+    indices = np.array([0, 1])
+
+    with policy_within_training_step(icm.policy):
+        batch = icm._preprocess_batch(buffer[indices], buffer, indices)
+
+    assert batch.returns.shape == (2, 1)
+    # the extra row neither changes the mode of the model nor updates its running statistics
+    assert icm.model.training
+    assert batch_norm.training
+    # only the loss pass, which applies the feature net to obs and obs_next, updates the statistics
+    num_batches_tracked = batch_norm.num_batches_tracked
+    assert num_batches_tracked is not None
+    assert num_batches_tracked.item() == 2
+    np.testing.assert_array_equal(buffer.rew, np.ones(3))
+
+
 @pytest.mark.parametrize(
     ("rew_dtype", "rew", "bonus", "expected"),
     [
