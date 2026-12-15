@@ -273,16 +273,11 @@ def _store_rows_of_all_envs(
 ) -> _TArrLike:
     """Write the values of the stepped envs into a storage that has one row per env.
 
-    The storage is created when it doesn't exist yet, and recreated when its rows don't have the
-    shape of the values (e.g. vector actions written into the initial scalar action storage).
-    Only the given rows are written, so the storage covers all envs even if the values first
-    appear when just a subset of the envs is stepped.
+    The storage is created with the shape and dtype of the values when it doesn't exist yet. Only
+    the given rows are written, so the storage covers all envs even if the values first appear
+    when just a subset of the envs is stepped.
     """
-    if storage_E is None or (
-        isinstance(storage_E, np.ndarray | torch.Tensor)
-        and isinstance(values_R, np.ndarray | torch.Tensor)
-        and tuple(storage_E.shape[1:]) != tuple(values_R.shape[1:])
-    ):
+    if storage_E is None:
         storage_E = cast(_TArrLike, create_value(values_R, num_envs, stack=False))
     storage_E[env_ids_R] = values_R  # type: ignore[index, assignment]
     return storage_E
@@ -1195,7 +1190,8 @@ class AsyncCollector(Collector[CollectStats]):
         self._current_hidden_state_in_all_envs_EH: np.ndarray | torch.Tensor | Batch | None = copy(
             self._pre_collect_hidden_state_RH,
         )
-        self._current_action_in_all_envs_EA: np.ndarray = np.empty(self.env_num)
+        # Allocated on first use with the shape and dtype of the actions
+        self._current_action_in_all_envs_EA: np.ndarray | None = None
         self._current_policy_in_all_envs_E: Batch | None = None
 
     def reset(
@@ -1225,7 +1221,7 @@ class AsyncCollector(Collector[CollectStats]):
         self._current_obs_in_all_envs_EO = copy(self._pre_collect_obs_RO)
         self._current_info_in_all_envs_E = copy(self._pre_collect_info_R)
         self._current_hidden_state_in_all_envs_EH = copy(self._pre_collect_hidden_state_RH)
-        self._current_action_in_all_envs_EA = np.empty(self.env_num)
+        self._current_action_in_all_envs_EA = None
         self._current_policy_in_all_envs_E = None
         return result
 
@@ -1284,16 +1280,17 @@ class AsyncCollector(Collector[CollectStats]):
                 raise RuntimeError(
                     "Current obs is None, did you call reset or pass reset_at_collect=True?",
                 )
-            if (
-                not len(self._current_obs_in_all_envs_EO)
-                == len(self._current_action_in_all_envs_EA)
-                == self.env_num
-            ):  # major difference
+            num_obs = len(self._current_obs_in_all_envs_EO)
+            # no actions are stored before the first step
+            num_actions = (
+                self.env_num
+                if self._current_action_in_all_envs_EA is None
+                else len(self._current_action_in_all_envs_EA)
+            )
+            if not num_obs == num_actions == self.env_num:  # major difference
                 raise RuntimeError(
-                    f"{len(self._current_obs_in_all_envs_EO)=} and"
-                    f"{len(self._current_action_in_all_envs_EA)=} have to equal"
-                    f" {self.env_num=} as it tracks the current transition"
-                    f"in all envs",
+                    f"{num_obs=} and {num_actions=} have to equal {self.env_num=} as they track "
+                    f"the current transition in all envs",
                 )
 
             # get the next action
@@ -1308,12 +1305,13 @@ class AsyncCollector(Collector[CollectStats]):
             # save act_RA/policy_R/ hidden_state_RH before env.step
             # The storages cover all envs. A field can first appear when only some envs are
             # stepped, e.g. after random steps, so it is written row by row.
-            self._current_action_in_all_envs_EA = _store_rows_of_all_envs(
+            current_action_EA = _store_rows_of_all_envs(
                 self._current_action_in_all_envs_EA,
                 to_numpy(collect_batch_R.act),
                 ready_env_ids_R,
                 self.env_num,
             )
+            self._current_action_in_all_envs_EA = current_action_EA
             if self._current_policy_in_all_envs_E or collect_batch_R.policy_entry:
                 self._current_policy_in_all_envs_E = _store_rows_of_all_envs(
                     self._current_policy_in_all_envs_E,
@@ -1355,7 +1353,7 @@ class AsyncCollector(Collector[CollectStats]):
                 RolloutBatchProtocol,
                 Batch(
                     obs=self._current_obs_in_all_envs_EO[ready_env_ids_R],
-                    act=self._current_action_in_all_envs_EA[ready_env_ids_R],
+                    act=current_action_EA[ready_env_ids_R],
                     policy=policy_R,
                     obs_next=obs_next_RO,
                     rew=rew_R,

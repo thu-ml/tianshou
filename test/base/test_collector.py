@@ -1095,6 +1095,40 @@ def test_async_collector_switch_from_random_to_stateful_policy() -> None:
     assert len(hidden_state) == 3
 
 
+@pytest.mark.parametrize("random", [False, True])
+def test_async_collector_keeps_action_dtype(random: bool) -> None:
+    """Integers above 2**53 don't survive a round trip through float64."""
+    start = 2**53 + 1
+
+    class LargeActionEnv(MoveToRightEnv):
+        def __init__(self) -> None:
+            super().__init__(size=3, sleep=0)
+            self.action_space = gym.spaces.Discrete(1, start=start)
+
+        def step(self, action: int) -> tuple:  # type: ignore[override]
+            assert action == start
+            return super().step(1)
+
+    class LargeActionPolicy(MaxActionPolicy):
+        def forward(
+            self,
+            batch: ObsBatchProtocol,
+            state: dict | BatchProtocol | np.ndarray | None = None,
+            **kwargs: Any,
+        ) -> Batch:
+            return Batch(act=np.full(len(batch.obs), start, dtype=np.int64))
+
+    env = BaseVectorEnv([LargeActionEnv for _ in range(3)], WaitNumDummyEnvWorker, wait_num=2)
+    buffer = VectorReplayBuffer(total_size=30, buffer_num=3)
+    policy = LargeActionPolicy(action_space=env.action_space[0], need_state=False)
+    collector = AsyncCollector(policy, env, buffer)
+    collector.reset()
+    collector.collect(n_step=6, random=random)
+    acts = buffer[buffer.sample_indices(0)].act
+    assert acts.dtype == np.int64
+    assert np.all(acts == start)
+
+
 class _VectorActionPolicy(MaxActionPolicy):
     """Returns one action vector of shape (1,) per env, like SAC on Pendulum."""
 
