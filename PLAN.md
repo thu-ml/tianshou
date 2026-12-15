@@ -4,7 +4,12 @@
 
 The first milestone is a small training library that can be read from the manual loop down. The behavior specification defines the acceptance criteria. This branch starts a new source tree and API. Packaging, the previous test suite, CI and hosting the documentation are outside this change.
 
-Import classes from their Tianshou submodules, as in 0.4.x. With `import tianshou as ts`, use `ts.data.ReplayBuffer` and `ts.policy.DQNPolicy`. Use `policy.update(64, buffer)` for a fresh sample. For a manual update, use `batch, ids = buffer.sample(64)` and `policy.learn(batch, buffer=buffer, indices=ids)`.
+The runnable examples use the current API. Import classes from their Tianshou submodules, as in 0.4.x. With `import tianshou as ts`, use `ts.data.ReplayBuffer` and `ts.policy.DQNPolicy`. Use `policy.update(64, buffer)` for a fresh sample. For a manual update, use `batch, ids = buffer.sample(64)` and `policy.learn(batch, buffer=buffer, indices=ids)`.
+
+## Next API changes
+
+1. **Reject unused arguments first.** Enforce the [constructor requirements](spec/en/algorithms.md#constructor-arguments) in the current API. Exercise the listed cases in plain Python, compare supported settings on fixed data and bind the NPG and TRPO optimizers to the critic. Keep ordinary optimizer callables.
+2. **Separate acting from learning.** Implement the [policy and algorithm interfaces](spec/en/README.md#planned-policy-and-algorithm-interfaces). Keep the three trainers independent. Share the replay update between off-policy and offline training. Reuse the target network helpers without adding a mixin. Verify standalone inference, PPO behavior statistics and recurrent state, and reuse of the TD3 critic update in TD3+BC. Update the manual loop, examples and API docs together. Compare inference and training costs separately at equal work.
 
 ## Run the core
 
@@ -120,7 +125,7 @@ Run Ruff, ty, the [documentation checks](#build-the-documentation) and the [CPU 
 
 ## Choosing algorithm settings
 
-A fixed value in a numerical check is one test input. Set coefficients on the policy or network that uses them. Change the update-to-data ratio on the trainer. Keep the same collector and replay calls.
+A fixed value in a numerical check is one test input. In the current API, set coefficients on the policy or network that uses them. Change the update-to-data ratio on the trainer. Keep the same collector and replay calls.
 
 The [discrete CartPole example](examples/discrete.py) sets `v_min=0, v_max=100` for C51 and Rainbow and sets FQF's `num_fractions` on the network. A reward of 1 per step at γ = 0.99 gives an upper bound of 100 on the discounted return.
 
@@ -140,7 +145,7 @@ For REDQ, use a single environment to reproduce the paper's order of one transit
 | DQN | Training starts at `eps=0.1`. Change it with `set_eps`. For targets, choose `tau` for soft updates (default 0.05) or `target_update_freq` for periodic copies. Frequency zero uses the online network. Use `clip_loss_grad` for scalar Huber loss. |
 | HER and ICM | `her` evaluates rewards and terminations for substituted goals. `her_ratio` controls their probability. Set `reward_scale` and `forward_loss_weight` on the curiosity module. |
 | PPO and GAIL | Put clipping, normalization and advantage recomputation on PPO. Pass the policy to `GAILPolicy`. For GAIL Algorithm 1, use TRPO. Set the causal entropy coefficient on GAIL. |
-| DDPG, TD3 and TD3+BC | Supply one critic for DDPG and two for TD3. Choose the exploration noise standard deviation or disable it with `None`. TD3 adds `policy_noise`, `noise_clip` and `update_actor_freq`. TD3+BC uses `alpha` for the normalized Q term. Use `actor_optim` and `critic_optim` to override the common optimizer factory separately. |
+| DDPG, TD3 and TD3+BC | Supply one critic for DDPG and two for TD3. Choose the exploration noise standard deviation or disable it with `None`. TD3 adds `policy_noise`, `noise_clip` and `update_actor_freq`. TD3+BC uses `alpha` for the normalized Q term. Use `actor_optim` and `critic_optim` to override `optim` separately. |
 | BCQ | Set `forward_sampled_times`, `num_sampled_action`, `phi`, `lmbda`, `kl_weight`, `latent_dim` and `latent_clip`. Discrete BCQ has a relative action threshold and an imitation logit penalty. |
 | CQL | Continuous CQL offers `soft_backup`, `temperature`, `num_repeat_actions` and `cql_weight`. The optional `lagrange_threshold` enables a multiplier with `cql_alpha_lr`, `alpha_min` and `alpha_max`. To match SAC, set `cql_weight=0, soft_backup=True` and use fixed α. Discrete CQL defaults to 200 quantiles, `is_double=False` and `min_q_weight=10`. |
 | CRR | Use a categorical critic with `num_atoms`, `v_min` and `v_max`, or supply scalar action values. Both targets use the same `target_update_freq`. |

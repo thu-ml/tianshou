@@ -4,7 +4,7 @@
 
 These checks cover the [25 algorithms](requirements.md#choosing-and-extending-algorithms) and the Double and Dueling options. For shared input, scheduling and return rules see the [core specification](README.md). The [sources and derivations](../references.md) identify the chosen equation, author code, alternatives and independent checks.
 
-Exercise the real policy. Fix initial parameters, data, samples, noise and optimizer state. Calculate expectations independently with small arrays or exhaustive enumeration. Vary only the factor under test. Specify where gradients stop. These checks complement the exact losses, hyperparameters and training recipes for the chosen variant.
+Exercise the public decision and learning calls. Class names below refer to the current API. The same learning rules apply to the [planned split](README.md#planned-policy-and-algorithm-interfaces). Fix initial parameters, data, samples, noise and optimizer state. Calculate expectations independently with small arrays or exhaustive enumeration. Vary only the factor under test. Specify where gradients stop. Document any change of loss, synchronization or normalization rule and an input that distinguishes the alternatives.
 
 ## Discrete Q-learning
 
@@ -56,7 +56,7 @@ Exercise the real policy. Fix initial parameters, data, samples, noise and optim
 
 | Algorithm | Setup | Expected result |
 | --- | --- | --- |
-| BC | `ImitationPolicy(model)` uses discrete actions. Pass `continuous=True` or an optimizer factory via `optim=` by keyword. Test unmasked, equally weighted pairs with two zero logits. | The mean cross entropy is `log 2`. Empty metadata or unit weights leave the gradients unchanged. Match direct and replayed pairs with feedforward and single-step recurrent models. Continuous predictions and labels must have the same shape. Reject `[B]` labels for `[B, 1]` predictions. |
+| BC | `ImitationPolicy(model)` uses discrete actions. Set `continuous=True` for continuous actions and pass any optimizer callable by keyword as `optim=`. Test unmasked, equally weighted pairs with two zero logits. | The mean cross entropy is `log 2`. Empty metadata or unit weights leave the gradients unchanged. Match direct and replayed pairs with feedforward and single-step recurrent models. Continuous predictions and labels must have the same shape. Reject `[B]` labels for `[B, 1]` predictions. |
 | [GAIL](https://arxiv.org/abs/1606.03476) | Expert and policy rows share local indices but differ in observations. Fix the discriminator and label convention. | Use the same action encoding throughout each discriminator history, including one-hot encoding for discrete actions. Check both discriminator losses and the substitute reward for policy samples. Call `GAILPolicy(policy, expert_buffer, disc_net, actions, ent_coef=0)` with TRPO for Algorithm 1. Check that the optional causal entropy reward propagates back to earlier steps. PPO is an alternative. Report environment rewards during collection. |
 | [BCQ](https://arxiv.org/abs/1812.02900) | Fix generated actions, perturbation limits and candidate estimates. | Use the online actor to perturb candidates for action selection and the target actor for bootstrapping. Choose the highest allowed score within the constraints. Permuting candidates preserves a unique optimum. A recurrent actor and critic advance from their previous states with the selected action. |
 | [CQL](https://arxiv.org/abs/2006.04779) | Fix candidate actions, sampling densities and the data action. Raise only one non-data candidate's Q. | A log-sum-exp conservative term increases. Compare its density correction and data term to an itemized calculation. Disabling it recovers the configured base loss. |
@@ -67,11 +67,29 @@ Exercise the real policy. Fix initial parameters, data, samples, noise and optim
 
 In continuous BCQ, a [recurrent decoder](../../tests/test_actor_critic.py) updates its memory from the observation and previous memory alone. For each past step, call `_, h = decoder(obs, h)`. If the output head requires `z`, skip it and return `(None, h)`. At the current step, `y, h = decoder(obs, h, action=z)` uses a posterior sample for reconstruction or a fresh latent for each candidate. During action selection, call the decoder once for all candidates and carry its returned memory into the next decision. Replay needs no latent draws. With the observation and previous memory fixed, omitting the latents or changing their values, order or count must leave the next memory unchanged.
 
-These examples set the conditions for individual checks. When a loss variant, synchronization rule or normalization differs, document the difference and provide an input that distinguishes the choices.
+**Reusing TD3 in TD3+BC.** Start with identical networks and the same batch, target noise and actor delay of two. On the first update, compare the TD targets and critic gradients. They must match. Actor and target parameters stay fixed. On the second update, check each actor loss independently and verify that both methods synchronize their actor and critic targets. The two actors can now differ.
 
 ## Changing algorithm settings
 
-Each check below specifies a supported variant. Select settings at construction and reject invalid ranges there. TD policies use `estimation_step=1` unless a longer return is requested. In each comparison hold the samples and random draws fixed.
+### Constructor arguments
+
+The signature, type annotations, docstring and plain Python calls must agree on which keywords each concrete algorithm supports. Resolve defaults and overrides once at construction and reject invalid values or combinations there. Raise `TypeError` naming any unsupported keyword, even if a parent class accepts it and the caller passes the parent's default.
+
+**Pending runtime checks.** The current constructors still accept these unused keywords.
+
+| Reject in | Keyword | Reason |
+| --- | --- | --- |
+| Branching DQN, C51 (including Rainbow), QR-DQN, IQN, FQF, Discrete CQL | `clip_loss_grad` | Only scalar DQN offers this choice of TD loss. |
+| NPG, TRPO | `vf_coef`, `ent_coef`, `max_grad_norm` | These methods take a natural gradient step and fit the critic separately. |
+| TRPO | `actor_step_size` | The KL bound and line search determine the step length. |
+
+Document conditions and precedence for options that apply in some modes. For example, SAC uses `alpha_lr` only when `target_entropy` enables temperature tuning. Where supported, `actor_optim` and `critic_optim` each override `optim` for their own parameters.
+
+Use `optim=Adam` or `optim=partial(Adam, lr=1e-3)`. The callable takes an iterable of parameters and returns a PyTorch optimizer. No Tianshou factory class is required. Check which parameters the optimizer receives. In NPG and TRPO, `optim` must receive only the critic's parameters. The current implementation also passes the actor's parameters.
+
+### Checks by setting
+
+For each new or changed option, choose fixed inputs that distinguish two valid settings. Check the affected action, target, loss, gradient or update schedule. For scalar DQN with one unweighted TD error of +2, switching from squared to unit Huber loss changes the loss from 4 to 1.5 and its derivative from 4 to 1. The PER signal stays 2. The first Adam step can yield equal weights despite different gradients. Check unsupported keywords in plain Python. Reuse a check across algorithms with the same rule.
 
 | Setting | Discriminating check |
 | --- | --- |

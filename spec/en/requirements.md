@@ -8,7 +8,7 @@ The [use cases](#use-cases) give each user goal a stable number. Use the checkbo
 
 ### Running an experiment
 
-- [ ] **01** Give a trained policy observations and obtain actions and optional next states without constructing an environment, replay or trainer.
+- [ ] **01** Load a trained policy on its own. Get actions and optional next states without constructing an algorithm, optimizer, environment, replay or trainer.
 - [ ] **02** Collect by hand, update from replay or learn from rows chosen explicitly. Pause at any step to inspect the data. Replace the loop with an equivalent trainer.
 - [ ] **03** Run off-policy training such as SAC across separate calls, reuse earlier experience and schedule updates by completed environment steps.
 - [ ] **04** Train on-policy with asynchronously arriving feedback. Settle the actions issued by the current policy before updating. Algorithms with a value estimate can learn from unfinished episodes.
@@ -45,6 +45,8 @@ The [use cases](#use-cases) give each user goal a stable number. Use the checkbo
 
 ### Choosing and extending algorithms
 
+In cases 26–38, users need to know when an option takes effect. If the chosen algorithm never uses it, report the error at construction.
+
 - [ ] **26** Try Double targets and a Dueling network independently or together with DQN.
 - [ ] **27** Use Branching DQN for multiple discrete branches, each with its own legal actions.
 - [ ] **28** Compare C51, QR-DQN, IQN, FQF and Rainbow on a discrete task with the same collection and replay workflow.
@@ -57,7 +59,7 @@ The [use cases](#use-cases) give each user goal a stable number. Use the checkbo
 - [ ] **35** Compare Discrete BCQ, Discrete CQL and Discrete CRR on offline discrete-action data. Use quantile regression for Discrete CQL and control its conservative weight. CRR can fit a scalar Q or a distribution over returns.
 - [ ] **36** Use HER to learn from achieved goals in unsuccessful episodes. Preserve the original trajectory.
 - [ ] **37** Choose an observation encoder for ICM and add its exploration bonus alone or with HER. Inspect the return without training ICM. Reusing the batch must never accumulate bonuses.
-- [ ] **38** Change a TD loss or a policy objective in one place and reuse the algorithm family's return calculation, update schedule and priority feedback.
+- [ ] **38** Use the same action selection rule with different learning objectives. Change a TD or actor loss in one place while reusing the applicable return calculation, optimizer schedule and priority feedback.
 
 ### Multiple agents and models
 
@@ -78,7 +80,8 @@ The [use cases](#use-cases) give each user goal a stable number. Use the checkbo
 
 | Cases | Requirement | Minimum check | Specification |
 | --- | --- | --- | --- |
-| 01, 02 | Act, collect, sample and update independently. | Match actions and memory for identical decision inputs and random choices. With the same rows and randomness, compare a manual update to one trainer update. Count one draw from the training buffer, none when supplying rows directly, and one priority write per TD policy update. | [Usage](README.md#1-scope-and-usage) · [Actions](README.md#4-networks-actions-and-memory) |
+| 01 | Load and run the policy independently. | Given the same inputs and random draws in evaluation mode, compare the policy's next memory and actions before scaling, directly and through the collector. Repeat after loading the policy alone. PPO skips a separate critic. Continuous BCQ retains its first critic. | [Planned interfaces](README.md#planned-policy-and-algorithm-interfaces) · [Actions](README.md#4-networks-actions-and-memory) |
+| 02 | Collect, sample and learn independently. | Compare one manual update to one trainer update with the same rows and randomness. Count one sample from the training buffer, none when supplying rows directly, and one priority write per successful TD update. | [Usage](README.md#1-scope-and-usage) |
 | 10, 11 | Collect by step or episode and optionally prefill replay. | Resume policy decisions after random legal actions. Carry unfinished episodes across calls. By default, report all completions in the final batch with or without replay. Count steps once per environment and exclude resets. | [Collection](README.md#2-environments-collection-and-batches) |
 | 03 | Reuse data in `OffpolicyTrainer`. | Draw fresh rows for each update. Splitting the same completed steps across calls preserves the update count and the fractional remainder. | [Off-policy scheduling](README.md#6-three-training-loops) |
 | 04 | Use each policy version's data in a separate `OnpolicyTrainer` round. | Account for all feedback even with partial batches. Do not mix policy versions, overwrite unconsumed rows or discard a rollout on failure. Count only successful updates. Draining outstanding actions can leave episodes unfinished. | [On-policy scheduling](README.md#6-three-training-loops) |
@@ -98,7 +101,7 @@ The [use cases](#use-cases) give each user goal a stable number. Use the checkbo
 | --- | --- | --- | --- |
 | 16 | Learn from interleaved trajectories or independent rows. | With identical environment IDs in the metadata, distinguish independent rows from ordered trajectories. After wraparound, check the predecessors and successors per player and a complete read without duplicates. Reorder samples and slot indices together. Finish learning and feedback before writing to the source again. | [Replay](README.md#3-replay-history-and-sampling) |
 | 19, 20 | Store stacked observations incrementally. | After boundary frames, each additional continuous step costs about one frame. Recover both stacks pixel by pixel across life loss, resets and wraparound. | [Frames](README.md#3-replay-history-and-sampling) |
-| 17, 20 | Vary stack depth, training history and return horizon independently. | `sample` chooses the history length. The policy sets `estimation_step`. Both default to 1. At fixed anchors, varying history preserves raw frames, rewards and sampling weights. | [History](README.md#3-replay-history-and-sampling) · [Returns](README.md#returns-and-advantages) |
+| 17, 20 | Vary stack depth, training history and return horizon independently. | `sample` chooses the history length. The algorithm sets `estimation_step`. Both default to 1. At fixed anchors, varying history preserves raw frames, rewards and sampling weights. | [History](README.md#3-replay-history-and-sampling) · [Returns](README.md#returns-and-advantages) |
 | 18, 20 | Choose uniform sampling or PER. | Changing β affects subsequent weights and leaves sampling probabilities alone. Combine duplicate signals independently of order. Feed back unweighted errors at the sampled anchors even when returns end elsewhere. | [Priorities](README.md#3-replay-history-and-sampling) · [Feedback](README.md#5-policy-updates) |
 
 ### Offline data and demonstrations
@@ -120,14 +123,14 @@ The [use cases](#use-cases) give each user goal a stable number. Use the checkbo
 
 ### Algorithms and rewards
 
-[Algorithm checks](algorithms.md) lists all 25 methods. Double and Dueling can be selected independently or combined in applicable discrete Q methods.
+[Algorithm checks](algorithms.md) cover all 25 methods. For cases 26–38, verify [supported arguments](algorithms.md#constructor-arguments) in plain Python and check the effect of each changed option on fixed data. Double and Dueling can be selected independently or combined in applicable discrete Q methods.
 
 | Cases | Requirement | Minimum check | Specification |
 | --- | --- | --- | --- |
 | 26, 27, 28 | Compare DQN variants and handle branching actions. | Vary action selection, target evaluation, architecture or distribution representation independently. Check predictions and targets on a small fixed batch. Separate targets keep their running statistics between synchronizations. | [Discrete Q-learning](algorithms.md#discrete-q-learning) |
 | 29 | Compare policy gradients under a common collection loop. | Reject incomplete episode returns for baseline-free PG before optimizing. In PPO, vary clipping and advantage normalization. Recomputing GAE must preserve the behavior references. Check TRPO's KL and rollback after the entire update. | [Policy gradients](algorithms.md#policy-gradients) |
 | 30 | Compare deterministic and stochastic policies and vary the number of critics. | Check targets, policy gradients, entropy and critic aggregation for the chosen algorithm. Check the temperature gradient above and below the entropy target, the optimizer state and the update order. | [Actor-critic](algorithms.md#off-policy-actor-critic) |
-| 38 | Add a loss or value estimate. | With unchanged inputs, a new target needs no new data or replay format. Change just the loss. Check the expected gradient while keeping n-step or GAE, optimizer scheduling and priority feedback intact. A custom SAC actor objective must work with both fixed and learned temperature. | [Updates](README.md#5-policy-updates) |
+| 38 | Reuse decision and learning rules independently. | With unchanged inputs, a new target needs no new data or replay format. Change just the loss and preserve n-step or GAE, optimizer scheduling and priority feedback. Compare TD3 and TD3+BC critic gradients before their actors diverge. Check a custom SAC actor gradient with fixed and learned temperature. | [Updates](README.md#5-policy-updates) · [TD3+BC](algorithms.md#imitation-and-offline-learning) |
 | 36, 37 | Use HER, ICM or both on a trajectory. | Relabel goals, rewards and terminations together. With boolean flags in replay, switching the HER callback to equivalent integer flags must leave n-step targets unchanged. Give the ICM encoder the relabelled observations. Add bonuses on surviving steps only, once per use of the original data. Inspect returns without updating ICM, then fit it once per `learn`. | [Returns](README.md#returns-and-advantages) |
 
 ### Agents and dynamics
