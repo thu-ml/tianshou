@@ -1,5 +1,4 @@
-from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack
 from typing import Any
 
 import gymnasium as gym
@@ -21,19 +20,7 @@ from tianshou.data.types import (
 )
 from tianshou.utils.net.common import Net
 from tianshou.utils.net.discrete import NoisyLinear
-
-
-@contextmanager
-def _noisy_layers_in_train_mode(model: torch.nn.Module) -> Iterator[None]:
-    """Temporarily switch the model's NoisyLinear layers that are in eval mode to train mode."""
-    layers = [m for m in model.modules() if isinstance(m, NoisyLinear) and not m.training]
-    try:
-        for layer in layers:
-            layer.train()
-        yield
-    finally:
-        for layer in layers:
-            layer.eval()
+from tianshou.utils.torch_utils import torch_train_mode
 
 
 class C51Policy(DiscreteQLearningPolicy):
@@ -92,12 +79,15 @@ class C51Policy(DiscreteQLearningPolicy):
         state: Any | None = None,
         model: torch.nn.Module | None = None,
     ) -> ModelOutputBatchProtocol:
-        if self.is_within_training_step and not self.training:
-            # The collector computes actions in eval mode, in which NoisyLinear layers use only
-            # their mean weights. Rainbow explores through the noise when collecting training data.
-            with _noisy_layers_in_train_mode(self.model if model is None else model):
-                return super().forward(batch, state, model)
-        return super().forward(batch, state, model)
+        with ExitStack() as stack:
+            if self.is_within_training_step and not self.training:
+                # The collector computes actions in eval mode, in which NoisyLinear layers use
+                # only their mean weights. Rainbow explores through the noise when collecting
+                # training data, so switch just those layers to train mode for this forward pass.
+                for layer in (self.model if model is None else model).modules():
+                    if isinstance(layer, NoisyLinear) and not layer.training:
+                        stack.enter_context(torch_train_mode(layer))
+            return super().forward(batch, state, model)
 
     def compute_q_value(self, logits: torch.Tensor, mask: np.ndarray | None) -> torch.Tensor:
         return super().compute_q_value((logits * self.support).sum(2), mask)

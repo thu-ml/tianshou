@@ -1,4 +1,3 @@
-from typing import Any
 from unittest.mock import patch
 
 import gymnasium as gym
@@ -8,7 +7,7 @@ import torch
 from torch.distributions import Categorical, Distribution, Independent, Normal
 
 from test.base.env import MoveToRightEnv
-from tianshou.algorithm import PPO, RainbowDQN
+from tianshou.algorithm import PPO
 from tianshou.algorithm.algorithm_base import (
     RandomActionPolicy,
     episode_mc_return_to_go,
@@ -170,41 +169,42 @@ def test_sac_maps_noisy_actions(action_scaling: bool, noise: float, scaled: floa
     np.testing.assert_array_equal(policy.map_action(noisy), [[scaled if action_scaling else noise]])
 
 
-class _NoisyCategoricalNet(torch.nn.Module):
-    """Ignores the observation; only the noise of its NoisyLinear layer can prefer an action."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.layer = NoisyLinear(1, 2 * 3, noisy_std=1.0)
-        with torch.no_grad():
-            self.layer.mu_W.zero_()
-            self.layer.mu_bias.zero_()
-
-    def forward(self, obs: np.ndarray, state: Any = None, info: Any = None) -> tuple[Any, Any]:
-        logits = self.layer(torch.ones(len(obs), 1)).view(-1, 2, 3)
-        return logits.softmax(-1), state
+def _set_noise(layer: NoisyLinear, last: float) -> None:
+    with torch.no_grad():
+        layer.eps_p.zero_()
+        layer.eps_q.zero_()
+        layer.eps_q[-1] = last
 
 
 def test_rainbow_collects_training_data_with_noisy_layers() -> None:
-    torch.manual_seed(0)
-    model = _NoisyCategoricalNet()
+    # Zero mean weights and a fixed noise draw: without noise the greedy action is 0, and only the
+    # noise on the last output unit can make action 1 preferable.
+    model = Net(state_shape=1, action_shape=2, num_atoms=3, softmax=True, linear_layer=NoisyLinear)
+    noisy_layer = [m for m in model.modules() if isinstance(m, NoisyLinear)][-1]
+    with torch.no_grad():
+        for layer in model.modules():
+            if isinstance(layer, NoisyLinear):
+                layer.mu_W.zero_()
+                layer.mu_bias.zero_()
     policy = C51Policy(model=model, action_space=gym.spaces.Discrete(2), num_atoms=3)
-    RainbowDQN(policy=policy, optim=AdamOptimizerFactory(lr=0))
-    envs = DummyVectorEnv([lambda: MoveToRightEnv(size=100)])
-    collector = Collector[CollectStats](policy, envs, VectorReplayBuffer(100, 1))
+    collector = Collector[CollectStats](
+        policy, DummyVectorEnv([lambda: MoveToRightEnv(size=100)]), VectorReplayBuffer(100, 1)
+    )
+    collector.reset()
 
-    def collect_actions(within_training_step: bool) -> set[int]:
-        collector.reset()
-        with policy_within_training_step(policy, enabled=within_training_step):
-            for _ in range(20):
-                RainbowDQN._sample_noise(model)
-                collector.collect(n_step=1)
-        return set(collector.buffer.act[: len(collector.buffer)].tolist())
+    _set_noise(noisy_layer, 1.0)
+    collector.collect(n_step=1)  # evaluation: mean weights only
+    with policy_within_training_step(policy):
+        collector.collect(n_step=1)  # training: the noise prefers action 1
+        _set_noise(noisy_layer, -1.0)
+        collector.collect(n_step=1)  # training: the noise prefers action 0
+    assert collector.buffer.act[: len(collector.buffer)].tolist() == [0, 1, 0]
 
-    # The mean weights are zero, so the greedy action is always 0 without noise.
-    assert collect_actions(within_training_step=False) == {0}
-    assert collect_actions(within_training_step=True) == {0, 1}
-    assert model.layer.training
+    # Called directly in eval mode, the policy restores the NoisyLinear layers afterwards.
+    policy.eval()
+    with policy_within_training_step(policy):
+        policy(Batch(obs=np.zeros((1, 1)), info=Batch()))
+    assert not any(m.training for m in model.modules() if isinstance(m, NoisyLinear))
 
 
 @pytest.mark.parametrize("has_next_observation", [False, True])
