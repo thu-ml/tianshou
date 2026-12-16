@@ -986,6 +986,22 @@ def test_async_collector_with_vector_env() -> None:
     assert np.array_equal(np.array([1, 10, 1, 1, 1, 1]), c2r.lens)
 
 
+@pytest.mark.parametrize("collector_class", [Collector, AsyncCollector])
+def test_collector_reports_lens_of_episodes_longer_than_buffer(
+    collector_class: type[Collector],
+) -> None:
+    """Episode lengths come from the whole episode, not from the part the buffer still holds."""
+    env = DummyVectorEnv([lambda: MoveToRightEnv(size=7, sleep=0) for _ in range(2)])
+    collector = collector_class(
+        MaxActionPolicy(),
+        env,
+        VectorReplayBuffer(total_size=10, buffer_num=2),
+    )
+    collector.reset()
+    stats = collector.collect(n_episode=4)
+    assert stats.lens.tolist() == [7, 7, 7, 7]
+
+
 class HiddenStateCounterPolicy(Policy):
     """Moves right and returns ``first_state`` first, then the incoming hidden state plus one."""
 
