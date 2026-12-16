@@ -40,11 +40,8 @@
   used to start from a zero state at every collection step.
 * `Collector` and `AsyncCollector` now reset the hidden state of exactly the environments whose
   episode ended, and no longer change the hidden state returned by the policy.
-* `Collector` now reports the full length of episodes that are longer than their environment's
-  part of the buffer, as `AsyncCollector` does. It used to count only the transitions the
-  buffer still held: with `VectorReplayBuffer(total_size=10, buffer_num=2)`, episodes of 7 steps
-  were reported with length 2. `CollectStats.update_at_episode_done` takes the length as the new
-  optional `episode_len`; subclasses that override it should accept this argument.
+* `Collector` now reports the full episode length even if the replay buffer wraps or is cleared
+  between on-policy updates.
 * `QRDQN`, `IQN`, `FQF` and `DiscreteCQL` skip bootstrapping when no next action is legal.
   This also prevents NaN returns when all terminal quantiles are `-inf`.
   `IQN` and `FQF` now prefer legal actions even when their scores tie the mask's fill value.

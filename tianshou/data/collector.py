@@ -199,19 +199,8 @@ class CollectStats(CollectStatsBase):
         # NOTE: in the MARL setting this is not actually a float but rather an array or list, see todo below
         episode_return: float,
         refresh_sequence_stats: bool = False,
-        episode_len: int | None = None,
     ) -> None:
-        """Add the statistics of a finished episode.
-
-        :param episode_batch: the transitions of the episode that the buffer holds.
-        :param episode_return: the return of the episode.
-        :param refresh_sequence_stats: whether to refresh the summary statistics.
-        :param episode_len: the length of the episode. If None, the length of `episode_batch`
-            is used, which is shorter if the buffer overwrote the beginning of the episode.
-        """
-        if episode_len is None:
-            episode_len = len(episode_batch)
-        self.lens = np.concatenate((self.lens, [episode_len]), dtype=int)  # type: ignore
+        self.lens = np.concatenate((self.lens, [len(episode_batch)]), dtype=int)  # type: ignore
         self.n_collected_episodes += 1
         if self.returns.size == 0:
             # TODO: needed for non-1dim arrays returns that happen in the MARL setting
@@ -1051,7 +1040,6 @@ class Collector(BaseCollector[TCollectStats], Generic[TCollectStats]):
                     collect_stats.update_at_episode_done(
                         episode_batch=ep_batch,
                         episode_return=cur_ep_return,
-                        episode_len=int(ep_len_R[local_done_idx]),
                     )
 
                 # Step 12
@@ -1111,6 +1099,9 @@ class Collector(BaseCollector[TCollectStats], Generic[TCollectStats]):
                 "Here an overview of the number of NaNs per field: \n"
                 f"{nan_batch}",
             )
+
+        # The slice read back from the buffer is short if it wrapped or was reset, so use the counted lengths
+        collect_stats.lens = np.asarray(episode_lens, dtype=int)
 
         # Step 14
         # update instance-lifetime counters, different from collect_stats

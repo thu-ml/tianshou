@@ -945,7 +945,20 @@ def test_collector_envpool_gym_reset_return_info() -> None:
     assert np.allclose(c0.buffer.info["env_id"], env_ids)
 
 
-def test_collector_with_vector_env() -> None:
+class StatsWithEpisodeHook(CollectStats):
+    """Overrides `update_at_episode_done` with its signature, as a user's stats class may."""
+
+    def update_at_episode_done(
+        self,
+        episode_batch: EpisodeBatchProtocol,
+        episode_return: float,
+        refresh_sequence_stats: bool = False,
+    ) -> None:
+        super().update_at_episode_done(episode_batch, episode_return, refresh_sequence_stats)
+
+
+@pytest.mark.parametrize("total_size", [100, 20])
+def test_collector_with_vector_env(total_size: int) -> None:
     env_fns = [lambda x=i: MoveToRightEnv(size=x, sleep=0) for i in [1, 8, 9, 10]]
 
     dum = DummyVectorEnv(env_fns)
@@ -954,7 +967,8 @@ def test_collector_with_vector_env() -> None:
     c2 = Collector[CollectStats](
         policy,
         dum,
-        VectorReplayBuffer(total_size=100, buffer_num=4),
+        VectorReplayBuffer(total_size=total_size, buffer_num=4),
+        collect_stats_class=StatsWithEpisodeHook,
     )
 
     c2.reset()
@@ -969,7 +983,8 @@ def test_collector_with_vector_env() -> None:
     assert np.array_equal(np.array([1, 1, 1, 8, 1, 9, 1, 10]), c4r.lens)
 
 
-def test_async_collector_with_vector_env() -> None:
+@pytest.mark.parametrize("total_size", [100, 20])
+def test_async_collector_with_vector_env(total_size: int) -> None:
     env_fns = [lambda x=i: MoveToRightEnv(size=x, sleep=0) for i in [1, 8, 9, 10]]
 
     dum = DummyVectorEnv(env_fns)
@@ -977,29 +992,13 @@ def test_async_collector_with_vector_env() -> None:
     c1 = AsyncCollector(
         policy,
         dum,
-        VectorReplayBuffer(total_size=100, buffer_num=4),
+        VectorReplayBuffer(total_size=total_size, buffer_num=4),
     )
 
     c1r = c1.collect(n_episode=10, reset_before_collect=True)
     assert np.array_equal(np.array([1, 1, 1, 1, 1, 1, 1, 1, 8, 1, 9]), c1r.lens)
     c2r = c1.collect(n_step=20)
     assert np.array_equal(np.array([1, 10, 1, 1, 1, 1]), c2r.lens)
-
-
-@pytest.mark.parametrize("collector_class", [Collector, AsyncCollector])
-def test_collector_reports_lens_of_episodes_longer_than_buffer(
-    collector_class: type[Collector],
-) -> None:
-    """Episode lengths come from the whole episode, not from the part the buffer still holds."""
-    env = DummyVectorEnv([lambda: MoveToRightEnv(size=7, sleep=0) for _ in range(2)])
-    collector = collector_class(
-        MaxActionPolicy(),
-        env,
-        VectorReplayBuffer(total_size=10, buffer_num=2),
-    )
-    collector.reset()
-    stats = collector.collect(n_episode=4)
-    assert stats.lens.tolist() == [7, 7, 7, 7]
 
 
 class HiddenStateCounterPolicy(Policy):
