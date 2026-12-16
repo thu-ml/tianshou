@@ -2,6 +2,10 @@
 
 ## Algorithms and training
 
+* `C51Policy`, and thus `RainbowDQN`, now uses the noise of `NoisyLinear` layers when collecting
+  training data. The collector computes actions in eval mode, in which these layers only use their
+  mean weights, so noisy networks never explored: with `eps_training=0`, training data was collected
+  by the greedy policy of the mean network. Test collection still uses the mean weights.
 * `DiscreteCRR` now weights each sampled action's log probability by its own advantage
   coefficient in `binary` and `exp` modes. Previously, every action received the batch's
   mean weight, so even actions with negative advantage affected the binary policy update.

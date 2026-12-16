@@ -1,3 +1,7 @@
+from collections.abc import Iterator
+from contextlib import contextmanager
+from typing import Any
+
 import gymnasium as gym
 import numpy as np
 import torch
@@ -9,8 +13,27 @@ from tianshou.algorithm.modelfree.dqn import (
 from tianshou.algorithm.modelfree.reinforce import LossSequenceTrainingStats
 from tianshou.algorithm.optim import OptimizerFactory
 from tianshou.data import Batch, ReplayBuffer
-from tianshou.data.types import BatchWithReturnsProtocol, RolloutBatchProtocol
+from tianshou.data.types import (
+    BatchWithReturnsProtocol,
+    ModelOutputBatchProtocol,
+    ObsBatchProtocol,
+    RolloutBatchProtocol,
+)
 from tianshou.utils.net.common import Net
+from tianshou.utils.net.discrete import NoisyLinear
+
+
+@contextmanager
+def _noisy_layers_in_train_mode(model: torch.nn.Module) -> Iterator[None]:
+    """Temporarily switch the model's NoisyLinear layers that are in eval mode to train mode."""
+    layers = [m for m in model.modules() if isinstance(m, NoisyLinear) and not m.training]
+    try:
+        for layer in layers:
+            layer.train()
+        yield
+    finally:
+        for layer in layers:
+            layer.eval()
 
 
 class C51Policy(DiscreteQLearningPolicy):
@@ -62,6 +85,19 @@ class C51Policy(DiscreteQLearningPolicy):
             torch.linspace(self.v_min, self.v_max, self.num_atoms),
             requires_grad=False,
         )
+
+    def forward(
+        self,
+        batch: ObsBatchProtocol,
+        state: Any | None = None,
+        model: torch.nn.Module | None = None,
+    ) -> ModelOutputBatchProtocol:
+        if self.is_within_training_step and not self.training:
+            # The collector computes actions in eval mode, in which NoisyLinear layers use only
+            # their mean weights. Rainbow explores through the noise when collecting training data.
+            with _noisy_layers_in_train_mode(self.model if model is None else model):
+                return super().forward(batch, state, model)
+        return super().forward(batch, state, model)
 
     def compute_q_value(self, logits: torch.Tensor, mask: np.ndarray | None) -> torch.Tensor:
         return super().compute_q_value((logits * self.support).sum(2), mask)

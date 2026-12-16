@@ -1,3 +1,4 @@
+from typing import Any
 from unittest.mock import patch
 
 import gymnasium as gym
@@ -6,20 +7,24 @@ import pytest
 import torch
 from torch.distributions import Categorical, Distribution, Independent, Normal
 
-from tianshou.algorithm import PPO
+from test.base.env import MoveToRightEnv
+from tianshou.algorithm import PPO, RainbowDQN
 from tianshou.algorithm.algorithm_base import (
     RandomActionPolicy,
     episode_mc_return_to_go,
 )
+from tianshou.algorithm.modelfree.c51 import C51Policy
 from tianshou.algorithm.modelfree.reinforce import ProbabilisticActorPolicy
 from tianshou.algorithm.modelfree.sac import SACPolicy
 from tianshou.algorithm.multiagent.marl import MultiAgentPolicy
 from tianshou.algorithm.optim import AdamOptimizerFactory
-from tianshou.data import Batch
+from tianshou.data import Batch, Collector, CollectStats, VectorReplayBuffer
+from tianshou.env import DummyVectorEnv
 from tianshou.exploration import GaussianNoise
 from tianshou.utils.net.common import Net
 from tianshou.utils.net.continuous import ContinuousActorProbabilistic, ContinuousCritic
-from tianshou.utils.net.discrete import DiscreteActor
+from tianshou.utils.net.discrete import DiscreteActor, NoisyLinear
+from tianshou.utils.torch_utils import policy_within_training_step
 
 obs_shape = (5,)
 
@@ -163,6 +168,43 @@ def test_sac_maps_noisy_actions(action_scaling: bool, noise: float, scaled: floa
     )
     noisy = policy.add_exploration_noise(np.zeros((1, 1), dtype=np.float32), Batch())
     np.testing.assert_array_equal(policy.map_action(noisy), [[scaled if action_scaling else noise]])
+
+
+class _NoisyCategoricalNet(torch.nn.Module):
+    """Ignores the observation; only the noise of its NoisyLinear layer can prefer an action."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.layer = NoisyLinear(1, 2 * 3, noisy_std=1.0)
+        with torch.no_grad():
+            self.layer.mu_W.zero_()
+            self.layer.mu_bias.zero_()
+
+    def forward(self, obs: np.ndarray, state: Any = None, info: Any = None) -> tuple[Any, Any]:
+        logits = self.layer(torch.ones(len(obs), 1)).view(-1, 2, 3)
+        return logits.softmax(-1), state
+
+
+def test_rainbow_collects_training_data_with_noisy_layers() -> None:
+    torch.manual_seed(0)
+    model = _NoisyCategoricalNet()
+    policy = C51Policy(model=model, action_space=gym.spaces.Discrete(2), num_atoms=3)
+    RainbowDQN(policy=policy, optim=AdamOptimizerFactory(lr=0))
+    envs = DummyVectorEnv([lambda: MoveToRightEnv(size=100)])
+    collector = Collector[CollectStats](policy, envs, VectorReplayBuffer(100, 1))
+
+    def collect_actions(within_training_step: bool) -> set[int]:
+        collector.reset()
+        with policy_within_training_step(policy, enabled=within_training_step):
+            for _ in range(20):
+                RainbowDQN._sample_noise(model)
+                collector.collect(n_step=1)
+        return set(collector.buffer.act[: len(collector.buffer)].tolist())
+
+    # The mean weights are zero, so the greedy action is always 0 without noise.
+    assert collect_actions(within_training_step=False) == {0}
+    assert collect_actions(within_training_step=True) == {0, 1}
+    assert model.layer.training
 
 
 @pytest.mark.parametrize("has_next_observation", [False, True])
