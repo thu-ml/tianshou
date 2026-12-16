@@ -87,7 +87,8 @@ class C51Policy(DiscreteQLearningPolicy):
                 for layer in (self.model if model is None else model).modules():
                     if isinstance(layer, NoisyLinear) and not layer.training:
                         stack.enter_context(torch_train_mode(layer))
-            return super().forward(batch, state, model)
+            result = super().forward(batch, state, model)
+        return result
 
     def compute_q_value(self, logits: torch.Tensor, mask: np.ndarray | None) -> torch.Tensor:
         return super().compute_q_value((logits * self.support).sum(2), mask)

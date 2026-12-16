@@ -169,42 +169,34 @@ def test_sac_maps_noisy_actions(action_scaling: bool, noise: float, scaled: floa
     np.testing.assert_array_equal(policy.map_action(noisy), [[scaled if action_scaling else noise]])
 
 
-def _set_noise(layer: NoisyLinear, last: float) -> None:
-    with torch.no_grad():
-        layer.eps_p.zero_()
-        layer.eps_q.zero_()
-        layer.eps_q[-1] = last
-
-
 def test_rainbow_collects_training_data_with_noisy_layers() -> None:
     # Zero mean weights and a fixed noise draw: without noise the greedy action is 0, and only the
     # noise on the last output unit can make action 1 preferable.
     model = Net(state_shape=1, action_shape=2, num_atoms=3, softmax=True, linear_layer=NoisyLinear)
-    noisy_layer = [m for m in model.modules() if isinstance(m, NoisyLinear)][-1]
+    (layer,) = (m for m in model.modules() if isinstance(m, NoisyLinear))
     with torch.no_grad():
-        for layer in model.modules():
-            if isinstance(layer, NoisyLinear):
-                layer.mu_W.zero_()
-                layer.mu_bias.zero_()
+        for tensor in (layer.mu_W, layer.mu_bias, layer.eps_p, layer.eps_q):
+            tensor.zero_()
+        layer.eps_q[-1] = 1.0
     policy = C51Policy(model=model, action_space=gym.spaces.Discrete(2), num_atoms=3)
     collector = Collector[CollectStats](
         policy, DummyVectorEnv([lambda: MoveToRightEnv(size=100)]), VectorReplayBuffer(100, 1)
     )
     collector.reset()
 
-    _set_noise(noisy_layer, 1.0)
     collector.collect(n_step=1)  # evaluation: mean weights only
     with policy_within_training_step(policy):
         collector.collect(n_step=1)  # training: the noise prefers action 1
-        _set_noise(noisy_layer, -1.0)
+        with torch.no_grad():
+            layer.eps_q[-1] = -1.0
         collector.collect(n_step=1)  # training: the noise prefers action 0
-    assert collector.buffer.act[: len(collector.buffer)].tolist() == [0, 1, 0]
+    assert collector.buffer[:].act.tolist() == [0, 1, 0]
 
-    # Called directly in eval mode, the policy restores the NoisyLinear layers afterwards.
+    # Called directly in eval mode, the policy restores the NoisyLinear layer afterwards.
     policy.eval()
     with policy_within_training_step(policy):
         policy(Batch(obs=np.zeros((1, 1)), info=Batch()))
-    assert not any(m.training for m in model.modules() if isinstance(m, NoisyLinear))
+    assert not layer.training
 
 
 @pytest.mark.parametrize("has_next_observation", [False, True])
