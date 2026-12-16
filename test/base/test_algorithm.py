@@ -248,23 +248,16 @@ def test_load_state_dict_restores_nested_algorithms(on_policy: bool, tmp_path: P
     resumed.load_state_dict(state, strict=True)
     resumed.load_state_dict(state, strict=True)
 
-    for saved_algorithm, resumed_algorithm in zip(
-        nested_algorithms(saved), nested_algorithms(resumed), strict=True
-    ):
-        # the optimizer states (e.g. Adam's moments and step counts) are restored
-        torch.testing.assert_close(
-            resumed_algorithm.lr_schedulers[0].optimizer.state_dict()["state"],
-            saved_algorithm.lr_schedulers[0].optimizer.state_dict()["state"],
-        )
+    optimizers = [a.lr_schedulers[0].optimizer for a in nested_algorithms(resumed)]
+    # the optimizer states (e.g. Adam's moments and step counts) are restored
+    torch.testing.assert_close(
+        [o.state_dict()["state"] for o in optimizers],
+        [a.lr_schedulers[0].optimizer.state_dict()["state"] for a in nested_algorithms(saved)],
+    )
 
     # the linear decay of every nested algorithm continues from the checkpoint
     update_agents(resumed, agents)
-    lrs = [
-        algorithm.lr_schedulers[0].optimizer.param_groups[0]["lr"]
-        for algorithm in nested_algorithms(resumed)
-    ]
-    assert len(lrs) == 4
-    assert lrs == pytest.approx([1e-4] * 4)
+    assert [o.param_groups[0]["lr"] for o in optimizers] == pytest.approx([1e-4] * 4)
 
 
 def test_load_state_dict_reports_missing_optimizer_states_of_nested_algorithms() -> None:
