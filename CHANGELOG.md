@@ -2,6 +2,11 @@
 
 ## Algorithms and training
 
+* `policy_within_training_step` now sets `is_within_training_step` on every policy nested in the
+  given one, not just the outer policy, and restores each previous value afterwards. The agent
+  policies of a `MultiAgentPolicy` used to stay in inference behaviour while collecting training
+  data, so DQN agents explored with `eps_inference` instead of `eps_training`, and policies with
+  `deterministic_eval` acted deterministically.
 * `DiscreteCRR` now weights each sampled action's log probability by its own advantage
   coefficient in `binary` and `exp` modes. Previously, every action received the batch's
   mean weight, so even actions with negative advantage affected the binary policy update.

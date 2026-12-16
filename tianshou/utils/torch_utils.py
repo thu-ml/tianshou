@@ -35,13 +35,22 @@ def policy_within_training_step(
     the wrapped torch module to be in evaluation mode, which can be achieved using
     `with torch_train_mode(policy, False)`. For subsequent gradient updates, the policy should be both
     within training step and in torch train mode.
+    The flag is set on the given policy and on all policies nested in it (e.g. the agent policies
+    of a `MultiAgentPolicy`), and each one's previous value is restored afterwards.
     """
-    original_mode = policy.is_within_training_step
+    from tianshou.algorithm.algorithm_base import Policy
+
+    # Apply the flag to every policy in the module tree, not just the outer one, so that e.g. the
+    # agent policies of a `MultiAgentPolicy` see it too. `modules()` yields shared policies once.
+    policies = [module for module in policy.modules() if isinstance(module, Policy)]
+    original_modes = [p.is_within_training_step for p in policies]
     try:
-        policy.is_within_training_step = enabled
+        for p in policies:
+            p.is_within_training_step = enabled
         yield
     finally:
-        policy.is_within_training_step = original_mode
+        for p, original_mode in zip(policies, original_modes, strict=True):
+            p.is_within_training_step = original_mode
 
 
 @overload

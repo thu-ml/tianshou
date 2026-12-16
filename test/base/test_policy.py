@@ -11,6 +11,7 @@ from tianshou.algorithm.algorithm_base import (
     RandomActionPolicy,
     episode_mc_return_to_go,
 )
+from tianshou.algorithm.modelfree.dqn import DiscreteQLearningPolicy
 from tianshou.algorithm.modelfree.reinforce import ProbabilisticActorPolicy
 from tianshou.algorithm.modelfree.sac import SACPolicy
 from tianshou.algorithm.multiagent.marl import MultiAgentPolicy
@@ -20,6 +21,7 @@ from tianshou.exploration import GaussianNoise
 from tianshou.utils.net.common import Net
 from tianshou.utils.net.continuous import ContinuousActorProbabilistic, ContinuousCritic
 from tianshou.utils.net.discrete import DiscreteActor
+from tianshou.utils.torch_utils import policy_within_training_step
 
 obs_shape = (5,)
 
@@ -163,6 +165,40 @@ def test_sac_maps_noisy_actions(action_scaling: bool, noise: float, scaled: floa
     )
     noisy = policy.add_exploration_noise(np.zeros((1, 1), dtype=np.float32), Batch())
     np.testing.assert_array_equal(policy.map_action(noisy), [[scaled if action_scaling else noise]])
+
+
+def test_training_step_flag_reaches_agent_policies() -> None:
+    def dqn_policy() -> DiscreteQLearningPolicy:
+        return DiscreteQLearningPolicy(
+            model=Net(state_shape=obs_shape, action_shape=4),
+            action_space=gym.spaces.Discrete(4),
+            eps_training=1.0,
+            eps_inference=0.0,
+        )
+
+    shared, other = dqn_policy(), dqn_policy()
+    policy = MultiAgentPolicy({"agent_0": shared, "agent_1": shared, "agent_2": other})
+    agents = [policy, shared, other]
+    batch = Batch(
+        obs=Batch(
+            agent_id=np.array(["agent_0", "agent_1", "agent_2"] * 100),
+            obs=np.zeros((300, *obs_shape), dtype=np.float32),
+        ),
+        info=Batch(),
+    )
+
+    def exploration_actions() -> np.ndarray:
+        return policy.add_exploration_noise(np.zeros(300, dtype=np.int64), batch)
+
+    np.random.seed(0)
+    assert not exploration_actions().any()  # eps_inference=0: no random actions
+    with policy_within_training_step(policy):
+        assert all(p.is_within_training_step for p in agents)
+        assert exploration_actions().any()  # eps_training=1: random actions for every agent
+        with policy_within_training_step(policy, enabled=False):
+            assert not any(p.is_within_training_step for p in agents)
+        assert all(p.is_within_training_step for p in agents)
+    assert not any(p.is_within_training_step for p in agents)
 
 
 @pytest.mark.parametrize("has_next_observation", [False, True])
