@@ -549,21 +549,25 @@ class Algorithm(torch.nn.Module, Generic[TPolicy, TTrainerParams], ABC):
         # shared one) with a copy of the state dict, so nested algorithms restore their own
         # optimizer and scheduler states, which are stored with their module path as prefix
         opt_key = prefix + self._STATE_DICT_KEY_OPTIMIZERS
-        if opt_key in state_dict:
-            optimizer_states = state_dict.pop(opt_key)
-            if len(optimizer_states) == len(self._optimizers):
-                for optim, optim_state in zip(self._optimizers, optimizer_states, strict=True):
-                    optim.load_state_dict(optim_state)
-            else:
-                error_msgs.append(
-                    f"The state dict contains {len(optimizer_states)} optimizer states for "
-                    f"'{opt_key}', but the algorithm has {len(self._optimizers)} optimizers.",
-                )
-        elif strict:
-            missing_keys.append(opt_key)
-        # restore learning rate scheduler states (absent in checkpoints of older versions)
+        optimizer_states = state_dict.pop(opt_key, None)
+        # scheduler states are absent in checkpoints of older versions
         lr_scheduler_states = state_dict.pop(prefix + self._STATE_DICT_KEY_LR_SCHEDULERS, None)
-        if lr_scheduler_states is not None:
+        optimizers_restored = False
+        if optimizer_states is None:
+            if strict:
+                missing_keys.append(opt_key)
+        elif len(optimizer_states) != len(self._optimizers):
+            error_msgs.append(
+                f"The state dict contains {len(optimizer_states)} optimizer states for "
+                f"'{opt_key}', but the algorithm has {len(self._optimizers)} optimizers.",
+            )
+        else:
+            for optim, optim_state in zip(self._optimizers, optimizer_states, strict=True):
+                optim.load_state_dict(optim_state)
+            optimizers_restored = True
+        # a scheduler sets the learning rate of its optimizer, so it is only restored together
+        # with the optimizer states (otherwise both keep their initial state)
+        if lr_scheduler_states is not None and optimizers_restored:
             if len(lr_scheduler_states) == len(self.lr_schedulers):
                 for lr_scheduler, lr_scheduler_state in zip(
                     self.lr_schedulers, lr_scheduler_states, strict=True

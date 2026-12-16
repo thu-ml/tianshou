@@ -231,11 +231,8 @@ def make_multi_agent(
 def nested_algorithms(
     marl: MultiAgentOnPolicyAlgorithm | MultiAgentOffPolicyAlgorithm,
 ) -> list[Algorithm]:
-    outer = marl.get_algorithm("a")
-    assert isinstance(outer, ScheduledOnPolicyWrapper | ScheduledOffPolicyWrapper)
-    inner = outer.wrapped_algorithm
-    assert isinstance(inner, ScheduledOnPolicyWrapper | ScheduledOffPolicyWrapper)
-    return [outer, inner, inner.wrapped_algorithm, marl.get_algorithm("c")]
+    """Returns the algorithms with schedulers (the shared one's three and agent c's)."""
+    return [m for m in marl.modules() if isinstance(m, Algorithm) and m.lr_schedulers]
 
 
 @pytest.mark.parametrize("on_policy", [True, False], ids=["ppo", "dqn"])
@@ -247,6 +244,8 @@ def test_load_state_dict_restores_nested_algorithms(on_policy: bool, tmp_path: P
     torch.save(saved.state_dict(), checkpoint_path)
     resumed = make_multi_agent(on_policy, agents)
     state = torch.load(checkpoint_path, weights_only=True)
+    # the given state dict is not modified, so it can be loaded again
+    resumed.load_state_dict(state, strict=True)
     resumed.load_state_dict(state, strict=True)
 
     for saved_algorithm, resumed_algorithm in zip(
@@ -264,10 +263,8 @@ def test_load_state_dict_restores_nested_algorithms(on_policy: bool, tmp_path: P
         algorithm.lr_schedulers[0].optimizer.param_groups[0]["lr"]
         for algorithm in nested_algorithms(resumed)
     ]
+    assert len(lrs) == 4
     assert lrs == pytest.approx([1e-4] * 4)
-
-    # the given state dict is not modified, so it can be loaded again
-    make_multi_agent(on_policy, agents).load_state_dict(state, strict=True)
 
 
 def test_load_state_dict_reports_missing_optimizer_states_of_nested_algorithms() -> None:
@@ -278,3 +275,27 @@ def test_load_state_dict_reports_missing_optimizer_states_of_nested_algorithms()
     result = make_multi_agent(False, ["a", "b", "c"]).load_state_dict(state, strict=False)
     assert "_submodules.2._optimizers" in result.missing_keys
     assert result.unexpected_keys == []
+
+
+def test_load_state_dict_without_optimizer_states_keeps_initial_lr_schedule() -> None:
+    saved = ScheduledOffPolicyWrapper(make_dqn())
+    with policy_within_training_step(saved.policy):
+        saved.update(create_replay_buffer(), sample_size=0)
+    state = saved.state_dict()
+    # a partial checkpoint with the wrapped algorithm's scheduler but not its optimizer
+    del state["wrapped_algorithm._optimizers"]
+    resumed = ScheduledOffPolicyWrapper(make_dqn())
+    result = resumed.load_state_dict(state, strict=False)
+    assert result.missing_keys == ["wrapped_algorithm._optimizers"]
+
+    optimizer = resumed.wrapped_algorithm.lr_schedulers[0].optimizer
+    step_lrs: list[float] = []
+    optimizer.register_step_pre_hook(lambda opt, *_: step_lrs.append(opt.param_groups[0]["lr"]))
+    with policy_within_training_step(resumed.policy):
+        resumed.update(create_replay_buffer(), sample_size=0)
+
+    # the fresh optimizer keeps its initial schedule instead of a restored one
+    assert step_lrs == pytest.approx([3e-4])
+    assert optimizer.param_groups[0]["lr"] == pytest.approx(2e-4)
+    # the outer algorithm's optimizer and scheduler are restored (3e-4 -> 2e-4 -> 1e-4)
+    assert resumed.lr_schedulers[0].optimizer.param_groups[0]["lr"] == pytest.approx(1e-4)
