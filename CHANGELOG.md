@@ -26,6 +26,8 @@
   vector actions (e.g. SAC on `Pendulum-v1`), which used to fail when written into a cache of
   scalar actions. Discrete actions keep their integer dtype in the replay buffer instead of
   being stored as floats.
+  `reset_env` now waits for every environment that is still stepping, and starts the collection
+  state of all environments anew even when it is called without `reset`.
 * `QRDQN`, `IQN`, `FQF` and `DiscreteCQL` skip bootstrapping when no next action is legal.
   This also prevents NaN returns when all terminal quantiles are `-inf`.
   `IQN` and `FQF` now prefer legal actions even when their scores tie the mask's fill value.
