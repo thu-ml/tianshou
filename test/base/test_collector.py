@@ -945,18 +945,6 @@ def test_collector_envpool_gym_reset_return_info() -> None:
     assert np.allclose(c0.buffer.info["env_id"], env_ids)
 
 
-class StatsWithEpisodeHook(CollectStats):
-    """Overrides `update_at_episode_done` with its signature, as a user's stats class may."""
-
-    def update_at_episode_done(
-        self,
-        episode_batch: EpisodeBatchProtocol,
-        episode_return: float,
-        refresh_sequence_stats: bool = False,
-    ) -> None:
-        super().update_at_episode_done(episode_batch, episode_return, refresh_sequence_stats)
-
-
 @pytest.mark.parametrize("total_size", [100, 20])
 def test_collector_with_vector_env(total_size: int) -> None:
     env_fns = [lambda x=i: MoveToRightEnv(size=x, sleep=0) for i in [1, 8, 9, 10]]
@@ -968,7 +956,6 @@ def test_collector_with_vector_env(total_size: int) -> None:
         policy,
         dum,
         VectorReplayBuffer(total_size=total_size, buffer_num=4),
-        collect_stats_class=StatsWithEpisodeHook,
     )
 
     c2.reset()
@@ -999,6 +986,35 @@ def test_async_collector_with_vector_env(total_size: int) -> None:
     assert np.array_equal(np.array([1, 1, 1, 1, 1, 1, 1, 1, 8, 1, 9]), c1r.lens)
     c2r = c1.collect(n_step=20)
     assert np.array_equal(np.array([1, 10, 1, 1, 1, 1]), c2r.lens)
+
+
+class StatsOfSecondEnv(CollectStats):
+    """Records only the episodes of env 1, as a user's stats hook may."""
+
+    def update_at_episode_done(
+        self,
+        episode_batch: EpisodeBatchProtocol,
+        episode_return: float,
+        refresh_sequence_stats: bool = False,
+    ) -> None:
+        if cast(Batch, episode_batch.info).env_id[-1] == 1:
+            super().update_at_episode_done(episode_batch, episode_return, refresh_sequence_stats)
+
+
+def test_collector_episode_hook_with_wrapped_buffer() -> None:
+    env_fns = [lambda x=i: MoveToRightEnv(size=x, sleep=0) for i in [1, 8]]
+    c = Collector[CollectStats](
+        MaxActionPolicy(),
+        DummyVectorEnv(env_fns),
+        VectorReplayBuffer(total_size=10, buffer_num=2),
+        collect_stats_class=StatsOfSecondEnv,
+    )
+    c.reset()
+    stats = c.collect(n_episode=2)
+    assert stats.returns.size == 1
+    assert stats.lens.tolist() == [8]
+    assert stats.lens_stat is not None
+    assert stats.lens_stat.mean == 8
 
 
 class HiddenStateCounterPolicy(Policy):
