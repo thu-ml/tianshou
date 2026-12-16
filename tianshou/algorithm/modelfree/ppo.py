@@ -60,6 +60,7 @@ class PPO(A2C):
             Larger values (e.g., 2.0 to 5.0) maintain more exploration, while values closer
             to 1.0 provide less protection against pessimistic updates.
             Set to None to disable dual clipping.
+            See Eq. 5 of Ye et al. (AAAI 2020), https://arxiv.org/abs/1912.09729.
         :param value_clip: flag indicating whether to enable clipping for value function updates.
             When enabled, restricts how much the value function estimate can change from its
             previous prediction, using the same clipping range as the policy updates (eps_clip).
