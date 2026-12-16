@@ -14,7 +14,6 @@ from tianshou.algorithm.algorithm_base import (
     OnPolicyWrapperAlgorithm,
     TrainingStats,
 )
-from tianshou.algorithm.modelfree.a2c import A2CTrainingStats
 from tianshou.algorithm.modelfree.dqn import DiscreteQLearningPolicy
 from tianshou.algorithm.modelfree.reinforce import ProbabilisticActorPolicy
 from tianshou.algorithm.multiagent.marl import (
@@ -119,16 +118,13 @@ def test_ppo_single_transition_preserves_the_unnormalized_update() -> None:
     reference.load_state_dict(ppo.state_dict())
     reference.advantage_normalization = False
 
-    with policy_within_training_step(reference.policy):
-        expected = reference.update(buffer, batch_size=1, repeat=1)
-    with policy_within_training_step(ppo.policy):
-        actual = ppo.update(buffer, batch_size=1, repeat=1)
+    def update(algorithm: PPO) -> float:
+        with policy_within_training_step(algorithm.policy):
+            stats = algorithm.update(buffer, batch_size=8, repeat=1)
+        return stats.get_loss_stats_dict()["actor_loss"]
 
-    assert isinstance(expected, A2CTrainingStats)
-    assert isinstance(actual, A2CTrainingStats)
-    assert actual.actor_loss.mean == pytest.approx(expected.actor_loss.mean)
-    for param, ref_param in zip(ppo.parameters(), reference.parameters(), strict=True):
-        torch.testing.assert_close(param, ref_param)
+    assert update(ppo) == pytest.approx(update(reference))
+    torch.testing.assert_close(dict(ppo.named_parameters()), dict(reference.named_parameters()))
 
 
 def test_icm_without_scheduler_steps_ppo_lr_once_per_update() -> None:

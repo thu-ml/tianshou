@@ -2,6 +2,8 @@
 
 ## Algorithms and training
 
+* PPO and GAIL now keep the raw advantage for a one-sample minibatch. This prevents
+  a NaN actor loss and preserves the policy gradient.
 * `DiscreteCRR` now weights each sampled action's log probability by its own advantage
   coefficient in `binary` and `exp` modes. Previously, every action received the batch's
   mean weight, so even actions with negative advantage affected the binary policy update.
