@@ -42,14 +42,15 @@ def policy_within_training_step(
 
     # Apply the flag to every policy in the module tree, not just the outer one, so that e.g. the
     # agent policies of a `MultiAgentPolicy` see it too. `modules()` yields shared policies once.
-    policies = [module for module in policy.modules() if isinstance(module, Policy)]
-    original_modes = [p.is_within_training_step for p in policies]
+    original_modes = {
+        p: p.is_within_training_step for p in policy.modules() if isinstance(p, Policy)
+    }
     try:
-        for p in policies:
+        for p in original_modes:
             p.is_within_training_step = enabled
         yield
     finally:
-        for p, original_mode in zip(policies, original_modes, strict=True):
+        for p, original_mode in original_modes.items():
             p.is_within_training_step = original_mode
 
 

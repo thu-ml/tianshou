@@ -177,28 +177,24 @@ def test_training_step_flag_reaches_agent_policies() -> None:
         )
 
     shared, other = dqn_policy(), dqn_policy()
+    other.is_within_training_step = True  # each policy must get its own flag back
     policy = MultiAgentPolicy({"agent_0": shared, "agent_1": shared, "agent_2": other})
-    agents = [policy, shared, other]
-    batch = Batch(
-        obs=Batch(
-            agent_id=np.array(["agent_0", "agent_1", "agent_2"] * 100),
-            obs=np.zeros((300, *obs_shape), dtype=np.float32),
-        ),
-        info=Batch(),
-    )
+    batch = Batch(obs=Batch(agent_id=np.array(["agent_0", "agent_1", "agent_2"])), info=Batch())
 
-    def exploration_actions() -> np.ndarray:
-        return policy.add_exploration_noise(np.zeros(300, dtype=np.int64), batch)
+    def actions() -> list[int]:
+        # A random action is always 1, so 1 marks an agent that explored with eps_training.
+        return policy.add_exploration_noise(np.zeros(3, dtype=np.int64), batch).tolist()
 
-    np.random.seed(0)
-    assert not exploration_actions().any()  # eps_inference=0: no random actions
-    with policy_within_training_step(policy):
-        assert all(p.is_within_training_step for p in agents)
-        assert exploration_actions().any()  # eps_training=1: random actions for every agent
-        with policy_within_training_step(policy, enabled=False):
-            assert not any(p.is_within_training_step for p in agents)
-        assert all(p.is_within_training_step for p in agents)
-    assert not any(p.is_within_training_step for p in agents)
+    with patch.object(
+        DiscreteQLearningPolicy, "_sample_unmasked_actions", return_value=np.array([1])
+    ):
+        assert actions() == [0, 0, 1]
+        with policy_within_training_step(policy):
+            assert actions() == [1, 1, 1]
+            with policy_within_training_step(policy, enabled=False):
+                assert actions() == [0, 0, 0]
+            assert actions() == [1, 1, 1]
+        assert actions() == [0, 0, 1]
 
 
 @pytest.mark.parametrize("has_next_observation", [False, True])
