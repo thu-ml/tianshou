@@ -42,6 +42,8 @@
   used to start from a zero state at every collection step.
 * `Collector` and `AsyncCollector` now reset the hidden state of exactly the environments whose
   episode ended, and no longer change the hidden state returned by the policy.
+* `Collector` now reports the full episode length even if the replay buffer wraps or is cleared
+  between on-policy updates.
 * `QRDQN`, `IQN`, `FQF` and `DiscreteCQL` skip bootstrapping when no next action is legal.
   This also prevents NaN returns when all terminal quantiles are `-inf`.
   `IQN` and `FQF` now prefer legal actions even when their scores tie the mask's fill value.
