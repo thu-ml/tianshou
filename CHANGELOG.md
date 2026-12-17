@@ -32,6 +32,8 @@
   now accept `float16` inputs. These are promoted to `float32` before calling Numba.
   N-step targets retain the model output's dtype and device. Prioritized replay also
   promotes half-precision TD errors before exponentiation to avoid overflow.
+* `PPO` and `GAIL` skip advantage normalization for one-sample policy minibatches.
+  Keeping the raw advantage prevents a NaN actor loss and preserves the policy gradient.
 * `BranchingNet` passes flattened observations to its heads when `common_hidden_sizes`
   is omitted or empty. It defaults to one branch and rejects nonpositive values of
   `num_branches` and `action_per_branch` at construction.

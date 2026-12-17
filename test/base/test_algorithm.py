@@ -110,6 +110,23 @@ def test_nested_wrappers_step_all_lr_schedulers_once(
         assert owner.lr_schedulers[0].optimizer.param_groups[0]["lr"] == pytest.approx(2e-4)
 
 
+def test_ppo_single_transition_preserves_the_unnormalized_update() -> None:
+    buffer = ReplayBuffer(size=1)
+    buffer.add(Batch(obs=[0], obs_next=[1], act=0, rew=1.0, terminated=True, truncated=False))
+    ppo = make_ppo()
+    reference = make_ppo()
+    reference.load_state_dict(ppo.state_dict())
+    reference.advantage_normalization = False
+
+    def update(algorithm: PPO) -> float:
+        with policy_within_training_step(algorithm.policy):
+            stats = algorithm.update(buffer, batch_size=8, repeat=1)
+        return stats.get_loss_stats_dict()["actor_loss"]
+
+    assert update(ppo) == pytest.approx(update(reference))
+    torch.testing.assert_close(dict(ppo.named_parameters()), dict(reference.named_parameters()))
+
+
 def test_icm_without_scheduler_steps_ppo_lr_once_per_update() -> None:
     ppo = make_ppo()
     icm = ICMOnPolicyWrapper(
