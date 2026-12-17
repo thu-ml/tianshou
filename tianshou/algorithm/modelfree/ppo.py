@@ -72,7 +72,8 @@ class PPO(A2C):
             Setting to True often improves training stability but may slow convergence.
             Implementation follows the approach mentioned in arXiv:1811.02553v3 Sec. 4.1.
         :param advantage_normalization: whether to do per mini-batch advantage
-            normalization.
+            normalization. A single advantage is left unchanged because its sample
+            standard deviation is undefined.
         :param recompute_advantage: whether to recompute advantage every update
             repeat according to https://arxiv.org/pdf/2006.05990.pdf Sec. 3.5.
         :param vf_coef: coefficient that weights the value loss relative to the actor loss in
@@ -182,7 +183,7 @@ class PPO(A2C):
                 # calculate loss for actor
                 advantages = minibatch.adv
                 dist = self.policy(minibatch).dist
-                if self.advantage_normalization:
+                if self.advantage_normalization and advantages.numel() > 1:
                     mean, std = advantages.mean(), advantages.std()
                     advantages = (advantages - mean) / (std + self._eps)  # per-batch norm
                 ratios = (dist.log_prob(minibatch.act) - minibatch.logp_old).exp().float()
