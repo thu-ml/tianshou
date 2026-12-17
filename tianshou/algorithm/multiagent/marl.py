@@ -212,7 +212,7 @@ class MARLDispatcher(Generic[TAlgorithm]):
 
         Save original multi-dimensional rew in "save_rew", set rew to the
         reward of each agent during their "process_fn", and restore the
-        original reward afterwards.
+        original reward afterwards, also if an agent's processing fails.
         """
         # TODO: maybe only str is actually allowed as agent_id? See MAPRolloutBatchProtocol
         results: dict[str | int, RolloutBatchProtocol] = {}
@@ -226,23 +226,25 @@ class MARLDispatcher(Generic[TAlgorithm]):
             # Since we do not override buffer.__setattr__, here we use _meta to
             # change buffer.rew, otherwise buffer.rew = Batch() has no effect.
             save_rew, buffer._meta.rew = buffer.rew, Batch()  # type: ignore
-        for agent, algorithm in self.algorithms.items():
-            agent_index = np.nonzero(batch.obs.agent_id == agent)[0]
-            if len(agent_index) == 0:
-                results[agent] = cast(RolloutBatchProtocol, Batch())
-                continue
-            tmp_batch, tmp_indice = batch[agent_index], indices[agent_index]
-            if has_rew:
-                tmp_batch.rew = tmp_batch.rew[:, self.agent_idx[agent]]
-                buffer._meta.rew = save_rew[:, self.agent_idx[agent]]
-            if not hasattr(tmp_batch.obs, "mask"):
-                if hasattr(tmp_batch.obs, "obs"):
-                    tmp_batch.obs = tmp_batch.obs.obs
-                if hasattr(tmp_batch.obs_next, "obs"):
-                    tmp_batch.obs_next = tmp_batch.obs_next.obs
-            results[agent] = algorithm._preprocess_batch(tmp_batch, buffer, tmp_indice)
-        if has_rew:  # restore from save_rew
-            buffer._meta.rew = save_rew
+        try:
+            for agent, algorithm in self.algorithms.items():
+                agent_index = np.nonzero(batch.obs.agent_id == agent)[0]
+                if len(agent_index) == 0:
+                    results[agent] = cast(RolloutBatchProtocol, Batch())
+                    continue
+                tmp_batch, tmp_indice = batch[agent_index], indices[agent_index]
+                if has_rew:
+                    tmp_batch.rew = tmp_batch.rew[:, self.agent_idx[agent]]
+                    buffer._meta.rew = save_rew[:, self.agent_idx[agent]]
+                if not hasattr(tmp_batch.obs, "mask"):
+                    if hasattr(tmp_batch.obs, "obs"):
+                        tmp_batch.obs = tmp_batch.obs.obs
+                    if hasattr(tmp_batch.obs_next, "obs"):
+                        tmp_batch.obs_next = tmp_batch.obs_next.obs
+                results[agent] = algorithm._preprocess_batch(tmp_batch, buffer, tmp_indice)
+        finally:
+            if has_rew:  # restore from save_rew
+                buffer._meta.rew = save_rew
         return cast(MAPRolloutBatchProtocol, Batch(results))
 
     def dispatch_update_with_batch(

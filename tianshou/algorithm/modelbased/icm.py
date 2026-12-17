@@ -1,3 +1,5 @@
+from typing import Any
+
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -11,12 +13,19 @@ from tianshou.algorithm.algorithm_base import (
     TPolicy,
     TrainingStats,
     TrainingStatsWrapper,
+    _nstep_inputs,
 )
 from tianshou.algorithm.optim import OptimizerFactory
 from tianshou.data import Batch, ReplayBuffer, to_numpy, to_torch
 from tianshou.data.batch import BatchProtocol
 from tianshou.data.types import RolloutBatchProtocol
 from tianshou.utils.net.discrete import IntrinsicCuriosityModule
+from tianshou.utils.torch_utils import torch_train_mode
+
+
+def _add_bonus(rew: np.ndarray, bonus: np.ndarray) -> np.ndarray:
+    """Add one bonus per reward, including scalar rewards stored as a column."""
+    return np.add(rew.reshape(bonus.shape), bonus, dtype=np.result_type(rew, bonus, np.float32))
 
 
 class ICMTrainingStats(TrainingStatsWrapper):
@@ -77,10 +86,15 @@ class _ICMMixin:
     def _icm_preprocess_batch(
         self,
         batch: RolloutBatchProtocol,
-    ) -> None:
+    ) -> np.ndarray:
+        """Compute and return the intrinsic rewards of `batch`.
+
+        The original rewards and the ICM outputs that :meth:`_icm_update` needs are saved in
+        `batch.policy`. Each wrapper adds the intrinsic rewards to `batch.rew` itself.
+        """
         mse_loss, act_hat = self.model(batch.obs, batch.act, batch.obs_next)
         batch.policy = Batch(orig_rew=batch.rew, act_hat=act_hat, mse_loss=mse_loss)
-        batch.rew += to_numpy(mse_loss * self.reward_scale)
+        return to_numpy(mse_loss * self.reward_scale)
 
     @staticmethod
     def _icm_postprocess_batch(batch: BatchProtocol) -> None:
@@ -164,8 +178,77 @@ class ICMOffPolicyWrapper(OffPolicyWrapperAlgorithm[TPolicy], _ICMMixin):
         buffer: ReplayBuffer,
         indices: np.ndarray,
     ) -> RolloutBatchProtocol:
-        self._icm_preprocess_batch(batch)
-        return super()._preprocess_batch(batch, buffer, indices)
+        """Prepare rewards for the wrapped algorithm without changing replay."""
+        steps, rewards = _nstep_inputs(batch, buffer, indices, self._return_horizon)
+        bonus = self._intrinsic_rewards(batch, buffer, steps)
+        rewards = _add_bonus(rewards, bonus)
+        batch.rew = rewards[0]
+        # Store samples on the leading axis, so subsetting or reordering the batch is safe.
+        batch["nstep_input"] = Batch(indices=steps.T, rew=rewards.T)
+        try:
+            processed = super()._preprocess_batch(batch, buffer, indices)
+        finally:
+            batch.pop("nstep_input")
+        if processed is not batch:
+            processed.pop("nstep_input")
+        return processed
+
+    def _intrinsic_rewards(
+        self, batch: RolloutBatchProtocol, buffer: ReplayBuffer, steps: np.ndarray
+    ) -> np.ndarray:
+        sampled = self._icm_preprocess_batch(batch)
+        rows, first, inverse = np.unique(steps, return_index=True, return_inverse=True)
+        valid = self._has_obs_next(buffer, rows)
+        bonus = np.zeros(len(rows), dtype=sampled.dtype)
+        # Step zero consists exactly of the sampled rows. Reuse their first loss pass.
+        known = valid & (first < len(sampled))
+        bonus[known] = sampled[first[known]]
+        extra = valid & ~known
+        if extra.any():
+            successors = buffer[rows[extra]]
+            inputs = Batch.cat(
+                [
+                    Batch(obs=batch.obs, act=batch.act, obs_next=batch.obs_next),
+                    Batch(
+                        obs=self._as_batch_obs(successors.obs, batch.obs),
+                        act=successors.act,
+                        obs_next=self._as_batch_obs(successors.obs_next, batch.obs_next),
+                    ),
+                ]
+            )
+            # Include the sampled rows for BatchNorm when there is only one extra row.
+            with torch.no_grad(), torch_train_mode(self.model, False):
+                mse_loss, _ = self.model(inputs.obs, inputs.act, inputs.obs_next)
+            bonus[extra] = to_numpy(mse_loss[len(sampled) :] * self.reward_scale)
+        return bonus[inverse].reshape(steps.shape)
+
+    @staticmethod
+    def _has_obs_next(buffer: ReplayBuffer, indices: np.ndarray) -> np.ndarray:
+        """Return whether the "obs_next" of buffer[indices] is an actual next observation.
+
+        A buffer created with ``ignore_obs_next=True`` reads "obs_next" from
+        :meth:`ReplayBuffer.next`, which returns the index itself at the end of an episode and
+        for the newest transition. There "obs_next" is the transition's own observation.
+        """
+        if buffer.options["ignore_obs_next"]:
+            return buffer.next(indices) != indices
+        return np.ones(len(indices), dtype=bool)
+
+    @staticmethod
+    def _as_batch_obs(stored_obs: Any, batch_obs: Any) -> Any:
+        """Give observations read from the buffer the structure of the batch's observations.
+
+        For agents without action masks, :class:`~tianshou.algorithm.multiagent.marl.MARLDispatcher`
+        replaces the observations ``Batch(agent_id=..., obs=...)`` of the batch with their
+        ``obs`` field, but the buffer still holds the full observations.
+        """
+
+        def has_agent_id(obs: Any) -> bool:
+            return isinstance(obs, Batch) and "agent_id" in obs.get_keys()
+
+        if has_agent_id(stored_obs) and not has_agent_id(batch_obs):
+            return stored_obs.obs
+        return stored_obs
 
     def _postprocess_batch(
         self,
@@ -239,7 +322,8 @@ class ICMOnPolicyWrapper(OnPolicyWrapperAlgorithm[TPolicy], _ICMMixin):
         buffer: ReplayBuffer,
         indices: np.ndarray,
     ) -> RolloutBatchProtocol:
-        self._icm_preprocess_batch(batch)
+        bonus = self._icm_preprocess_batch(batch)
+        batch.rew = _add_bonus(batch.rew, bonus)
         return super()._preprocess_batch(batch, buffer, indices)
 
     def _postprocess_batch(

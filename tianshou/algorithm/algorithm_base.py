@@ -61,6 +61,29 @@ logger = logging.getLogger(__name__)
 TArrOrActBatch = TypeVar("TArrOrActBatch", bound="np.ndarray | ActBatchProtocol")
 
 
+def _nstep_inputs(
+    batch: RolloutBatchProtocol, buffer: ReplayBuffer, indices: np.ndarray, n_step: int
+) -> tuple[np.ndarray, np.ndarray]:
+    """Return indices and rewards in (step, sample) order."""
+    prepared = batch.get("nstep_input")
+    if prepared is not None:
+        rows = prepared.indices.T
+        rewards = prepared.rew.T
+        if (
+            rows.shape != (n_step, len(indices))
+            or rewards.shape != rows.shape
+            or not np.array_equal(rows[0], indices)
+        ):
+            raise ValueError("Prepared rewards do not match the requested horizon or samples")
+        # Indexing the batch can leave strided rows that Numba cannot reshape.
+        return rows, np.ascontiguousarray(_to_numba_array(rewards))
+    by_step = [indices]
+    for _ in range(1, n_step):
+        by_step.append(buffer.next(by_step[-1]))
+    rows = np.stack(by_step)
+    return rows, _to_numba_array(buffer.rew[rows])
+
+
 @dataclass(kw_only=True)
 class TrainingStats(DataclassPPrintMixin):
     _non_loss_fields = ("train_time", "smoothed_loss")
@@ -792,7 +815,9 @@ class Algorithm(torch.nn.Module, Generic[TPolicy, TTrainerParams], ABC):
         Here :math:`d_t` indicates termination. A time limit still permits
         bootstrapping from the final observation.
 
-        :param batch: a data batch, which is equal to buffer[indices].
+        :param batch: the samples from ``buffer[indices]``. A reward wrapper may
+            supply ``batch.nstep_input.indices`` and ``batch.nstep_input.rew``,
+            both shaped as (batch size, n_step).
         :param buffer: the data buffer.
         :param indices: tell batch's location in buffer
         :param target_q_fn: a function which computes the target Q value
@@ -813,11 +838,7 @@ class Algorithm(torch.nn.Module, Generic[TPolicy, TTrainerParams], ABC):
         if len(indices) != len(batch):
             raise ValueError(f"Batch size {len(batch)} and indices size {len(indices)} mismatch.")
 
-        # Stack N steps for each of the I samples. An endpoint may have multiple target values.
-        indices_by_step = [indices]
-        for _ in range(1, n_step):
-            indices_by_step.append(buffer.next(indices_by_step[-1]))
-        stacked_indices_NI = np.stack(indices_by_step)
+        stacked_indices_NI, rew_NI = _nstep_inputs(batch, buffer, indices, n_step)
         last_indices = stacked_indices_NI[-1]
 
         with torch.no_grad():
@@ -826,9 +847,8 @@ class Algorithm(torch.nn.Module, Generic[TPolicy, TTrainerParams], ABC):
         bootstrap = Algorithm.value_mask(buffer, last_indices).reshape(-1, 1)
         end_flag_B = buffer.done.copy()
         end_flag_B[buffer.unfinished_index()] = True
-        # Gather first so only the sampled rewards need to be promoted from float16.
         n_step_return_IA = _nstep_return(
-            _to_numba_array(buffer.rew[stacked_indices_NI]),
+            rew_NI,
             end_flag_B[stacked_indices_NI] > 0,
             np.where(bootstrap, target_q_IA, 0),
             _to_numba_scalar(gamma),
@@ -894,6 +914,15 @@ class OffPolicyAlgorithm(
     ABC,
 ):
     """Base class for off-policy RL algorithms."""
+
+    @property
+    def _return_horizon(self) -> int:
+        """Number of rewards a wrapper should prepare for each sample.
+
+        Multi-step algorithms should return the horizon they pass to
+        :meth:`compute_nstep_return`.
+        """
+        return 1
 
     def create_trainer(self, params: "OffPolicyTrainerParams") -> "OffPolicyTrainer":
         from tianshou.trainer import OffPolicyTrainer
@@ -1053,6 +1082,10 @@ class OffPolicyWrapperAlgorithm(
     ):
         super().__init__(policy=wrapped_algorithm.policy)
         self.wrapped_algorithm = wrapped_algorithm
+
+    @property
+    def _return_horizon(self) -> int:
+        return self.wrapped_algorithm._return_horizon
 
     def _step_lr_schedulers(self) -> None:
         self.wrapped_algorithm._step_lr_schedulers()
