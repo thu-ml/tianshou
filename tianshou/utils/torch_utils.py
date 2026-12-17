@@ -26,32 +26,9 @@ def torch_train_mode(module: nn.Module, enabled: bool = True) -> Iterator[None]:
 def policy_within_training_step(
     policy: "algorithm_base.Policy", enabled: bool = True
 ) -> Iterator[None]:
-    """Temporarily switch to `policy.is_within_training_step=enabled`.
-
-    Enabling this ensures that the policy is able to adapt its behavior,
-    allowing it to differentiate between training and inference/evaluation,
-    e.g., to sample actions instead of using the most probable action (where applicable)
-    Note that for rollout, which also happens within a training step, one would usually want
-    the wrapped torch module to be in evaluation mode, which can be achieved using
-    `with torch_train_mode(policy, False)`. For subsequent gradient updates, the policy should be both
-    within training step and in torch train mode.
-    The flag is set on the given policy and on all policies nested in it (e.g. the agent policies
-    of a `MultiAgentPolicy`), and each one's previous value is restored afterwards.
-    """
-    from tianshou.algorithm.algorithm_base import Policy
-
-    # Apply the flag to every policy in the module tree, not just the outer one, so that e.g. the
-    # agent policies of a `MultiAgentPolicy` see it too. `modules()` yields shared policies once.
-    original_modes = {
-        p: p.is_within_training_step for p in policy.modules() if isinstance(p, Policy)
-    }
-    try:
-        for p in original_modes:
-            p.is_within_training_step = enabled
+    """Call :meth:`~tianshou.algorithm.algorithm_base.Policy.within_training_step`."""
+    with policy.within_training_step(enabled):
         yield
-    finally:
-        for p, original_mode in original_modes.items():
-            p.is_within_training_step = original_mode
 
 
 @overload
