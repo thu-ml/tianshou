@@ -1,3 +1,6 @@
+from contextlib import ExitStack
+from typing import Any
+
 import gymnasium as gym
 import numpy as np
 import torch
@@ -9,8 +12,15 @@ from tianshou.algorithm.modelfree.dqn import (
 from tianshou.algorithm.modelfree.reinforce import LossSequenceTrainingStats
 from tianshou.algorithm.optim import OptimizerFactory
 from tianshou.data import Batch, ReplayBuffer
-from tianshou.data.types import BatchWithReturnsProtocol, RolloutBatchProtocol
+from tianshou.data.types import (
+    BatchWithReturnsProtocol,
+    ModelOutputBatchProtocol,
+    ObsBatchProtocol,
+    RolloutBatchProtocol,
+)
 from tianshou.utils.net.common import Net
+from tianshou.utils.net.discrete import NoisyLinear
+from tianshou.utils.torch_utils import torch_train_mode
 
 
 class C51Policy(DiscreteQLearningPolicy):
@@ -62,6 +72,23 @@ class C51Policy(DiscreteQLearningPolicy):
             torch.linspace(self.v_min, self.v_max, self.num_atoms),
             requires_grad=False,
         )
+
+    def forward(
+        self,
+        batch: ObsBatchProtocol,
+        state: Any | None = None,
+        model: torch.nn.Module | None = None,
+    ) -> ModelOutputBatchProtocol:
+        with ExitStack() as stack:
+            if self.is_within_training_step and not self.training:
+                # The collector computes actions in eval mode, in which NoisyLinear layers use
+                # only their mean weights. Rainbow explores through the noise when collecting
+                # training data, so switch just those layers to train mode for this forward pass.
+                for layer in (self.model if model is None else model).modules():
+                    if isinstance(layer, NoisyLinear) and not layer.training:
+                        stack.enter_context(torch_train_mode(layer))
+            result = super().forward(batch, state, model)
+        return result
 
     def compute_q_value(self, logits: torch.Tensor, mask: np.ndarray | None) -> torch.Tensor:
         return super().compute_q_value((logits * self.support).sum(2), mask)
