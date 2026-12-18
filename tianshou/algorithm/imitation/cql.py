@@ -262,10 +262,14 @@ class CQL(OfflineAlgorithm[SACPolicy], LaggedNetworkPolyakUpdateAlgorithmMixin):
                 gamma=self.gamma,
                 gae_lambda=1.0,
             )
+            # The returns follow the order of `indices`, which starts at the oldest transition
+            # and skips empty slots, so store each one at its own buffer row.
+            calibration_returns = np.zeros(buffer.maxsize, dtype=returns.dtype)
+            calibration_returns[indices] = returns
             # TODO: don't access _meta directly
             buffer._meta = cast(
                 RolloutBatchProtocol,
-                Batch(**buffer._meta.__dict__, calibration_returns=returns),
+                Batch(**buffer._meta.__dict__, calibration_returns=calibration_returns),
             )
         return buffer
 

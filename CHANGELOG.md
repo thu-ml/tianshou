@@ -2,6 +2,12 @@
 
 ## Algorithms and training
 
+* `CQL` with `calibrated=True` (the default) now stores each Monte Carlo return at the buffer
+  row of its transition. `process_buffer` computed the returns in the order of
+  `buffer.sample(0)`, which starts at the oldest transition and skips empty rows, and attached
+  them in storage order. In a buffer that had wrapped around, transitions were calibrated with
+  the returns of other transitions; in a `VectorReplayBuffer` that was not full, sampling failed
+  with an `IndexError` or read returns from the wrong sub-buffer.
 * `C51Policy`, and thus `RainbowDQN`, now uses the noise of `NoisyLinear` layers when collecting
   training data. The collector computes actions in eval mode, in which these layers only use their
   mean weights, so noisy networks never explored: with `eps_training=0`, training data was collected

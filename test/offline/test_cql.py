@@ -16,7 +16,7 @@ from tianshou.algorithm import CQL, Algorithm
 from tianshou.algorithm.imitation.cql import _conservative_loss, _sample_uniform_actions
 from tianshou.algorithm.modelfree.sac import AutoAlpha, SACPolicy
 from tianshou.algorithm.optim import AdamOptimizerFactory
-from tianshou.data import Collector, CollectStats, VectorReplayBuffer
+from tianshou.data import Batch, Collector, CollectStats, ReplayBuffer, VectorReplayBuffer
 from tianshou.env import DummyVectorEnv
 from tianshou.trainer import OfflineTrainerParams
 from tianshou.utils import TensorboardLogger
@@ -57,6 +57,54 @@ def test_cql_penalty_and_gradients_per_state(calibrated: bool) -> None:
     torch.testing.assert_close(data_grad, torch.tensor([-0.5, -0.5]))
     torch.testing.assert_close(score_grad[:2], weights[:2] / (2 * totals[0]))
     torch.testing.assert_close(score_grad[2:], weights[2:] / (2 * totals[1]))
+
+
+def _transition(rew: float, terminated: bool) -> Batch:
+    return Batch(
+        obs=[0.0],
+        act=[0.0],
+        rew=rew,
+        terminated=terminated,
+        truncated=False,
+        obs_next=[0.0],
+        info={},
+    )
+
+
+def test_cql_calibration_returns_are_stored_at_their_buffer_rows() -> None:
+    space = gym.spaces.Box(-1.0, 1.0, (1,))
+    actor = ContinuousActorProbabilistic(
+        preprocess_net=Net(state_shape=(1,), hidden_sizes=[4]), action_shape=(1,)
+    )
+    critic = ContinuousCritic(
+        preprocess_net=Net(state_shape=(1,), action_shape=(1,), hidden_sizes=[4], concat=True)
+    )
+    algorithm = CQL(
+        policy=SACPolicy(actor=actor, action_space=space),
+        policy_optim=AdamOptimizerFactory(),
+        critic=critic,
+        critic_optim=AdamOptimizerFactory(),
+        gamma=0.5,
+        calibrated=True,
+    )
+
+    # After wrapping around, the oldest transition is in row 2.
+    buffer = ReplayBuffer(5)
+    episodes = [(1, False), (2, True), (8, False), (4, False), (2, True), (4, False), (2, True)]
+    for rew, terminated in episodes:
+        buffer.add(_transition(rew, terminated))
+    algorithm.process_buffer(buffer)
+    np.testing.assert_allclose(buffer.calibration_returns, [5.0, 2.0, 10.5, 5.0, 2.0])
+
+    # A buffer that is not full yet has empty rows between its sub-buffers.
+    vector_buffer = VectorReplayBuffer(8, 2)
+    for rew, terminated in [(1, False), (2, True)]:
+        steps = Batch.stack([_transition(rew, terminated), _transition(10 * rew, terminated)])
+        vector_buffer.add(steps, buffer_ids=[0, 1])
+    algorithm.process_buffer(vector_buffer)
+    batch, indices = vector_buffer.sample(0)
+    np.testing.assert_array_equal(indices, [0, 1, 4, 5])
+    np.testing.assert_allclose(batch.calibration_returns, [2.0, 2.0, 20.0, 20.0])
 
 
 def get_args() -> argparse.Namespace:
