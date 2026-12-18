@@ -201,10 +201,10 @@ class CQL(OfflineAlgorithm[SACPolicy], LaggedNetworkPolyakUpdateAlgorithmMixin):
 
         self.cql_weight = cql_weight
 
-        self.cql_log_alpha = torch.tensor([0.0], requires_grad=True)
+        # Moving the tensor after constructing Adam could leave Adam updating the CPU tensor.
+        self.cql_log_alpha = torch.tensor([0.0], requires_grad=True, device=device)
         # TODO: Use an OptimizerFactory?
         self.cql_alpha_optim = torch.optim.Adam([self.cql_log_alpha], lr=cql_alpha_lr)
-        self.cql_log_alpha = self.cql_log_alpha.to(device)
 
         self.min_action = min_action
         self.max_action = max_action

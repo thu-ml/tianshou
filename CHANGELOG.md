@@ -113,6 +113,8 @@
 * `Perturbation` now perturbs each candidate action with its own output when the
   preprocess network returns a plain tensor (such as `MLP`). It used to take the first
   row and apply that one perturbation to every candidate.
+* `CQL` now tunes its Lagrange multiplier when constructed with a policy already on the GPU
+  (`with_lagrange=True`, the default). Previously `cql_alpha` stayed at 1.0.
 * `BCQ`, `CQL` and `DiscreteCRR` now bootstrap critic targets through truncated transitions
   and stop only at `terminated`, like the n-step targets of the online algorithms. They used
   `done` and treated time limits as terminal states, e.g. at every episode end of Pendulum

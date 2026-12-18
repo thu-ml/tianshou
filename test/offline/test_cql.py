@@ -103,6 +103,27 @@ def test_cql_penalty_and_gradients_per_state(calibrated: bool) -> None:
     torch.testing.assert_close(score_grad[2:], weights[2:] / (2 * totals[1]))
 
 
+@pytest.mark.parametrize(
+    "device",
+    [
+        "meta",
+        pytest.param(
+            "cuda",
+            marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA"),
+        ),
+        pytest.param(
+            "mps",
+            marks=pytest.mark.skipif(not torch.backends.mps.is_available(), reason="needs MPS"),
+        ),
+    ],
+)
+def test_cql_lagrange_multiplier_is_optimized_on_policy_device(device: str) -> None:
+    algorithm = make_cql(device)
+    (optimized,) = algorithm.cql_alpha_optim.param_groups[0]["params"]
+    assert algorithm.cql_log_alpha is optimized
+    assert optimized.device.type == device
+
+
 def get_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("--task", type=str, default="Pendulum-v1")
