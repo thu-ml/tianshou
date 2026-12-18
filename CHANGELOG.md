@@ -48,6 +48,12 @@
   episode ended, and no longer change the hidden state returned by the policy.
 * `Collector` now reports the full episode length even if the replay buffer wraps or is cleared
   between on-policy updates.
+* `AsyncCollector` no longer raises an `IndexError` on the first step of random collection or
+  with a stateless policy such as `DiscreteQLearningPolicy` with an MLP. Policy and hidden-state
+  fields can first appear on later steps, even when only one environment is ready. Action
+  storage uses the first batch's shape and dtype, preserving vector actions and large integer IDs.
+  Calling `reset_env()` directly now waits for all pending steps and clears each environment's
+  hidden state.
 * `QRDQN`, `IQN`, `FQF` and `DiscreteCQL` skip bootstrapping when no next action is legal.
   This also prevents NaN returns when all terminal quantiles are `-inf`.
   `IQN` and `FQF` now prefer legal actions even when their scores tie the mask's fill value.

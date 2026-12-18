@@ -24,6 +24,7 @@ from tianshou.data import (
     VectorReplayBuffer,
     to_numpy,
 )
+from tianshou.data.batch import alloc_by_keys_diff, create_value
 from tianshou.data.buffer.buffer_base import MalformedBufferError
 from tianshou.data.stats import compute_dim_to_summary_stats
 from tianshou.data.types import (
@@ -262,6 +263,25 @@ def _nullable_slice(obj: _TArrLike, indices: np.ndarray) -> _TArrLike:
     if obj is not None:
         return obj[indices]  # type: ignore[index, return-value]
     return None  # type: ignore[unreachable]
+
+
+def _store_rows_of_all_envs(
+    storage_E: _TArrLike | None,
+    values_R: _TArrLike,
+    env_ids_R: np.ndarray,
+    num_envs: int,
+) -> _TArrLike:
+    """Write the values of the stepped envs into a storage that has one row per env.
+
+    The storage is created with the shape and dtype of the values when it doesn't exist yet. Only
+    the given rows are written, so the storage covers all envs even if the values first appear
+    when just a subset of the envs is stepped.
+    """
+    rows = create_value(values_R, num_envs, stack=False) if storage_E is None else storage_E
+    if isinstance(rows, Batch) and isinstance(values_R, Batch):
+        alloc_by_keys_diff(rows, values_R, num_envs, stack=False)
+    rows[env_ids_R] = values_R  # type: ignore[index, assignment]
+    return cast(_TArrLike, rows)
 
 
 def _detached_copy(
@@ -1170,46 +1190,16 @@ class AsyncCollector(Collector[CollectStats]):
         )
         # E denotes the number of parallel environments: self.env_num
         # At init, E=R but during collection R <= E
-        # Keep in sync with reset!
+        # Keep in sync with reset_env!
         self._ready_env_ids_R: np.ndarray = np.arange(self.env_num)
         self._current_obs_in_all_envs_EO: np.ndarray | None = copy(self._pre_collect_obs_RO)
         self._current_info_in_all_envs_E: np.ndarray | None = copy(self._pre_collect_info_R)
         self._current_hidden_state_in_all_envs_EH: np.ndarray | torch.Tensor | Batch | None = copy(
             self._pre_collect_hidden_state_RH,
         )
-        self._current_action_in_all_envs_EA: np.ndarray = np.empty(self.env_num)
+        # Allocated on first use with the shape and dtype of the actions
+        self._current_action_in_all_envs_EA: np.ndarray | None = None
         self._current_policy_in_all_envs_E: Batch | None = None
-
-    def reset(
-        self,
-        reset_buffer: bool = True,
-        reset_stats: bool = True,
-        gym_reset_kwargs: dict[str, Any] | None = None,
-    ) -> tuple[np.ndarray, np.ndarray]:
-        """Reset the environment, statistics, and data needed to start the collection.
-
-        :param reset_buffer: if true, reset the replay buffer attached
-            to the collector.
-        :param reset_stats: if true, reset the statistics attached to the collector.
-        :param gym_reset_kwargs: extra keyword arguments to pass into the environment's
-            reset function. Defaults to None (extra keyword arguments)
-        :return: The initial observation and info from the environment.
-        """
-        # This sets the _pre_collect attrs
-        result = super().reset(
-            reset_buffer=reset_buffer,
-            reset_stats=reset_stats,
-            gym_reset_kwargs=gym_reset_kwargs,
-        )
-        # Keep in sync with init!
-        self._ready_env_ids_R = np.arange(self.env_num)
-        # E denotes the number of parallel environments self.env_num
-        self._current_obs_in_all_envs_EO = copy(self._pre_collect_obs_RO)
-        self._current_info_in_all_envs_E = copy(self._pre_collect_info_R)
-        self._current_hidden_state_in_all_envs_EH = copy(self._pre_collect_hidden_state_RH)
-        self._current_action_in_all_envs_EA = np.empty(self.env_num)
-        self._current_policy_in_all_envs_E = None
-        return result
 
     @override
     def reset_env(
@@ -1217,9 +1207,20 @@ class AsyncCollector(Collector[CollectStats]):
         gym_reset_kwargs: dict[str, Any] | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         # we need to step through the envs and wait until they are ready to be able to interact with them
-        if self.env.waiting_id:
+        # A single call may return only some of the waiting envs.
+        while self.env.waiting_id:
             self.env.step(None, id=self.env.waiting_id)
-        return super().reset_env(gym_reset_kwargs=gym_reset_kwargs)
+        # This sets the _pre_collect attrs
+        result = super().reset_env(gym_reset_kwargs=gym_reset_kwargs)
+        # Keep in sync with init!
+        self._ready_env_ids_R = np.arange(self.env_num)
+        # E denotes the number of parallel environments self.env_num
+        self._current_obs_in_all_envs_EO = copy(self._pre_collect_obs_RO)
+        self._current_info_in_all_envs_E = copy(self._pre_collect_info_R)
+        self._current_hidden_state_in_all_envs_EH = copy(self._pre_collect_hidden_state_RH)
+        self._current_action_in_all_envs_EA = None
+        self._current_policy_in_all_envs_E = None
+        return result
 
     @override
     def _collect(
@@ -1250,6 +1251,19 @@ class AsyncCollector(Collector[CollectStats]):
                 "Current obs or info array is None, did you call reset or pass reset_at_collect=True?",
             )
 
+        num_obs = len(self._current_obs_in_all_envs_EO)
+        # No actions are stored before the first step
+        num_actions = (
+            self.env_num
+            if self._current_action_in_all_envs_EA is None
+            else len(self._current_action_in_all_envs_EA)
+        )
+        if not num_obs == num_actions == self.env_num:  # major difference
+            raise RuntimeError(
+                f"{num_obs=} and {num_actions=} have to equal {self.env_num=} as they track "
+                f"the current transition in all envs",
+            )
+
         last_obs_RO = self._current_obs_in_all_envs_EO[ready_env_ids_R]
         last_info_R = self._current_info_in_all_envs_E[ready_env_ids_R]
         last_hidden_state_RH = _nullable_slice(
@@ -1260,24 +1274,6 @@ class AsyncCollector(Collector[CollectStats]):
         # envs. The last observation/ hidden state of the ones not included in
         # the current iteration has to be retained. This is done by copying the
         while True:
-            # todo do we need this?
-            # todo extend to all current attributes but some could be None at init
-            if self._current_obs_in_all_envs_EO is None:
-                raise RuntimeError(
-                    "Current obs is None, did you call reset or pass reset_at_collect=True?",
-                )
-            if (
-                not len(self._current_obs_in_all_envs_EO)
-                == len(self._current_action_in_all_envs_EA)
-                == self.env_num
-            ):  # major difference
-                raise RuntimeError(
-                    f"{len(self._current_obs_in_all_envs_EO)=} and"
-                    f"{len(self._current_action_in_all_envs_EA)=} have to equal"
-                    f" {self.env_num=} as it tracks the current transition"
-                    f"in all envs",
-                )
-
             # get the next action
             collect_batch_R = self._compute_action_policy_hidden(
                 random=random,
@@ -1288,25 +1284,29 @@ class AsyncCollector(Collector[CollectStats]):
             )
 
             # save act_RA/policy_R/ hidden_state_RH before env.step
-            self._current_action_in_all_envs_EA[ready_env_ids_R] = collect_batch_R.act
-            if self._current_policy_in_all_envs_E:
-                self._current_policy_in_all_envs_E[ready_env_ids_R] = collect_batch_R.policy_entry
-            else:
-                self._current_policy_in_all_envs_E = collect_batch_R.policy_entry  # first iteration
+            # The storages cover all envs. A field can first appear when only some envs are
+            # stepped, e.g. after random steps, so it is written row by row.
+            current_action_EA = _store_rows_of_all_envs(
+                self._current_action_in_all_envs_EA,
+                to_numpy(collect_batch_R.act),
+                ready_env_ids_R,
+                self.env_num,
+            )
+            self._current_action_in_all_envs_EA = current_action_EA
+            if self._current_policy_in_all_envs_E or collect_batch_R.policy_entry:
+                self._current_policy_in_all_envs_E = _store_rows_of_all_envs(
+                    self._current_policy_in_all_envs_E,
+                    collect_batch_R.policy_entry,
+                    ready_env_ids_R,
+                    self.env_num,
+                )
             if collect_batch_R.hidden_state is not None:
-                if self._current_hidden_state_in_all_envs_EH is not None:
-                    # Need to cast since if it's a Tensor, the assignment might in fact fail if hidden_state_RH is not
-                    # a tensor as well. This is hard to express with proper typing, even using @overload, so we cheat
-                    # and hope that if one of the two is a tensor, the other one is as well.
-                    self._current_hidden_state_in_all_envs_EH = cast(
-                        np.ndarray | Batch,
-                        self._current_hidden_state_in_all_envs_EH,
-                    )
-                    self._current_hidden_state_in_all_envs_EH[ready_env_ids_R] = (
-                        collect_batch_R.hidden_state
-                    )
-                else:
-                    self._current_hidden_state_in_all_envs_EH = collect_batch_R.hidden_state
+                self._current_hidden_state_in_all_envs_EH = _store_rows_of_all_envs(
+                    self._current_hidden_state_in_all_envs_EH,
+                    collect_batch_R.hidden_state,
+                    ready_env_ids_R,
+                    self.env_num,
+                )
 
             # step in env
             obs_next_RO, rew_R, terminated_R, truncated_R, info_R = self.env.step(
@@ -1323,12 +1323,19 @@ class AsyncCollector(Collector[CollectStats]):
             except Exception:
                 ready_env_ids_R = np.array([i["env_id"] for i in info_R])
 
+            # A policy without hidden state usually has no "policy" entry, and an empty Batch
+            # cannot be indexed.
+            policy_R = (
+                self._current_policy_in_all_envs_E[ready_env_ids_R]
+                if self._current_policy_in_all_envs_E
+                else Batch()
+            )
             current_iteration_batch = cast(
                 RolloutBatchProtocol,
                 Batch(
                     obs=self._current_obs_in_all_envs_EO[ready_env_ids_R],
-                    act=self._current_action_in_all_envs_EA[ready_env_ids_R],
-                    policy=self._current_policy_in_all_envs_E[ready_env_ids_R],
+                    act=current_action_EA[ready_env_ids_R],
+                    policy=policy_R,
                     obs_next=obs_next_RO,
                     rew=rew_R,
                     terminated=terminated_R,
@@ -1358,9 +1365,6 @@ class AsyncCollector(Collector[CollectStats]):
             # todo seem we can get rid of this last_sth stuff altogether
             last_obs_RO = copy(obs_next_RO)
             last_info_R = copy(info_R)
-            last_hidden_state_RH = copy(
-                self._current_hidden_state_in_all_envs_EH[ready_env_ids_R],  # type: ignore[index]
-            )
             if num_episodes_done_this_iter:
                 env_ind_local_D = np.where(done_R)[0]
                 env_ind_global_D = ready_env_ids_R[env_ind_local_D]
@@ -1378,24 +1382,20 @@ class AsyncCollector(Collector[CollectStats]):
                 last_obs_RO[env_ind_local_D] = obs_reset_DO
                 last_info_R[env_ind_local_D] = info_reset_D
 
-                self._reset_hidden_state_based_on_type(env_ind_local_D, last_hidden_state_RH)
+                self._reset_hidden_state_based_on_type(
+                    env_ind_global_D,
+                    self._current_hidden_state_in_all_envs_EH,
+                )
+            last_hidden_state_RH = _nullable_slice(
+                self._current_hidden_state_in_all_envs_EH,
+                ready_env_ids_R,
+            )
 
             # update based on the current transition in all envs
             self._current_obs_in_all_envs_EO[ready_env_ids_R] = last_obs_RO
             # this is a list, so loop over
             for idx, ready_env_id in enumerate(ready_env_ids_R):
                 self._current_info_in_all_envs_E[ready_env_id] = last_info_R[idx]
-            if self._current_hidden_state_in_all_envs_EH is not None:
-                # Need to cast since if it's a Tensor, the assignment might in fact fail if hidden_state_RH is not
-                # a tensor as well. This is hard to express with proper typing, even using @overload, so we cheat
-                # and hope that if one of the two is a tensor, the other one is as well.
-                self._current_hidden_state_in_all_envs_EH = cast(
-                    np.ndarray | Batch,
-                    self._current_hidden_state_in_all_envs_EH,
-                )
-                self._current_hidden_state_in_all_envs_EH[ready_env_ids_R] = last_hidden_state_RH
-            else:
-                self._current_hidden_state_in_all_envs_EH = last_hidden_state_RH
 
             if (n_step and step_count >= n_step) or (
                 n_episode and num_collected_episodes >= n_episode

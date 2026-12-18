@@ -1092,6 +1092,128 @@ def test_collector_resets_hidden_state_of_finished_envs(
     assert first_hidden.tolist() == [[1], [1]]
 
 
+@pytest.mark.parametrize("wait_num", [1, 2])
+def test_async_collector_with_stateless_policy(wait_num: int) -> None:
+    """A policy that returns neither a hidden state nor a ``policy`` entry, like DQN with an MLP."""
+    env_fns = [lambda x=i: MoveToRightEnv(size=x, sleep=0) for i in [1, 2, 3]]
+    env = BaseVectorEnv(env_fns, WaitNumDummyEnvWorker, wait_num=wait_num)
+    buffer = VectorReplayBuffer(total_size=90, buffer_num=3)
+    collector = AsyncCollector(MaxActionPolicy(need_state=False), env, buffer)
+    collector.reset()
+    step_stats = collector.collect(n_step=10)
+    episode_stats = collector.collect(n_episode=4)
+    assert step_stats.n_collected_steps >= 10
+    assert episode_stats.n_collected_episodes >= 4
+    assert len(buffer) == step_stats.n_collected_steps + episode_stats.n_collected_steps
+    # Some envs are still stepping here, and the reset has to wait for all of them.
+    collector.collect(n_step=3, reset_before_collect=True)
+    # Every action moves right by one, also for envs that waited between two calls.
+    batch = buffer[buffer.sample_indices(0)]
+    obs, obs_next = np.asarray(batch.obs), np.asarray(batch.obs_next)
+    assert np.array_equal(obs_next, obs + 1)
+
+
+def test_async_collector_switch_from_random_to_stateful_policy() -> None:
+    """A hidden-state field can appear after collection has already started."""
+    env_fns = [lambda: MoveToRightEnv(size=20, sleep=0) for _ in range(3)]
+    env = BaseVectorEnv(env_fns, WaitNumDummyEnvWorker, wait_num=1)
+    buffer = VectorReplayBuffer(total_size=90, buffer_num=3)
+
+    class Counter(HiddenStateCounterPolicy):
+        def forward(self, batch: ObsBatchProtocol, state: Any = None, **kwargs: Any) -> Batch:
+            result = super().forward(batch, state)
+            if state is not None:
+                result.state.previous = state.hidden
+            return result
+
+    collector = AsyncCollector(Counter(Batch(hidden=np.ones(1))), env, buffer)
+    collector.reset()
+    # All three envs started a random step. Only one has returned when the policy takes over.
+    collector.collect(n_step=1, random=True)
+    collector.collect(n_step=8)
+    for env_buffer in buffer.buffers:
+        state = env_buffer[:].policy.hidden_state
+        np.testing.assert_array_equal(state.hidden, [0, 1, 2])
+        np.testing.assert_array_equal(state.previous, [0, 0, 1])
+
+
+class ConstantActionPolicy(MaxActionPolicy):
+    """Returns the same action for every env, without a hidden state or a ``policy`` entry."""
+
+    def __init__(self, action_space: gym.Space, value: float | np.integer) -> None:
+        super().__init__(action_space=action_space, need_state=False)
+        self.value = value
+
+    def forward(
+        self,
+        batch: ObsBatchProtocol,
+        state: dict | BatchProtocol | np.ndarray | None = None,
+        **kwargs: Any,
+    ) -> Batch:
+        assert self.action_space.shape is not None
+        return Batch(act=np.full((len(batch.obs), *self.action_space.shape), self.value))
+
+
+@pytest.mark.parametrize("random", [False, True])
+def test_async_collector_keeps_action_dtype(random: bool) -> None:
+    """Integers above 2**53 don't survive a round trip through float64."""
+    start = 2**53 + 1
+
+    class LargeActionEnv(MoveToRightEnv):
+        def __init__(self) -> None:
+            super().__init__(size=3, sleep=0)
+            self.action_space = gym.spaces.Discrete(1, start=start)
+
+        def step(self, action: int) -> tuple:  # type: ignore[override]
+            assert action == start
+            return super().step(1)
+
+    env = BaseVectorEnv([LargeActionEnv for _ in range(3)], WaitNumDummyEnvWorker, wait_num=2)
+    buffer = VectorReplayBuffer(total_size=30, buffer_num=3)
+    policy = ConstantActionPolicy(env.action_space[0], np.int64(start))
+    collector = AsyncCollector(policy, env, buffer)
+    collector.reset()
+    collector.collect(n_step=6, random=random)
+    acts = buffer[:].act
+    assert acts.dtype == np.int64
+    assert np.all(acts == start)
+
+
+@pytest.mark.parametrize("random", [False, True])
+def test_async_collector_with_vector_actions(random: bool) -> None:
+    """Each action has the shape (1,), like those of SAC on Pendulum."""
+    env_fns = [lambda: gym.make("Pendulum-v1") for _ in range(4)]
+    env = BaseVectorEnv(env_fns, WaitNumDummyEnvWorker, wait_num=2)
+    buffer = VectorReplayBuffer(total_size=80, buffer_num=4)
+    collector = AsyncCollector(ConstantActionPolicy(env.action_space[0], 0.5), env, buffer)
+    collector.reset()
+    stats = collector.collect(n_step=10, random=random)
+    assert stats.n_collected_steps >= 10
+    acts = buffer[:].act
+    assert acts.shape[1:] == (1,)
+    if not random:
+        assert np.allclose(acts, 0.5)
+
+
+@pytest.mark.parametrize("need_state", [False, True])
+def test_async_collector_reset_env_with_pending_workers(need_state: bool) -> None:
+    """`reset_env` alone starts all envs anew, also those that were still stepping."""
+    env_fns = [lambda: MoveToRightEnv(size=8, sleep=0) for _ in range(3)]
+    env = BaseVectorEnv(env_fns, WaitNumDummyEnvWorker, wait_num=2)
+    buffer = VectorReplayBuffer(total_size=90, buffer_num=3)
+    collector = AsyncCollector(MaxActionPolicy(need_state=need_state), env, buffer)
+    collector.reset()
+    collector.collect(n_step=2)
+    assert env.waiting_id
+    collector.reset_env()
+    assert not env.waiting_id
+    collector.reset_buffer()
+    collector.collect(n_step=4)
+    batch = buffer[:]
+    assert np.array_equal(np.asarray(batch.obs_next), np.asarray(batch.obs) + 1)
+    assert all(len(env_buffer) > 0 for env_buffer in buffer.buffers)
+
+
 class StepHookAddFieldToBatch(StepHook):
     def __call__(
         self,
