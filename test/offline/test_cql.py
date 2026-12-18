@@ -59,6 +59,40 @@ def test_cql_penalty_and_gradients_per_state(calibrated: bool) -> None:
     torch.testing.assert_close(score_grad[2:], weights[2:] / (2 * totals[1]))
 
 
+@pytest.mark.parametrize(
+    "device",
+    [
+        "meta",
+        pytest.param(
+            "cuda",
+            marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA"),
+        ),
+        pytest.param(
+            "mps",
+            marks=pytest.mark.skipif(not torch.backends.mps.is_available(), reason="needs MPS"),
+        ),
+    ],
+)
+def test_cql_lagrange_multiplier_is_optimized_on_policy_device(device: str) -> None:
+    space = gym.spaces.Box(-1.0, 1.0, (1,))
+    actor = ContinuousActorProbabilistic(
+        preprocess_net=Net(state_shape=(3,), hidden_sizes=[4]), action_shape=(1,)
+    ).to(device)
+    critic = ContinuousCritic(
+        preprocess_net=Net(state_shape=(3,), action_shape=(1,), hidden_sizes=[4], concat=True)
+    ).to(device)
+    algorithm = CQL(
+        policy=SACPolicy(actor=actor, action_space=space),
+        policy_optim=AdamOptimizerFactory(),
+        critic=critic,
+        critic_optim=AdamOptimizerFactory(),
+    )
+    # the multiplier read in the update must be the tensor that its optimizer steps
+    (optimized,) = algorithm.cql_alpha_optim.param_groups[0]["params"]
+    assert algorithm.cql_log_alpha is optimized
+    assert optimized.device.type == device
+
+
 def get_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser()
     parser.add_argument("--task", type=str, default="Pendulum-v1")
