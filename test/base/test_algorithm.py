@@ -179,6 +179,25 @@ def test_icm_without_scheduler_steps_ppo_lr_once_per_update() -> None:
     assert optimizer.param_groups[0]["lr"] == pytest.approx(2e-4)
 
 
+def make_multi_agent(
+    on_policy: bool, agents: list[str]
+) -> MultiAgentOnPolicyAlgorithm | MultiAgentOffPolicyAlgorithm:
+    """Creates a multi-agent algorithm, where the first two agents share an algorithm wrapped
+    twice (so that its states are saved under two paths) and every other agent has a plain one.
+    """
+    env = Mock(agents=agents, agent_idx={agent: i for i, agent in enumerate(agents)})
+    shared: ScheduledOnPolicyWrapper | ScheduledOffPolicyWrapper
+    if on_policy:
+        shared = ScheduledOnPolicyWrapper(ScheduledOnPolicyWrapper(make_ppo()))
+        return MultiAgentOnPolicyAlgorithm(
+            algorithms=[shared, shared, *(make_ppo() for _ in agents[2:])], env=env
+        )
+    shared = ScheduledOffPolicyWrapper(ScheduledOffPolicyWrapper(make_dqn()))
+    return MultiAgentOffPolicyAlgorithm(
+        algorithms=[shared, shared, *(make_dqn() for _ in agents[2:])], env=env
+    )
+
+
 def update_agents(
     marl: MultiAgentOnPolicyAlgorithm | MultiAgentOffPolicyAlgorithm, active_agents: list[str]
 ) -> None:
@@ -198,17 +217,10 @@ def update_agents(
 
 @pytest.mark.parametrize("on_policy", [True, False], ids=["ppo", "dqn"])
 def test_multi_agent_steps_schedulers_once_per_updated_algorithm(on_policy: bool) -> None:
-    env = Mock(agents=["a", "b", "c"], agent_idx={"a": 0, "b": 1, "c": 2})
-    shared: ScheduledOnPolicyWrapper | ScheduledOffPolicyWrapper
-    marl: MultiAgentOnPolicyAlgorithm | MultiAgentOffPolicyAlgorithm
-    if on_policy:
-        shared = ScheduledOnPolicyWrapper(make_ppo())
-        marl = MultiAgentOnPolicyAlgorithm(algorithms=[shared, shared, make_ppo()], env=env)
-    else:
-        shared = ScheduledOffPolicyWrapper(make_dqn())
-        marl = MultiAgentOffPolicyAlgorithm(algorithms=[shared, shared, make_dqn()], env=env)
-
-    owners = (shared.wrapped_algorithm, shared, marl.get_algorithm("c"))
+    marl = make_multi_agent(on_policy, ["a", "b", "c"])
+    optimizers = [
+        s.optimizer for m in marl.modules() if isinstance(m, Algorithm) for s in m.lr_schedulers
+    ]
     for active_agents, shared_lr, other_lr in [
         (["a", "b"], 2e-4, 3e-4),
         (["c"], 2e-4, 2e-4),
@@ -216,8 +228,8 @@ def test_multi_agent_steps_schedulers_once_per_updated_algorithm(on_policy: bool
     ]:
         update_agents(marl, active_agents)
 
-        lrs = [owner.lr_schedulers[0].optimizer.param_groups[0]["lr"] for owner in owners]
-        assert lrs == pytest.approx([shared_lr, shared_lr, other_lr])
+        lrs = [opt.param_groups[0]["lr"] for opt in optimizers]
+        assert lrs == pytest.approx([shared_lr] * 3 + [other_lr])
 
 
 @pytest.mark.parametrize("make_algorithm", [make_ppo, make_dqn])
@@ -253,55 +265,24 @@ def test_state_dict_without_lr_schedulers_omits_key() -> None:
     make_dqn().load_state_dict(state, strict=True)
 
 
-def make_multi_agent(
-    on_policy: bool, agents: list[str]
-) -> MultiAgentOnPolicyAlgorithm | MultiAgentOffPolicyAlgorithm:
-    """Creates a multi-agent algorithm, where the first two agents share an algorithm wrapped
-    twice (so that its states are saved under two paths) and every other agent has a plain one.
-    """
-    env = Mock(agents=agents, agent_idx={agent: i for i, agent in enumerate(agents)})
-    shared: ScheduledOnPolicyWrapper | ScheduledOffPolicyWrapper
-    if on_policy:
-        shared = ScheduledOnPolicyWrapper(ScheduledOnPolicyWrapper(make_ppo()))
-        return MultiAgentOnPolicyAlgorithm(
-            algorithms=[shared, shared, *(make_ppo() for _ in agents[2:])], env=env
-        )
-    shared = ScheduledOffPolicyWrapper(ScheduledOffPolicyWrapper(make_dqn()))
-    return MultiAgentOffPolicyAlgorithm(
-        algorithms=[shared, shared, *(make_dqn() for _ in agents[2:])], env=env
-    )
-
-
-def nested_algorithms(
-    marl: MultiAgentOnPolicyAlgorithm | MultiAgentOffPolicyAlgorithm,
-) -> list[Algorithm]:
-    """Returns the algorithms with schedulers (the shared one's three and agent c's)."""
-    return [m for m in marl.modules() if isinstance(m, Algorithm) and m.lr_schedulers]
-
-
 @pytest.mark.parametrize("on_policy", [True, False], ids=["ppo", "dqn"])
-def test_load_state_dict_restores_nested_algorithms(on_policy: bool, tmp_path: Path) -> None:
+def test_resume_matches_uninterrupted_training(on_policy: bool, tmp_path: Path) -> None:
     agents = ["a", "b", "c"]
-    saved = make_multi_agent(on_policy, agents)
-    update_agents(saved, agents)
-    checkpoint_path = tmp_path / "checkpoint.pt"
-    torch.save(saved.state_dict(), checkpoint_path)
+    reference = make_multi_agent(on_policy, agents)
+    update_agents(reference, agents)
+    update_agents(reference, ["c"])  # agents are at different points in their LR schedules
+
+    checkpoint = tmp_path / "checkpoint.pt"
+    torch.save(reference.state_dict(), checkpoint)
+    state = torch.load(checkpoint, weights_only=True)
     resumed = make_multi_agent(on_policy, agents)
-    state = torch.load(checkpoint_path, weights_only=True)
-    # the given state dict is not modified, so it can be loaded again
-    resumed.load_state_dict(state, strict=True)
-    resumed.load_state_dict(state, strict=True)
+    resumed.load_state_dict(state)
+    resumed.load_state_dict(state)  # the first load must leave the checkpoint keys intact
+    torch.testing.assert_close(resumed.state_dict(), reference.state_dict())
 
-    optimizers = [a.lr_schedulers[0].optimizer for a in nested_algorithms(resumed)]
-    # the optimizer states (e.g. Adam's moments and step counts) are restored
-    torch.testing.assert_close(
-        [o.state_dict()["state"] for o in optimizers],
-        [a.lr_schedulers[0].optimizer.state_dict()["state"] for a in nested_algorithms(saved)],
-    )
-
-    # the linear decay of every nested algorithm continues from the checkpoint
+    update_agents(reference, agents)
     update_agents(resumed, agents)
-    assert [o.param_groups[0]["lr"] for o in optimizers] == pytest.approx([1e-4] * 4)
+    torch.testing.assert_close(resumed.state_dict(), reference.state_dict())
 
 
 def test_load_state_dict_reports_missing_optimizer_states_of_nested_algorithms() -> None:

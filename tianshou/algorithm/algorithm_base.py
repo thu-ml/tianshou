@@ -556,14 +556,11 @@ class Algorithm(torch.nn.Module, Generic[TPolicy, TTrainerParams], ABC):
         unexpected_keys: list[str],
         error_msgs: list[str],
     ) -> None:
-        # PyTorch calls this for every algorithm in the module tree (including each path of a
-        # shared one) with a copy of the state dict, so nested algorithms restore their own
-        # optimizer and scheduler states, which are stored with their module path as prefix
+        # PyTorch visits each path, including aliases of a shared algorithm.
         opt_key = prefix + self._STATE_DICT_KEY_OPTIMIZERS
+        sched_key = prefix + self._STATE_DICT_KEY_LR_SCHEDULERS
         optimizer_states = state_dict.pop(opt_key, None)
-        # scheduler states are absent in checkpoints of older versions
-        lr_scheduler_states = state_dict.pop(prefix + self._STATE_DICT_KEY_LR_SCHEDULERS, None)
-        optimizers_restored = False
+        scheduler_states = state_dict.pop(sched_key, None)  # absent in older checkpoints
         if optimizer_states is None:
             if strict:
                 missing_keys.append(opt_key)
@@ -575,21 +572,18 @@ class Algorithm(torch.nn.Module, Generic[TPolicy, TTrainerParams], ABC):
         else:
             for optim, optim_state in zip(self._optimizers, optimizer_states, strict=True):
                 optim.load_state_dict(optim_state)
-            optimizers_restored = True
-        # a scheduler sets the learning rate of its optimizer, so it is only restored together
-        # with the optimizer states (otherwise both keep their initial state)
-        if lr_scheduler_states is not None and optimizers_restored:
-            if len(lr_scheduler_states) == len(self.lr_schedulers):
-                for lr_scheduler, lr_scheduler_state in zip(
-                    self.lr_schedulers, lr_scheduler_states, strict=True
-                ):
-                    lr_scheduler.load_state_dict(lr_scheduler_state)
-            else:
+
+            # Restore a schedule only with its optimizer.
+            if scheduler_states is not None and len(scheduler_states) != len(self.lr_schedulers):
                 logger.warning(
-                    f"Not restoring learning rate schedulers{f' of {prefix[:-1]}' if prefix else ''}: "
-                    f"the state dict contains {len(lr_scheduler_states)}, but the algorithm has "
-                    f"{len(self.lr_schedulers)}.",
+                    "Skipping %s. Saved %d states for %d schedulers.",
+                    sched_key,
+                    len(scheduler_states),
+                    len(self.lr_schedulers),
                 )
+            elif scheduler_states:
+                for scheduler, state in zip(self.lr_schedulers, scheduler_states, strict=True):
+                    scheduler.load_state_dict(state)
         super()._load_from_state_dict(
             state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
         )
