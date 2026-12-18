@@ -1056,10 +1056,16 @@ class Collector(BaseCollector[TCollectStats], Generic[TCollectStats]):
                             )
                     # Step 11
                     # Finally, update the stats
+                    n_lens = collect_stats.lens.size
                     collect_stats.update_at_episode_done(
                         episode_batch=ep_batch,
                         episode_return=cur_ep_return,
                     )
+                    # The slice read back from the buffer is short if it wrapped or was reset,
+                    # so correct the length the hook recorded to the counted one
+                    recorded = collect_stats.lens.size == n_lens + 1
+                    if recorded and collect_stats.lens[-1] == len(ep_index_array):
+                        collect_stats.lens[-1] = ep_len_R[local_done_idx]
 
                 # Step 12
                 # preparing for the next iteration

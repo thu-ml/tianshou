@@ -470,6 +470,7 @@ class PPOParams(A2CParams):
     Larger values (e.g., 2.0 to 5.0) maintain more exploration, while values closer
     to 1.0 provide less protection against pessimistic updates.
     Set to None to disable dual clipping.
+    See Eq. 5 of Ye et al. (AAAI 2020), https://arxiv.org/abs/1912.09729.
     """
     value_clip: bool = False
     """

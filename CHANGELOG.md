@@ -2,6 +2,32 @@
 
 ## Algorithms and training
 
+* `C51Policy`, and thus `RainbowDQN`, now uses the noise of `NoisyLinear` layers when collecting
+  training data. The collector computes actions in eval mode, in which these layers only use their
+  mean weights, so noisy networks never explored: with `eps_training=0`, training data was collected
+  by the greedy policy of the mean network. Test collection still uses the mean weights.
+* `DiscreteCRR` now weights each sampled action's log probability by its own advantage
+  coefficient in `binary` and `exp` modes. Previously, every action received the batch's
+  mean weight, so even actions with negative advantage affected the binary policy update.
+  The actor loss no longer backpropagates through the exponential weights.
+* `Algorithm.state_dict()` now includes the state of the learning rate schedulers, and
+  `Algorithm.load_state_dict()` restores it. Resuming from a checkpoint used to restart the
+  schedule: with `LRSchedulerFactoryLinear` over 10 updates, a run resumed after 3 updates
+  had a learning rate of 0.7 times the initial one after 6 updates instead of 0.4.
+  State dicts without scheduler states still load. The new `_lr_schedulers` key is only
+  written for algorithms with schedulers; older Tianshou versions reject it unless
+  `strict=False` is passed. `LRSchedulerFactoryLinear` now
+  computes the learning rate as a Python float rather than a NumPy scalar, so checkpoints of
+  runs with linear decay load with `torch.load(..., weights_only=True)`, the default since
+  PyTorch 2.6.
+* `BDQN` now sets the prioritized replay priority of a transition to the sum of its absolute
+  per-branch TD errors, as in eq. 8 of the BDQ paper (arXiv:1711.08946). It used to take the
+  absolute value of the signed sum, so errors of opposite sign in different branches cancelled:
+  a transition with branch errors `(2, -2)` got priority `eps` instead of `4` and was almost
+  never replayed.
+* `ExperimentBuilder.with_score_function` lets on-policy and off-policy experiments
+  select the best model and stop training using a custom score. Each experiment
+  keeps the callbacks configured when it was built.
 * `PrioritizedReplayBuffer` and `PrioritizedVectorReplayBuffer` now respect `sample_avail=True`
   when stacking frames. Only transitions with a complete stack determine sampling
   probabilities and importance weights, even after circular overwrites. Requesting a
@@ -10,6 +36,8 @@
   now accept `float16` inputs. These are promoted to `float32` before calling Numba.
   N-step targets retain the model output's dtype and device. Prioritized replay also
   promotes half-precision TD errors before exponentiation to avoid overflow.
+* `PPO` and `GAIL` skip advantage normalization for one-sample policy minibatches.
+  Keeping the raw advantage prevents a NaN actor loss and preserves the policy gradient.
 * `BranchingNet` passes flattened observations to its heads when `common_hidden_sizes`
   is omitted or empty. It defaults to one branch and rejects nonpositive values of
   `num_branches` and `action_per_branch` at construction.
@@ -18,6 +46,8 @@
   used to start from a zero state at every collection step.
 * `Collector` and `AsyncCollector` now reset the hidden state of exactly the environments whose
   episode ended, and no longer change the hidden state returned by the policy.
+* `Collector` now reports the full episode length even if the replay buffer wraps or is cleared
+  between on-policy updates.
 * `AsyncCollector` now works with policies that return neither a hidden state nor a `policy`
   entry, such as `DiscreteQLearningPolicy` with an MLP. Its first `collect` call used to
   raise `IndexError: Cannot access item from empty Batch object.`
@@ -33,6 +63,10 @@
   `IQN` and `FQF` now prefer legal actions even when their scores tie the mask's fill value.
 * `Trainer.execute_epoch()` now returns the statistics of the epoch's last training
   collection in `EpochStats.train_collect_stat`. It used to be `None` for online trainers.
+* `MultiAgentPolicy` now collects training data with each agent's training settings.
+  DQN agents use `eps_training`, and agents with `deterministic_eval` can still sample actions.
+  Custom loops can use `with policy.within_training_step():`. The existing
+  `policy_within_training_step(policy)` call has the same behavior.
 * `TensorboardLogger` and `WandbLogger` now count `training_interval` and `test_interval` from
   the restored env step after `restore_data()`. When resuming with `resume_from_log=True`, they
   used to log the first training collection and the first test regardless of these intervals.

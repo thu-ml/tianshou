@@ -247,6 +247,7 @@ class OnPolicyAlgorithmFactory(AlgorithmFactory[OnPolicyTrainingConfig], ABC):
                 training_fn=train_fn,
                 test_fn=test_fn,
                 stop_fn=stop_fn,
+                compute_score_fn=callbacks.compute_score_fn,
                 verbose=False,
             )
         )
@@ -294,6 +295,7 @@ class OffPolicyAlgorithmFactory(AlgorithmFactory[OffPolicyTrainingConfig], ABC):
                 training_fn=train_fn,
                 test_fn=test_fn,
                 stop_fn=stop_fn,
+                compute_score_fn=callbacks.compute_score_fn,
                 verbose=False,
             )
         )
