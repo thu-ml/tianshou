@@ -24,7 +24,7 @@ from tianshou.data import (
     VectorReplayBuffer,
     to_numpy,
 )
-from tianshou.data.batch import create_value
+from tianshou.data.batch import alloc_by_keys_diff, create_value
 from tianshou.data.buffer.buffer_base import MalformedBufferError
 from tianshou.data.stats import compute_dim_to_summary_stats
 from tianshou.data.types import (
@@ -277,10 +277,11 @@ def _store_rows_of_all_envs(
     the given rows are written, so the storage covers all envs even if the values first appear
     when just a subset of the envs is stepped.
     """
-    if storage_E is None:
-        storage_E = cast(_TArrLike, create_value(values_R, num_envs, stack=False))
-    storage_E[env_ids_R] = values_R  # type: ignore[index, assignment]
-    return storage_E
+    rows = create_value(values_R, num_envs, stack=False) if storage_E is None else storage_E
+    if isinstance(rows, Batch) and isinstance(values_R, Batch):
+        alloc_by_keys_diff(rows, values_R, num_envs, stack=False)
+    rows[env_ids_R] = values_R  # type: ignore[index, assignment]
+    return cast(_TArrLike, rows)
 
 
 def _detached_copy(

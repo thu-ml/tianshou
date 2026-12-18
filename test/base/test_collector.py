@@ -1114,18 +1114,27 @@ def test_async_collector_with_stateless_policy(wait_num: int) -> None:
 
 
 def test_async_collector_switch_from_random_to_stateful_policy() -> None:
-    """Policy and hidden-state fields first appear when only one of three envs is stepped."""
-    env_fns = [lambda x=i: MoveToRightEnv(size=x, sleep=0) for i in [2, 3, 4]]
+    """A hidden-state field can appear after collection has already started."""
+    env_fns = [lambda: MoveToRightEnv(size=20, sleep=0) for _ in range(3)]
     env = BaseVectorEnv(env_fns, WaitNumDummyEnvWorker, wait_num=1)
     buffer = VectorReplayBuffer(total_size=90, buffer_num=3)
-    collector = AsyncCollector(MaxActionPolicy(need_state=True), env, buffer)
+
+    class Counter(HiddenStateCounterPolicy):
+        def forward(self, batch: ObsBatchProtocol, state: Any = None, **kwargs: Any) -> Batch:
+            result = super().forward(batch, state)
+            if state is not None:
+                result.state.previous = state.hidden
+            return result
+
+    collector = AsyncCollector(Counter(Batch(hidden=np.ones(1))), env, buffer)
     collector.reset()
-    collector.collect(n_step=3, random=True)
-    stats = collector.collect(n_step=12)
-    assert stats.n_collected_steps >= 12
-    hidden_state = collector._current_hidden_state_in_all_envs_EH
-    assert hidden_state is not None
-    assert len(hidden_state) == 3
+    # All three envs started a random step. Only one has returned when the policy takes over.
+    collector.collect(n_step=1, random=True)
+    collector.collect(n_step=8)
+    for env_buffer in buffer.buffers:
+        state = env_buffer[:].policy.hidden_state
+        np.testing.assert_array_equal(state.hidden, [0, 1, 2])
+        np.testing.assert_array_equal(state.previous, [0, 0, 1])
 
 
 class ConstantActionPolicy(MaxActionPolicy):

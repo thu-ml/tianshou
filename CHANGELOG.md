@@ -48,16 +48,12 @@
   episode ended, and no longer change the hidden state returned by the policy.
 * `Collector` now reports the full episode length even if the replay buffer wraps or is cleared
   between on-policy updates.
-* `AsyncCollector` now works with policies that return neither a hidden state nor a `policy`
-  entry, such as `DiscreteQLearningPolicy` with an MLP. Its first `collect` call used to
-  raise `IndexError: Cannot access item from empty Batch object.`
-  It also keeps a `policy` entry and hidden state for every environment when they first appear
-  while only some environments are stepped (e.g. after `collect(random=True)`), and stores
-  vector actions (e.g. SAC on `Pendulum-v1`), which used to fail when written into a cache of
-  scalar actions. Discrete actions keep their integer dtype in the replay buffer instead of
-  being stored as floats.
-  `reset_env` now waits for every environment that is still stepping, and starts the collection
-  state of all environments anew even when it is called without `reset`.
+* `AsyncCollector` no longer raises an `IndexError` on the first step of random collection or
+  with a stateless policy such as `DiscreteQLearningPolicy` with an MLP. Policy and hidden-state
+  fields can first appear on later steps, even when only one environment is ready. Action
+  storage uses the first batch's shape and dtype, preserving vector actions and large integer IDs.
+  Calling `reset_env()` directly now waits for all pending steps and clears each environment's
+  hidden state.
 * `QRDQN`, `IQN`, `FQF` and `DiscreteCQL` skip bootstrapping when no next action is legal.
   This also prevents NaN returns when all terminal quantiles are `-inf`.
   `IQN` and `FQF` now prefer legal actions even when their scores tie the mask's fill value.
