@@ -20,6 +20,11 @@
   computes the learning rate as a Python float rather than a NumPy scalar, so checkpoints of
   runs with linear decay load with `torch.load(..., weights_only=True)`, the default since
   PyTorch 2.6.
+* `Algorithm.load_state_dict()` now restores nested optimizers and learning rate schedules in
+  wrappers and multi-agent algorithms. Previously, strict loading failed on their keys and
+  non-strict loading silently skipped them. A missing optimizer is reported as a missing key,
+  and its scheduler is left untouched. Older checkpoints can still omit scheduler state.
+  Loading leaves the checkpoint keys intact so the same dictionary can be reused.
 * `BDQN` now sets the prioritized replay priority of a transition to the sum of its absolute
   per-branch TD errors, as in eq. 8 of the BDQ paper (arXiv:1711.08946). It used to take the
   absolute value of the signed sum, so errors of opposite sign in different branches cancelled:

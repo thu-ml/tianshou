@@ -1,7 +1,7 @@
 import logging
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar, cast
@@ -16,9 +16,6 @@ from overrides import override
 from sensai.util.hash import pickle_hash
 from sensai.util.helper import mark_used
 from torch import nn
-from torch.nn.modules.module import (
-    _IncompatibleKeys,  # we have to do this since we override load_state_dict
-)
 from torch.optim.lr_scheduler import LRScheduler
 
 from tianshou.algorithm.optim import OptimizerFactory
@@ -549,30 +546,47 @@ class Algorithm(torch.nn.Module, Generic[TPolicy, TTrainerParams], ABC):
 
         return d
 
-    def load_state_dict(
-        self, state_dict: Mapping[str, Any], strict: bool = True, assign: bool = False
-    ) -> _IncompatibleKeys:
-        # don't override type in annotation since it's is declared as Mapping in nn.Module
-        state_dict = cast(dict[str, Any], state_dict)
-        # restore optimizer states
-        optimizers_state_dict = state_dict.pop(self._STATE_DICT_KEY_OPTIMIZERS)
-        for optim, optim_state in zip(self._optimizers, optimizers_state_dict, strict=True):
-            optim.load_state_dict(optim_state)
-        # restore learning rate scheduler states (absent in checkpoints of older versions)
-        lr_scheduler_states = state_dict.pop(self._STATE_DICT_KEY_LR_SCHEDULERS, None)
-        if lr_scheduler_states is not None:
-            if len(lr_scheduler_states) == len(self.lr_schedulers):
-                for lr_scheduler, lr_scheduler_state in zip(
-                    self.lr_schedulers, lr_scheduler_states, strict=True
-                ):
-                    lr_scheduler.load_state_dict(lr_scheduler_state)
-            else:
-                logger.warning(
-                    f"Not restoring learning rate schedulers: the state dict contains "
-                    f"{len(lr_scheduler_states)}, but the algorithm has {len(self.lr_schedulers)}.",
-                )
+    def _load_from_state_dict(
+        self,
+        state_dict: dict[str, Any],
+        prefix: str,
+        local_metadata: dict[str, Any],
+        strict: bool,
+        missing_keys: list[str],
+        unexpected_keys: list[str],
+        error_msgs: list[str],
+    ) -> None:
+        # PyTorch visits each path, including aliases of a shared algorithm.
+        opt_key = prefix + self._STATE_DICT_KEY_OPTIMIZERS
+        sched_key = prefix + self._STATE_DICT_KEY_LR_SCHEDULERS
+        optimizer_states = state_dict.pop(opt_key, None)
+        scheduler_states = state_dict.pop(sched_key, None)  # absent in older checkpoints
+        if optimizer_states is None:
+            if strict:
+                missing_keys.append(opt_key)
+        elif len(optimizer_states) != len(self._optimizers):
+            error_msgs.append(
+                f"The state dict contains {len(optimizer_states)} optimizer states for "
+                f"'{opt_key}', but the algorithm has {len(self._optimizers)} optimizers.",
+            )
+        else:
+            for optim, optim_state in zip(self._optimizers, optimizer_states, strict=True):
+                optim.load_state_dict(optim_state)
 
-        return super().load_state_dict(state_dict, strict=strict, assign=assign)
+            # Restore a schedule only with its optimizer.
+            if scheduler_states is not None and len(scheduler_states) != len(self.lr_schedulers):
+                logger.warning(
+                    "Skipping %s. Saved %d states for %d schedulers.",
+                    sched_key,
+                    len(scheduler_states),
+                    len(self.lr_schedulers),
+                )
+            elif scheduler_states:
+                for scheduler, state in zip(self.lr_schedulers, scheduler_states, strict=True):
+                    scheduler.load_state_dict(state)
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+        )
 
     def _preprocess_batch(
         self,
