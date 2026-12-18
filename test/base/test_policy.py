@@ -6,20 +6,24 @@ import pytest
 import torch
 from torch.distributions import Categorical, Distribution, Independent, Normal
 
+from test.base.env import MoveToRightEnv
 from tianshou.algorithm import PPO
 from tianshou.algorithm.algorithm_base import (
     RandomActionPolicy,
     episode_mc_return_to_go,
 )
+from tianshou.algorithm.modelfree.c51 import C51Policy
 from tianshou.algorithm.modelfree.reinforce import ProbabilisticActorPolicy
 from tianshou.algorithm.modelfree.sac import SACPolicy
 from tianshou.algorithm.multiagent.marl import MultiAgentPolicy
 from tianshou.algorithm.optim import AdamOptimizerFactory
-from tianshou.data import Batch
+from tianshou.data import Batch, Collector, CollectStats, VectorReplayBuffer
+from tianshou.env import DummyVectorEnv
 from tianshou.exploration import GaussianNoise
 from tianshou.utils.net.common import Net
 from tianshou.utils.net.continuous import ContinuousActorProbabilistic, ContinuousCritic
-from tianshou.utils.net.discrete import DiscreteActor
+from tianshou.utils.net.discrete import DiscreteActor, NoisyLinear
+from tianshou.utils.torch_utils import policy_within_training_step
 
 obs_shape = (5,)
 
@@ -163,6 +167,36 @@ def test_sac_maps_noisy_actions(action_scaling: bool, noise: float, scaled: floa
     )
     noisy = policy.add_exploration_noise(np.zeros((1, 1), dtype=np.float32), Batch())
     np.testing.assert_array_equal(policy.map_action(noisy), [[scaled if action_scaling else noise]])
+
+
+def test_rainbow_collects_training_data_with_noisy_layers() -> None:
+    # Zero mean weights and a fixed noise draw: without noise the greedy action is 0, and only the
+    # noise on the last output unit can make action 1 preferable.
+    model = Net(state_shape=1, action_shape=2, num_atoms=3, softmax=True, linear_layer=NoisyLinear)
+    (layer,) = (m for m in model.modules() if isinstance(m, NoisyLinear))
+    with torch.no_grad():
+        for tensor in (layer.mu_W, layer.mu_bias, layer.eps_p, layer.eps_q):
+            tensor.zero_()
+        layer.eps_q[-1] = 1.0
+    policy = C51Policy(model=model, action_space=gym.spaces.Discrete(2), num_atoms=3)
+    collector = Collector[CollectStats](
+        policy, DummyVectorEnv([lambda: MoveToRightEnv(size=100)]), VectorReplayBuffer(100, 1)
+    )
+    collector.reset()
+
+    collector.collect(n_step=1)  # evaluation: mean weights only
+    with policy_within_training_step(policy):
+        collector.collect(n_step=1)  # training: the noise prefers action 1
+        with torch.no_grad():
+            layer.eps_q[-1] = -1.0
+        collector.collect(n_step=1)  # training: the noise prefers action 0
+    assert collector.buffer[:].act.tolist() == [0, 1, 0]
+
+    # Called directly in eval mode, the policy restores the NoisyLinear layer afterwards.
+    policy.eval()
+    with policy_within_training_step(policy):
+        policy(Batch(obs=np.zeros((1, 1)), info=Batch()))
+    assert not layer.training
 
 
 @pytest.mark.parametrize("has_next_observation", [False, True])

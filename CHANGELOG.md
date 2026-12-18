@@ -2,6 +2,10 @@
 
 ## Algorithms and training
 
+* `C51Policy`, and thus `RainbowDQN`, now uses the noise of `NoisyLinear` layers when collecting
+  training data. The collector computes actions in eval mode, in which these layers only use their
+  mean weights, so noisy networks never explored: with `eps_training=0`, training data was collected
+  by the greedy policy of the mean network. Test collection still uses the mean weights.
 * `DiscreteCRR` now weights each sampled action's log probability by its own advantage
   coefficient in `binary` and `exp` modes. Previously, every action received the batch's
   mean weight, so even actions with negative advantage affected the binary policy update.
@@ -40,6 +44,8 @@
   now accept `float16` inputs. These are promoted to `float32` before calling Numba.
   N-step targets retain the model output's dtype and device. Prioritized replay also
   promotes half-precision TD errors before exponentiation to avoid overflow.
+* `PPO` and `GAIL` skip advantage normalization for one-sample policy minibatches.
+  Keeping the raw advantage prevents a NaN actor loss and preserves the policy gradient.
 * `BranchingNet` passes flattened observations to its heads when `common_hidden_sizes`
   is omitted or empty. It defaults to one branch and rejects nonpositive values of
   `num_branches` and `action_per_branch` at construction.
@@ -48,11 +54,17 @@
   used to start from a zero state at every collection step.
 * `Collector` and `AsyncCollector` now reset the hidden state of exactly the environments whose
   episode ended, and no longer change the hidden state returned by the policy.
+* `Collector` now reports the full episode length even if the replay buffer wraps or is cleared
+  between on-policy updates.
 * `QRDQN`, `IQN`, `FQF` and `DiscreteCQL` skip bootstrapping when no next action is legal.
   This also prevents NaN returns when all terminal quantiles are `-inf`.
   `IQN` and `FQF` now prefer legal actions even when their scores tie the mask's fill value.
 * `Trainer.execute_epoch()` now returns the statistics of the epoch's last training
   collection in `EpochStats.train_collect_stat`. It used to be `None` for online trainers.
+* `MultiAgentPolicy` now collects training data with each agent's training settings.
+  DQN agents use `eps_training`, and agents with `deterministic_eval` can still sample actions.
+  Custom loops can use `with policy.within_training_step():`. The existing
+  `policy_within_training_step(policy)` call has the same behavior.
 * `TensorboardLogger` and `WandbLogger` now count `training_interval` and `test_interval` from
   the restored env step after `restore_data()`. When resuming with `resume_from_log=True`, they
   used to log the first training collection and the first test regardless of these intervals.

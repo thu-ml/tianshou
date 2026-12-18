@@ -1,8 +1,9 @@
 from collections.abc import Callable
 from pathlib import Path
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import gymnasium as gym
+import numpy as np
 import pytest
 import torch
 
@@ -20,6 +21,7 @@ from tianshou.algorithm.modelfree.reinforce import ProbabilisticActorPolicy
 from tianshou.algorithm.multiagent.marl import (
     MultiAgentOffPolicyAlgorithm,
     MultiAgentOnPolicyAlgorithm,
+    MultiAgentPolicy,
 )
 from tianshou.algorithm.optim import AdamOptimizerFactory, LRSchedulerFactoryLinear
 from tianshou.data import Batch, ReplayBuffer
@@ -109,6 +111,48 @@ def test_nested_wrappers_step_all_lr_schedulers_once(
 
     for owner in (base, outer.wrapped_algorithm, outer):
         assert owner.lr_schedulers[0].optimizer.param_groups[0]["lr"] == pytest.approx(2e-4)
+
+
+def test_shared_agents_restore_exploration_after_nested_evaluation() -> None:
+    shared, other = make_dqn().policy, make_dqn().policy
+    for agent in (shared, other):
+        agent.set_eps_training(1.0)
+    other.is_within_training_step = True
+    policy = MultiAgentPolicy({"a": shared, "b": shared, "c": other})
+    batch = Batch(obs=Batch(agent_id=list(policy.policies)), info=Batch())
+
+    def actions() -> list[int]:
+        return policy.add_exploration_noise(np.zeros(len(batch), dtype=int), batch).tolist()
+
+    # A greedy action of 0 becomes 1 whenever the agent explores.
+    with patch.object(
+        DiscreteQLearningPolicy, "_sample_unmasked_actions", return_value=np.array([1])
+    ):
+        assert actions() == [0, 0, 1]
+        with pytest.raises(InterruptedError), policy.within_training_step():
+            assert actions() == [1, 1, 1]
+            with policy_within_training_step(policy, enabled=False):
+                assert actions() == [0, 0, 0]
+            assert actions() == [1, 1, 1]
+            raise InterruptedError
+        assert actions() == [0, 0, 1]
+
+
+def test_ppo_single_transition_preserves_the_unnormalized_update() -> None:
+    buffer = ReplayBuffer(size=1)
+    buffer.add(Batch(obs=[0], obs_next=[1], act=0, rew=1.0, terminated=True, truncated=False))
+    ppo = make_ppo()
+    reference = make_ppo()
+    reference.load_state_dict(ppo.state_dict())
+    reference.advantage_normalization = False
+
+    def update(algorithm: PPO) -> float:
+        with policy_within_training_step(algorithm.policy):
+            stats = algorithm.update(buffer, batch_size=8, repeat=1)
+        return stats.get_loss_stats_dict()["actor_loss"]
+
+    assert update(ppo) == pytest.approx(update(reference))
+    torch.testing.assert_close(dict(ppo.named_parameters()), dict(reference.named_parameters()))
 
 
 def test_icm_without_scheduler_steps_ppo_lr_once_per_update() -> None:

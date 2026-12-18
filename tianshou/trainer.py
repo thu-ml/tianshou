@@ -72,7 +72,6 @@ from tianshou.utils import (
 )
 from tianshou.utils.determinism import TraceLogger, torch_param_hash
 from tianshou.utils.logging import set_numerical_fields_to_precision
-from tianshou.utils.torch_utils import policy_within_training_step
 
 log = logging.getLogger(__name__)
 
@@ -812,7 +811,7 @@ class OfflineTrainer(Trainer[OfflineAlgorithm, OfflineTrainerParams]):
             return self._env_step_advancement
 
     def _training_step(self) -> _TrainingStepResult:
-        with policy_within_training_step(self.algorithm.policy):
+        with self.algorithm.policy.within_training_step():
             # Note: since sample_size=batch_size, this will perform
             # exactly one gradient step. This is why we don't need to calculate the
             # number of gradient steps, like in the on-policy case.
@@ -911,7 +910,7 @@ class OnlineTrainer(
             (and returning without performing any actual training if so)
           * performing a gradient update step
         """
-        with policy_within_training_step(self.algorithm.policy):
+        with self.algorithm.policy.within_training_step():
             # collect data
             collect_stats = self._collect_training_data()
 
@@ -1000,7 +999,7 @@ class OnlineTrainer(
         ):
             # apply a test step, temporarily switching out of "is_training_step" semantics such that the policy can
             # be evaluated, in order to determine whether we should stop training
-            with policy_within_training_step(self.algorithm.policy, enabled=False):
+            with self.algorithm.policy.within_training_step(enabled=False):
                 _, should_stop_training = self._test_step(
                     log_msg_prefix=f"Test step triggered by train stats (env_step={self._env_step})"
                 )

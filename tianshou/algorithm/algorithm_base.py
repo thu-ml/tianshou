@@ -1,7 +1,8 @@
 import logging
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar, cast
 
@@ -36,7 +37,7 @@ from tianshou.utils.lagged_network import (
 )
 from tianshou.utils.net.common import RandomActor
 from tianshou.utils.print import DataclassPPrintMixin
-from tianshou.utils.torch_utils import policy_within_training_step, torch_train_mode
+from tianshou.utils.torch_utils import torch_train_mode
 
 if TYPE_CHECKING:
     from tianshou.data.stats import InfoStats
@@ -220,21 +221,31 @@ class Policy(nn.Module, ABC):
         self.action_scaling = action_scaling
         self.action_bound_method = action_bound_method
         self.is_within_training_step = False
-        """
-        flag indicating whether we are currently within a training step,
-        which encompasses data collection for training (in online RL algorithms)
-        and the policy update (gradient steps).
+        """Whether this policy is collecting training data or computing a training update.
 
-        It can be used, for example, to control whether a flag controlling deterministic evaluation should
-        indeed be applied, because within a training step, we typically always want to apply stochastic evaluation
-        (even if such a flag is enabled), as well as stochastic action computation for q-targets (e.g. in SAC
-        based algorithms).
-
-        This flag should normally remain False and should be set to True only by the algorithm which performs
-        training steps. This is done automatically by the Trainer classes. If a policy is used outside of a Trainer,
-        the user should ensure that this flag is set correctly.
+        Trainers manage this flag with :meth:`within_training_step`. Policies use it
+        to select exploration settings and sample actions for Q-targets.
         """
         self._compile()
+
+    @contextmanager
+    def within_training_step(self, enabled: bool = True) -> Iterator[None]:
+        """Set :attr:`is_within_training_step` on this policy and all its nested policies.
+
+        Pass ``enabled=False`` to evaluate during a training step. Each policy's
+        previous flag is restored on exit, even when agents share a policy.
+
+        PyTorch's train/eval mode is unchanged. During collection, agents can
+        explore while layers such as BatchNorm stay in evaluation mode.
+        """
+        previous = {p: p.is_within_training_step for p in self.modules() if isinstance(p, Policy)}
+        try:
+            for policy in previous:
+                policy.is_within_training_step = enabled
+            yield
+        finally:
+            for policy, was_enabled in previous.items():
+                policy.is_within_training_step = was_enabled
 
     @property
     def action_type(self) -> Literal["discrete", "continuous"]:
@@ -652,9 +663,8 @@ class Algorithm(torch.nn.Module, Generic[TPolicy, TTrainerParams], ABC):
         """
         if not self.policy.is_within_training_step:
             raise RuntimeError(
-                f"update() was called outside of a training step as signalled by {self.policy.is_within_training_step=} "
-                f"If you want to update the policy without a Trainer, you will have to manage the above-mentioned "
-                f"flag yourself. You can to this e.g., by using the contextmanager {policy_within_training_step.__name__}.",
+                "update() was called outside a training step. To update without a Trainer, "
+                "call update() inside `with algorithm.policy.within_training_step():`.",
             )
 
         if buffer is None:
