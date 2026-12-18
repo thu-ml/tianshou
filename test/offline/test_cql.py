@@ -25,6 +25,19 @@ from tianshou.utils.net.continuous import ContinuousActorProbabilistic, Continuo
 from tianshou.utils.space_info import SpaceInfo
 
 
+def make_cql(device: str = "cpu") -> CQL:
+    actor = ContinuousActorProbabilistic(preprocess_net=Net(state_shape=1), action_shape=1)
+    critic = ContinuousCritic(preprocess_net=Net(state_shape=1, action_shape=1, concat=True))
+    optim = AdamOptimizerFactory()
+    return CQL(
+        policy=SACPolicy(actor=actor.to(device), action_space=gym.spaces.Box(-1.0, 1.0, (1,))),
+        policy_optim=optim,
+        critic=critic.to(device),
+        critic_optim=optim,
+        gamma=0.5,
+    )
+
+
 @pytest.mark.parametrize(("low", "high", "dim"), [(-1.0, 1.0, 3), (-3.0, 1.0, 1), (-0.4, 0.4, 17)])
 def test_cql_uniform_actions(low: float, high: float, dim: int) -> None:
     act = torch.empty((8, dim), dtype=torch.float64)
@@ -74,20 +87,7 @@ def test_cql_penalty_and_gradients_per_state(calibrated: bool) -> None:
     ],
 )
 def test_cql_lagrange_multiplier_is_optimized_on_policy_device(device: str) -> None:
-    space = gym.spaces.Box(-1.0, 1.0, (1,))
-    actor = ContinuousActorProbabilistic(
-        preprocess_net=Net(state_shape=(3,), hidden_sizes=[4]), action_shape=(1,)
-    ).to(device)
-    critic = ContinuousCritic(
-        preprocess_net=Net(state_shape=(3,), action_shape=(1,), hidden_sizes=[4], concat=True)
-    ).to(device)
-    algorithm = CQL(
-        policy=SACPolicy(actor=actor, action_space=space),
-        policy_optim=AdamOptimizerFactory(),
-        critic=critic,
-        critic_optim=AdamOptimizerFactory(),
-    )
-    # the multiplier read in the update must be the tensor that its optimizer steps
+    algorithm = make_cql(device)
     (optimized,) = algorithm.cql_alpha_optim.param_groups[0]["params"]
     assert algorithm.cql_log_alpha is optimized
     assert optimized.device.type == device
