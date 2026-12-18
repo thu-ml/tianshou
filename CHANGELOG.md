@@ -2,12 +2,6 @@
 
 ## Algorithms and training
 
-* `CQL` with `calibrated=True` (the default) now stores each Monte Carlo return at the buffer
-  row of its transition. `process_buffer` computed the returns in the order of
-  `buffer.sample(0)`, which starts at the oldest transition and skips empty rows, and attached
-  them in storage order. In a buffer that had wrapped around, transitions were calibrated with
-  the returns of other transitions; in a `VectorReplayBuffer` that was not full, sampling failed
-  with an `IndexError` or read returns from the wrong sub-buffer.
 * `C51Policy`, and thus `RainbowDQN`, now uses the noise of `NoisyLinear` layers when collecting
   training data. The collector computes actions in eval mode, in which these layers only use their
   mean weights, so noisy networks never explored: with `eps_training=0`, training data was collected
@@ -130,6 +124,13 @@
   the newest unfinished transition, use only the reward. Next-state values that are not
   bootstrapped are zeroed rather than multiplied by zero, so a non-finite value such as
   `-inf` no longer turns the target into NaN.
+* With `calibrated=True` (the default), `CQL` now uses each transition's own Monte Carlo
+  return after a circular overwrite. Partially filled vector buffers no longer raise
+  `IndexError` during training. You can also recalibrate a replay for a second run.
+
+  If you saved a partially filled replay after calibrating it with an older version,
+  discard the cached returns once before training. Load the original, unprocessed
+  replay or run `buffer._meta.pop("calibration_returns", None)` on the loaded copy.
 * `Algorithm.value_mask` negates `terminated` logically instead of bitwise. Numeric 0/1
   flags, e.g. `uint8` or `float32` HDF5 datasets loaded with `ReplayBuffer.from_data`,
   used to give integer masks such as 254 for terminal transitions or raise `TypeError`.
