@@ -49,6 +49,10 @@
   `IQN` and `FQF` now prefer legal actions even when their scores tie the mask's fill value.
 * `Trainer.execute_epoch()` now returns the statistics of the epoch's last training
   collection in `EpochStats.train_collect_stat`. It used to be `None` for online trainers.
+* `MultiAgentPolicy` now collects training data with each agent's training settings.
+  DQN agents use `eps_training`, and agents with `deterministic_eval` can still sample actions.
+  Custom loops can use `with policy.within_training_step():`. The existing
+  `policy_within_training_step(policy)` call has the same behavior.
 * `TensorboardLogger` and `WandbLogger` now count `training_interval` and `test_interval` from
   the restored env step after `restore_data()`. When resuming with `resume_from_log=True`, they
   used to log the first training collection and the first test regardless of these intervals.
