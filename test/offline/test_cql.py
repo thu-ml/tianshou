@@ -25,6 +25,19 @@ from tianshou.utils.net.continuous import ContinuousActorProbabilistic, Continuo
 from tianshou.utils.space_info import SpaceInfo
 
 
+def make_cql(device: str = "cpu") -> CQL:
+    actor = ContinuousActorProbabilistic(preprocess_net=Net(state_shape=1), action_shape=1)
+    critic = ContinuousCritic(preprocess_net=Net(state_shape=1, action_shape=1, concat=True))
+    optim = AdamOptimizerFactory()
+    return CQL(
+        policy=SACPolicy(actor=actor.to(device), action_space=gym.spaces.Box(-1.0, 1.0, (1,))),
+        policy_optim=optim,
+        critic=critic.to(device),
+        critic_optim=optim,
+        gamma=0.5,
+    )
+
+
 @pytest.mark.parametrize(("low", "high", "dim"), [(-1.0, 1.0, 3), (-3.0, 1.0, 1), (-0.4, 0.4, 17)])
 def test_cql_uniform_actions(low: float, high: float, dim: int) -> None:
     act = torch.empty((8, dim), dtype=torch.float64)
@@ -57,6 +70,27 @@ def test_cql_penalty_and_gradients_per_state(calibrated: bool) -> None:
     torch.testing.assert_close(data_grad, torch.tensor([-0.5, -0.5]))
     torch.testing.assert_close(score_grad[:2], weights[:2] / (2 * totals[0]))
     torch.testing.assert_close(score_grad[2:], weights[2:] / (2 * totals[1]))
+
+
+@pytest.mark.parametrize(
+    "device",
+    [
+        "meta",
+        pytest.param(
+            "cuda",
+            marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA"),
+        ),
+        pytest.param(
+            "mps",
+            marks=pytest.mark.skipif(not torch.backends.mps.is_available(), reason="needs MPS"),
+        ),
+    ],
+)
+def test_cql_lagrange_multiplier_is_optimized_on_policy_device(device: str) -> None:
+    algorithm = make_cql(device)
+    (optimized,) = algorithm.cql_alpha_optim.param_groups[0]["params"]
+    assert algorithm.cql_log_alpha is optimized
+    assert optimized.device.type == device
 
 
 def get_args() -> argparse.Namespace:
