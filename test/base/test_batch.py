@@ -384,21 +384,30 @@ def test_add_batches_by_key() -> None:
     assert not DeepDiff(view.to_dict(), expected)
     assert not DeepDiff(first.to_dict(), expected)
 
-    with pytest.raises(ValueError, match="different keys"):
-        Batch(a=1, b=2) + Batch(a=1, c=2)
-    with pytest.raises(ValueError, match="different keys"):
-        Batch(a=1, b=2) + Batch(a=1)
-    with pytest.raises(ValueError, match="different keys"):
-        Batch(c=Batch(x=1)) + Batch(c=Batch(y=1))
 
-    # a rejected += leaves the batch as it was, also when the mismatch is nested
+@pytest.mark.parametrize("fields", [{}, {"other": {"x": [5]}}, {"info": {"y": [5]}}])
+def test_add_rejects_different_keys(fields: dict) -> None:
     rows = Batch(rew=[1, 2], info={"x": [3, 4]})
+    bad = Batch(rew=[10], **fields)
     with pytest.raises(ValueError, match="different keys"):
-        rows[:1] += Batch(rew=[10], info={"y": [5]})
+        rows[:1] + bad
+    with pytest.raises(ValueError, match="different keys"):
+        rows[:1] += bad
     assert rows.rew.tolist() == [1, 2]
     rows[:1] += Batch(rew=[10], info={"x": [5]})
     assert rows.rew.tolist() == [11, 2]
     assert rows.info.x.tolist() == [8, 4]
+
+
+def test_add_leaves_nested_subclass_with_own_iadd_to_it() -> None:
+    class Accumulator(Batch):
+        def __iadd__(self, rhs: Any) -> "Accumulator":  # type: ignore[misc]
+            self.total += rhs.delta
+            return self
+
+    left = Batch(stats=Accumulator(total=[10]))
+    left += Batch(stats={"delta": [3]})
+    assert left.stats.total.tolist() == [13]
 
 
 def test_stack_in_place_includes_empty_rows() -> None:
