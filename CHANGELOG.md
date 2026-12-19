@@ -49,6 +49,9 @@
 * `ContinuousActorProbabilistic` now passes on the hidden state of its preprocess network,
   like `ContinuousActorDeterministic`. A recurrent preprocess network such as `Recurrent`
   used to start from a zero state at every collection step.
+* `Collector.collect(n_episode=...)` skips a redundant reset of finished workers.
+  Seeded trajectories and training results can change, even when only evaluation
+  uses `n_episode`.
 * `Collector` and `AsyncCollector` now reset the hidden state of exactly the environments whose
   episode ended, and no longer change the hidden state returned by the policy.
 * `Collector` now reports the full episode length even if the replay buffer wraps or is cleared

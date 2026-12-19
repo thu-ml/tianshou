@@ -585,7 +585,13 @@ class BaseCollector(Generic[TCollectStats], ABC):
 
 
 class Collector(BaseCollector[TCollectStats], Generic[TCollectStats]):
-    """Collects transitions from a vectorized env by computing and applying actions batch-wise."""
+    """Collects transitions from a vectorized env by computing and applying actions batch-wise.
+
+    If the first vector step of a collection raises, some workers may already have advanced.
+    Retry without resetting only if you know the vector environment is unchanged.
+    Resetting only the environment keeps unfinished episodes in replay. By default,
+    ``reset()`` clears the entire replay buffer.
+    """
 
     # NAMING CONVENTION (mostly suffixes):
     # episode - An episode means a rollout until done (terminated or truncated). After an episode is completed,
@@ -829,12 +835,12 @@ class Collector(BaseCollector[TCollectStats], Generic[TCollectStats]):
         5.  Update the CollectStats (using `update_at_step_batch`) and the internal counters after the step
         6.  Add the resulting R transitions to the buffer
         7.  Find the D envs that reached done in the current iteration
-        8.  Reset the envs that reached done
+        8.  Reset finished envs that will run another episode in this collection
         9.  Extract episodes for the envs that reached done from the buffer
         10. Perform on-episode-done hook. If it has a return, modify the transitions belonging to the episodes inside the buffer inplace
         11. Update the CollectStats instance with the episodes from 9. by using `update_on_episode_done`
-        12. Prepare next step in while loop by saving the last observations and infos
-        13. Remove S surplus envs from collection mechanism, thereby reducing R to R-S, to increase performance
+        12. Remove S surplus envs from collection mechanism, thereby reducing R to R-S, to increase performance
+        13. Reset all envs after episode-based collection
         14. Update instance-level collection counters (contrary to counters with a lifetime of the collect execution)
         15. Prepare for the next call of collect (save last observations and info to collector state)
 
@@ -865,8 +871,9 @@ class Collector(BaseCollector[TCollectStats], Generic[TCollectStats]):
 
         if self._pre_collect_obs_RO is None or self._pre_collect_info_R is None:
             raise ValueError(
-                "Initial obs and info should not be None. "
-                "Either reset the collector (using reset or reset_env) or pass reset_before_collect=True to collect.",
+                "Reset the collector before collecting. reset() clears the entire replay buffer. "
+                "reset_env() and reset_before_collect=True keep unfinished episodes in replay, "
+                "which can mix transitions from different episodes after an interruption.",
             )
 
         # Step 0
@@ -915,6 +922,10 @@ class Collector(BaseCollector[TCollectStats], Generic[TCollectStats]):
                 collect_action_computation_batch_R.act_normalized,
                 ready_env_ids_R,
             )
+            if n_episode and step_count == 0:
+                # The initial observations are stale until the final reset. A hook
+                # may interrupt collection before any worker has retired.
+                self._pre_collect_obs_RO = None
             if isinstance(info_R, dict):  # type: ignore[unreachable]
                 # This can happen if the env is an envpool env. Then the info returned by step is a dict
                 info_R = _dict_of_arr_to_arr_of_dicts(info_R)  # type: ignore[unreachable]
@@ -994,23 +1005,23 @@ class Collector(BaseCollector[TCollectStats], Generic[TCollectStats]):
                 episode_start_indices.extend(episode_start_indices_D)
 
                 # Step 8
-                # now we copy obs_next to obs, but since there might be
-                # finished episodes, we have to reset finished envs first.
-                gym_reset_kwargs = gym_reset_kwargs or {}
-                # The index env_done_idx_D was based on 0, ..., R
-                # However, each env has an index in the context of the vectorized env and buffer. So the env 0 being done means
-                # that some env of the corresponding "global" index was done. The mapping between "local" index in
-                # 0,...,R and this global index is maintained by the ready_env_ids_R array.
-                # See the class block comment for more details
-                env_done_global_idx_D = ready_env_ids_R[env_done_local_idx_D]
-                """Indexes which episodes are done within all envs, i.e., within the index `1, ..., num_envs`. It can be
-                used to communicate with the vector env, where env ids are selected from this "global" index.
-                Is not suited for selecting from the ready envs (`..._R` arrays), use the local counterpart instead.
-                """
-                obs_reset_DO, info_reset_D = self.env.reset(
-                    env_id=env_done_global_idx_D,
-                    **gym_reset_kwargs,
-                )
+                # Step 12 retires the first surplus_env_num finished workers. They won't
+                # step again before the final reset, so don't consume a reset for them here.
+                surplus_env_num = 0
+                if n_episode:
+                    remaining_episodes = n_episode - num_collected_episodes
+                    surplus_env_num = max(0, len(ready_env_ids_R) - remaining_episodes)
+                reset_local_idx = env_done_local_idx_D[surplus_env_num:]
+                if reset_local_idx.size:
+                    obs_reset, info_reset = self.env.reset(
+                        env_id=ready_env_ids_R[reset_local_idx],
+                        **(gym_reset_kwargs or {}),
+                    )
+                    # A uniform subset can stack densely even when last_obs_RO
+                    # stores variable-shaped observations in individual object slots.
+                    for i, obs in zip(reset_local_idx, obs_reset, strict=True):
+                        last_obs_RO[i] = obs
+                    last_info_R[reset_local_idx] = info_reset
 
                 # Set the hidden state to zero or None for the envs that reached done
                 # TODO: does it have to be so complicated? We should have a single clear type for hidden_state instead of
@@ -1069,11 +1080,6 @@ class Collector(BaseCollector[TCollectStats], Generic[TCollectStats]):
                         collect_stats.lens[-1] = ep_len_R[local_done_idx]
 
                 # Step 12
-                # preparing for the next iteration
-                last_obs_RO[env_done_local_idx_D] = obs_reset_DO
-                last_info_R[env_done_local_idx_D] = info_reset_D
-
-                # Step 13
                 # Handling the case when we have more ready envs than desired and are not done yet
                 #
                 # This can only happen if we are collecting a fixed number of episodes
@@ -1088,30 +1094,24 @@ class Collector(BaseCollector[TCollectStats], Generic[TCollectStats]):
                 # S - number of surplus envs
                 # TODO: can the whole block be removed? If we have too many episodes, we could just strip the last ones.
                 #   Changing R to R-S highly increases the complexity of the code.
-                if n_episode:
-                    remaining_episodes_to_collect = n_episode - num_collected_episodes
-                    surplus_env_num = len(ready_env_ids_R) - remaining_episodes_to_collect
-                    if surplus_env_num > 0:
-                        # R becomes R-S here, preparing for the next iteration in while loop
-                        # Everything that was of length R needs to be filtered and become of length R-S.
-                        # Note that this won't be the last iteration, as one iteration equals one
-                        # step and we still need to collect the remaining episodes to reach the breaking condition.
-
-                        # creating the mask
-                        env_to_be_ignored_ind_local_S = env_done_local_idx_D[:surplus_env_num]
-                        env_should_remain_R = np.ones_like(ready_env_ids_R, dtype=bool)
-                        env_should_remain_R[env_to_be_ignored_ind_local_S] = False
-                        # stripping the "idle" indices, shortening the relevant quantities from R to R-S
-                        ready_env_ids_R = ready_env_ids_R[env_should_remain_R]
-                        last_obs_RO = last_obs_RO[env_should_remain_R]
-                        last_info_R = last_info_R[env_should_remain_R]
-                        if collect_action_computation_batch_R.hidden_state is not None:
-                            last_hidden_state_RH = last_hidden_state_RH[env_should_remain_R]  # type: ignore[index]
+                if surplus_env_num:
+                    keep_env_R = np.ones_like(ready_env_ids_R, dtype=bool)
+                    keep_env_R[env_done_local_idx_D[:surplus_env_num]] = False
+                    ready_env_ids_R = ready_env_ids_R[keep_env_R]
+                    last_obs_RO = last_obs_RO[keep_env_R]
+                    last_info_R = last_info_R[keep_env_R]
+                    last_hidden_state_RH = _nullable_slice(last_hidden_state_RH, keep_env_R)
 
             if (n_step and step_count >= n_step) or (
                 n_episode and num_collected_episodes >= n_episode
             ):
                 break
+
+        # Step 13
+        # Reset retired workers before validation so a buffer error can be
+        # handled by clearing the buffer and retrying collection.
+        if n_episode:
+            self.reset_env(gym_reset_kwargs)
 
         # Check if we screwed up somewhere
         if self.raise_on_nan_in_buffer and self.buffer.hasnull():
@@ -1137,9 +1137,6 @@ class Collector(BaseCollector[TCollectStats], Generic[TCollectStats]):
             self._pre_collect_obs_RO = last_obs_RO
             self._pre_collect_info_R = last_info_R
             self._pre_collect_hidden_state_RH = last_hidden_state_RH
-        elif n_episode:
-            # reset envs and the _pre_collect fields
-            self.reset_env(gym_reset_kwargs)  # todo still necessary?
         return collect_stats
 
     @staticmethod

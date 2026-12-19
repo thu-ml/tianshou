@@ -47,6 +47,7 @@ class MoveToRightEnv(gym.Env):
         self._md_action = multidiscrete_action
         # how many steps this env has stepped
         self.steps = 0
+        self.resets = 0
         if dict_state:
             self.observation_space = Dict(
                 {
@@ -95,6 +96,7 @@ class MoveToRightEnv(gym.Env):
         if options is None:
             options = {"state": 0}
         super().reset(seed=seed)
+        self.resets += 1
         self.terminated = False
         self.do_sleep()
         self.index = options["state"]
