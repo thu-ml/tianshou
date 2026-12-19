@@ -829,7 +829,7 @@ class Collector(BaseCollector[TCollectStats], Generic[TCollectStats]):
         5.  Update the CollectStats (using `update_at_step_batch`) and the internal counters after the step
         6.  Add the resulting R transitions to the buffer
         7.  Find the D envs that reached done in the current iteration
-        8.  Reset the envs that reached done
+        8.  Reset finished envs that will run another episode in this collection
         9.  Extract episodes for the envs that reached done from the buffer
         10. Perform on-episode-done hook. If it has a return, modify the transitions belonging to the episodes inside the buffer inplace
         11. Update the CollectStats instance with the episodes from 9. by using `update_on_episode_done`
@@ -994,23 +994,19 @@ class Collector(BaseCollector[TCollectStats], Generic[TCollectStats]):
                 episode_start_indices.extend(episode_start_indices_D)
 
                 # Step 8
-                # now we copy obs_next to obs, but since there might be
-                # finished episodes, we have to reset finished envs first.
-                gym_reset_kwargs = gym_reset_kwargs or {}
-                # The index env_done_idx_D was based on 0, ..., R
-                # However, each env has an index in the context of the vectorized env and buffer. So the env 0 being done means
-                # that some env of the corresponding "global" index was done. The mapping between "local" index in
-                # 0,...,R and this global index is maintained by the ready_env_ids_R array.
-                # See the class block comment for more details
-                env_done_global_idx_D = ready_env_ids_R[env_done_local_idx_D]
-                """Indexes which episodes are done within all envs, i.e., within the index `1, ..., num_envs`. It can be
-                used to communicate with the vector env, where env ids are selected from this "global" index.
-                Is not suited for selecting from the ready envs (`..._R` arrays), use the local counterpart instead.
-                """
-                obs_reset_DO, info_reset_D = self.env.reset(
-                    env_id=env_done_global_idx_D,
-                    **gym_reset_kwargs,
-                )
+                # Step 13 retires the first surplus_env_num finished workers. They won't
+                # step again before the final reset, so don't consume a reset for them here.
+                surplus_env_num = 0
+                if n_episode:
+                    remaining_episodes = n_episode - num_collected_episodes
+                    surplus_env_num = max(0, len(ready_env_ids_R) - remaining_episodes)
+                reset_local_idx = env_done_local_idx_D[surplus_env_num:]
+                reset_result = None
+                if reset_local_idx.size:
+                    reset_result = self.env.reset(
+                        env_id=ready_env_ids_R[reset_local_idx],
+                        **(gym_reset_kwargs or {}),
+                    )
 
                 # Set the hidden state to zero or None for the envs that reached done
                 # TODO: does it have to be so complicated? We should have a single clear type for hidden_state instead of
@@ -1070,8 +1066,8 @@ class Collector(BaseCollector[TCollectStats], Generic[TCollectStats]):
 
                 # Step 12
                 # preparing for the next iteration
-                last_obs_RO[env_done_local_idx_D] = obs_reset_DO
-                last_info_R[env_done_local_idx_D] = info_reset_D
+                if reset_result is not None:
+                    last_obs_RO[reset_local_idx], last_info_R[reset_local_idx] = reset_result
 
                 # Step 13
                 # Handling the case when we have more ready envs than desired and are not done yet
@@ -1088,25 +1084,17 @@ class Collector(BaseCollector[TCollectStats], Generic[TCollectStats]):
                 # S - number of surplus envs
                 # TODO: can the whole block be removed? If we have too many episodes, we could just strip the last ones.
                 #   Changing R to R-S highly increases the complexity of the code.
-                if n_episode:
-                    remaining_episodes_to_collect = n_episode - num_collected_episodes
-                    surplus_env_num = len(ready_env_ids_R) - remaining_episodes_to_collect
-                    if surplus_env_num > 0:
-                        # R becomes R-S here, preparing for the next iteration in while loop
-                        # Everything that was of length R needs to be filtered and become of length R-S.
-                        # Note that this won't be the last iteration, as one iteration equals one
-                        # step and we still need to collect the remaining episodes to reach the breaking condition.
-
-                        # creating the mask
-                        env_to_be_ignored_ind_local_S = env_done_local_idx_D[:surplus_env_num]
-                        env_should_remain_R = np.ones_like(ready_env_ids_R, dtype=bool)
-                        env_should_remain_R[env_to_be_ignored_ind_local_S] = False
-                        # stripping the "idle" indices, shortening the relevant quantities from R to R-S
-                        ready_env_ids_R = ready_env_ids_R[env_should_remain_R]
-                        last_obs_RO = last_obs_RO[env_should_remain_R]
-                        last_info_R = last_info_R[env_should_remain_R]
-                        if collect_action_computation_batch_R.hidden_state is not None:
-                            last_hidden_state_RH = last_hidden_state_RH[env_should_remain_R]  # type: ignore[index]
+                if surplus_env_num:
+                    # creating the mask
+                    env_to_be_ignored_ind_local_S = env_done_local_idx_D[:surplus_env_num]
+                    env_should_remain_R = np.ones_like(ready_env_ids_R, dtype=bool)
+                    env_should_remain_R[env_to_be_ignored_ind_local_S] = False
+                    # stripping the "idle" indices, shortening the relevant quantities from R to R-S
+                    ready_env_ids_R = ready_env_ids_R[env_should_remain_R]
+                    last_obs_RO = last_obs_RO[env_should_remain_R]
+                    last_info_R = last_info_R[env_should_remain_R]
+                    if collect_action_computation_batch_R.hidden_state is not None:
+                        last_hidden_state_RH = last_hidden_state_RH[env_should_remain_R]  # type: ignore[index]
 
             if (n_step and step_count >= n_step) or (
                 n_episode and num_collected_episodes >= n_episode
@@ -1138,8 +1126,8 @@ class Collector(BaseCollector[TCollectStats], Generic[TCollectStats]):
             self._pre_collect_info_R = last_info_R
             self._pre_collect_hidden_state_RH = last_hidden_state_RH
         elif n_episode:
-            # reset envs and the _pre_collect fields
-            self.reset_env(gym_reset_kwargs)  # todo still necessary?
+            # Reset all workers together, including those retired in Step 13.
+            self.reset_env(gym_reset_kwargs)
         return collect_stats
 
     @staticmethod

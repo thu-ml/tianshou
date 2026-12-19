@@ -1,5 +1,6 @@
 from collections.abc import Callable, Sequence
 from typing import Any, cast
+from unittest.mock import patch
 
 import gymnasium as gym
 import numpy as np
@@ -93,6 +94,26 @@ def collector_with_single_env() -> Collector[CollectStats]:
     collector = Collector[CollectStats](policy, env, ReplayBuffer(size=100))
     collector.reset()
     return collector
+
+
+def test_collector_resets_only_envs_that_continue_before_final_reset() -> None:
+    # Both finish together. Only the second worker runs a third episode.
+    first = MoveToRightEnv(size=2, sleep=0)
+    second = MoveToRightEnv(size=2, sleep=0)
+    env = DummyVectorEnv([lambda: first, lambda: second])
+    collector = Collector[CollectStats](MaxActionPolicy(), env, VectorReplayBuffer(20, 2))
+    collector.reset()
+    with (
+        patch.object(first, "reset", wraps=first.reset) as first_reset,
+        patch.object(second, "reset", wraps=second.reset) as second_reset,
+    ):
+        stats = collector.collect(n_episode=3)
+        np.testing.assert_array_equal(stats.lens, [2, 2, 2])
+        assert first_reset.call_count == 1
+        assert second_reset.call_count == 2
+        # The final reset leaves both workers ready for step-based collection.
+        assert collector.collect(n_step=2).n_collected_episodes == 0
+    collector.close()
 
 
 def test_collector() -> None:
