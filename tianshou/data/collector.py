@@ -865,8 +865,9 @@ class Collector(BaseCollector[TCollectStats], Generic[TCollectStats]):
 
         if self._pre_collect_obs_RO is None or self._pre_collect_info_R is None:
             raise ValueError(
-                "Initial obs and info should not be None. "
-                "Either reset the collector (using reset or reset_env) or pass reset_before_collect=True to collect.",
+                "Reset the collector before collecting. reset() clears the entire replay buffer. "
+                "reset_env() and reset_before_collect=True keep unfinished episodes in replay, "
+                "which can mix transitions from different episodes after an interruption.",
             )
 
         # Step 0
@@ -915,6 +916,10 @@ class Collector(BaseCollector[TCollectStats], Generic[TCollectStats]):
                 collect_action_computation_batch_R.act_normalized,
                 ready_env_ids_R,
             )
+            if n_episode and step_count == 0:
+                # The initial observations are stale until the final reset. A hook
+                # may interrupt collection before any worker has retired.
+                self._pre_collect_obs_RO = None
             if isinstance(info_R, dict):  # type: ignore[unreachable]
                 # This can happen if the env is an envpool env. Then the info returned by step is a dict
                 info_R = _dict_of_arr_to_arr_of_dicts(info_R)  # type: ignore[unreachable]
@@ -1001,12 +1006,6 @@ class Collector(BaseCollector[TCollectStats], Generic[TCollectStats]):
                     remaining_episodes = n_episode - num_collected_episodes
                     surplus_env_num = max(0, len(ready_env_ids_R) - remaining_episodes)
                 reset_local_idx = env_done_local_idx_D[surplus_env_num:]
-                if surplus_env_num:
-                    # Retired workers are terminal until the final reset. If a hook
-                    # interrupts collection, don't let the next call step them.
-                    self._pre_collect_obs_RO = None
-                    self._pre_collect_info_R = None
-                    self._pre_collect_hidden_state_RH = None
                 if reset_local_idx.size:
                     obs_reset, info_reset = self.env.reset(
                         env_id=ready_env_ids_R[reset_local_idx],
@@ -1090,16 +1089,12 @@ class Collector(BaseCollector[TCollectStats], Generic[TCollectStats]):
                 # TODO: can the whole block be removed? If we have too many episodes, we could just strip the last ones.
                 #   Changing R to R-S highly increases the complexity of the code.
                 if surplus_env_num:
-                    # creating the mask
-                    env_to_be_ignored_ind_local_S = env_done_local_idx_D[:surplus_env_num]
-                    env_should_remain_R = np.ones_like(ready_env_ids_R, dtype=bool)
-                    env_should_remain_R[env_to_be_ignored_ind_local_S] = False
-                    # stripping the "idle" indices, shortening the relevant quantities from R to R-S
-                    ready_env_ids_R = ready_env_ids_R[env_should_remain_R]
-                    last_obs_RO = last_obs_RO[env_should_remain_R]
-                    last_info_R = last_info_R[env_should_remain_R]
-                    if collect_action_computation_batch_R.hidden_state is not None:
-                        last_hidden_state_RH = last_hidden_state_RH[env_should_remain_R]  # type: ignore[index]
+                    keep_env_R = np.ones_like(ready_env_ids_R, dtype=bool)
+                    keep_env_R[env_done_local_idx_D[:surplus_env_num]] = False
+                    ready_env_ids_R = ready_env_ids_R[keep_env_R]
+                    last_obs_RO = last_obs_RO[keep_env_R]
+                    last_info_R = last_info_R[keep_env_R]
+                    last_hidden_state_RH = _nullable_slice(last_hidden_state_RH, keep_env_R)
 
             if (n_step and step_count >= n_step) or (
                 n_episode and num_collected_episodes >= n_episode
