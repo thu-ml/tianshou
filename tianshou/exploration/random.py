@@ -73,10 +73,11 @@ class OUNoise(BaseNoise):
 
         Return an numpy array which size is equal to ``size``.
         """
-        if self._x is None or (isinstance(self._x, np.ndarray) and self._x.shape != size):
+        r = self._beta * np.random.normal(size=size)
+        # compare with the shape numpy made of `size`, which may be a list or a tuple
+        if self._x is None or (isinstance(self._x, np.ndarray) and self._x.shape != r.shape):
             self._x = 0.0
         if mu is None:
             mu = self._mu
-        r = self._beta * np.random.normal(size=size)
         self._x = self._x + self._alpha * (mu - self._x) + r
         return self._x  # type: ignore

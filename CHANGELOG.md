@@ -131,6 +131,9 @@
   used to give integer masks such as 254 for terminal transitions or raise `TypeError`.
 * `SACPolicy` clips noisy actions to `[-1, 1]` before scaling them to the environment's
   bounds, avoiding an assertion in `map_action`. `action_scaling=False` leaves them unchanged.
+* `OUNoise` keeps its state between calls when `size` is a list such as `[3]`. It used to
+  compare the stored shape, a tuple, with the list, so the process restarted from zero on
+  every call.
 
 ## Documentation
 

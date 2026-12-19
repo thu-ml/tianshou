@@ -29,6 +29,15 @@ def test_noise() -> None:
     assert np.allclose(noise(size).shape, size)
 
 
+def test_ou_noise_keeps_state_for_list_size() -> None:
+    # sigma=0 removes the random part, so the state decays from x0 by 0.9 per call
+    noise = OUNoise(sigma=0.0, theta=1.0, dt=0.1, x0=np.ones(3))
+    assert np.allclose(noise([3]), 0.9)
+    assert np.allclose(noise([3]), 0.81)
+    # a different shape still starts again from zero
+    assert np.allclose(noise([4]), np.zeros(4))
+
+
 def test_moving_average() -> None:
     stat = MovAvg(10)
     assert np.allclose(stat.get(), 0)
