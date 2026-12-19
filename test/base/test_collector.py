@@ -1,6 +1,8 @@
 from collections.abc import Callable, Sequence
+from contextlib import closing
 from functools import partial
 from typing import Any, cast
+from unittest.mock import Mock, patch
 
 import gymnasium as gym
 import numpy as np
@@ -135,27 +137,39 @@ def test_collector_retry_after_buffer_error(
     assert collector.collect(n_episode=1).n_collected_episodes == 1
 
 
+def test_collector_retry_after_first_step_error(
+    collector_with_single_env: Collector[CollectStats],
+) -> None:
+    with closing(collector_with_single_env) as collector:
+        collector.set_on_step_hook(Mock(side_effect=RuntimeError("step hook")))
+        with (
+            patch.object(collector.env, "step", side_effect=TimeoutError),
+            pytest.raises(TimeoutError),
+        ):
+            collector.collect(n_episode=1)
+        with pytest.raises(RuntimeError, match="step hook"):
+            collector.collect(n_episode=1)
+        with pytest.raises(ValueError, match="reset"):
+            collector.collect(n_episode=1)
+        assert collector.env.get_env_attr("steps") == [1]
+
+
 @pytest.mark.parametrize("n_episode", [2, 3])
 def test_collector_interrupted_episode_requires_reset(n_episode: int) -> None:
-    def fail(episode_batch: EpisodeBatchProtocol) -> None:
-        raise RuntimeError("interrupted hook")
-
     # Worker 0 retires at the first hook for 2 episodes, but continues for 3.
     env = DummyVectorEnv([partial(MoveToRightEnv, size=size) for size in [2, 4]])
     buf = VectorReplayBuffer(60, 2)
-    collector = Collector[CollectStats](MaxActionPolicy(), env, buf)
-    collector.reset()
-    collector.set_on_episode_done_hook(fail)
-    with pytest.raises(RuntimeError, match="interrupted hook"):
-        collector.collect(n_episode=n_episode)
-    collector.set_on_episode_done_hook(None)
-    with pytest.raises(ValueError, match="keep unfinished episodes"):
-        collector.collect(n_episode=2)
-    assert len(buf) == 4
-    collector.reset()
-    np.testing.assert_array_equal(collector.collect(n_episode=2).lens, [2, 4])
-    np.testing.assert_array_equal(buf.buffers[1][:].obs.flatten(), [0, 1, 2, 3])
-    collector.close()
+    with closing(Collector[CollectStats](MaxActionPolicy(), env, buf)) as collector:
+        collector.set_on_episode_done_hook(Mock(side_effect=RuntimeError("interrupted hook")))
+        with pytest.raises(RuntimeError, match="interrupted hook"):
+            collector.collect(n_episode=n_episode, reset_before_collect=True)
+        collector.set_on_episode_done_hook(None)
+        with pytest.raises(ValueError, match="keep unfinished episodes"):
+            collector.collect(n_episode=2)
+        assert len(buf) == 4
+        collector.reset()
+        np.testing.assert_array_equal(collector.collect(n_episode=2).lens, [2, 4])
+        np.testing.assert_array_equal(buf.buffers[1][:].obs.flatten(), [0, 1, 2, 3])
 
 
 def test_collector() -> None:

@@ -585,7 +585,13 @@ class BaseCollector(Generic[TCollectStats], ABC):
 
 
 class Collector(BaseCollector[TCollectStats], Generic[TCollectStats]):
-    """Collects transitions from a vectorized env by computing and applying actions batch-wise."""
+    """Collects transitions from a vectorized env by computing and applying actions batch-wise.
+
+    If the first vector step of a collection raises, some workers may already have advanced.
+    Retry without resetting only if you know the vector environment is unchanged.
+    Resetting only the environment keeps unfinished episodes in replay. By default,
+    ``reset()`` clears the entire replay buffer.
+    """
 
     # NAMING CONVENTION (mostly suffixes):
     # episode - An episode means a rollout until done (terminated or truncated). After an episode is completed,
