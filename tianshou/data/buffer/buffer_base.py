@@ -458,7 +458,7 @@ class ReplayBuffer:
         """True when instead of passing a batch of shape (len(data)), a batch of shape (1, len(data)) is passed."""
 
         if buffer_ids is not None:
-            if len(buffer_ids) != 1 and buffer_ids[0] != 0:
+            if len(buffer_ids) != 1 or buffer_ids[0] != 0:
                 raise ValueError(
                     "If `buffer_ids` is not None, it must be a single element with value 0 for the non-vectorized `ReplayBuffer`. "
                     f"Got {buffer_ids=}.",

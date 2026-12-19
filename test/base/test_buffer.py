@@ -2028,6 +2028,18 @@ def test_add_missing_required_keys(vector: bool, missing: tuple[str, ...]) -> No
     np.testing.assert_array_equal(stored.obs.grid, [1, 2])
 
 
+@pytest.mark.parametrize("buffer_ids", [[1], [0, 0], np.array([1])])
+def test_add_rejects_invalid_buffer_ids(buffer_ids: list[int] | np.ndarray) -> None:
+    buffer = ReplayBuffer(2)
+    batch = Batch(obs=[1], act=[0], rew=[0.0], terminated=[False], truncated=[False], obs_next=[2])
+    with pytest.raises(ValueError, match="single element with value 0"):
+        buffer.add(batch, buffer_ids=buffer_ids)
+    assert len(buffer) == 0
+
+    buffer.add(batch, buffer_ids=[0])
+    assert len(buffer) == 1
+
+
 def test_add_last_frame_requires_obs_next_only_when_stored() -> None:
     batch = Batch(obs=[[1, 2]], act=[0], rew=[0], terminated=[False], truncated=[False])
     with pytest.raises(ValueError, match="obs_next"):
