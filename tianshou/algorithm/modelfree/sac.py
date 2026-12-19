@@ -1,5 +1,6 @@
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from numbers import Real
 from typing import Any, Generic, Literal, TypeVar, Union, cast
 
 import gymnasium as gym
@@ -136,12 +137,12 @@ class Alpha(ABC):
 
     @staticmethod
     def from_float_or_instance(alpha: Union[float, "Alpha"]) -> "Alpha":
-        if isinstance(alpha, float):
-            return FixedAlpha(alpha)
+        if not isinstance(alpha, bool) and isinstance(alpha, Real):
+            return FixedAlpha(float(alpha))
         elif isinstance(alpha, Alpha):
             return alpha
         else:
-            raise ValueError(f"Expected float or Alpha instance, but got {alpha=}")
+            raise ValueError(f"Expected a real number or Alpha instance, but got {alpha=}")
 
     @property
     @abstractmethod
@@ -189,7 +190,10 @@ class AutoAlpha(torch.nn.Module, Alpha):
         """
         super().__init__()
         self._target_entropy = target_entropy
-        self._log_alpha = torch.nn.Parameter(torch.tensor(log_alpha))
+        log_alpha_tensor = torch.tensor(log_alpha)
+        if not log_alpha_tensor.is_floating_point():
+            log_alpha_tensor = log_alpha_tensor.float()
+        self._log_alpha = torch.nn.Parameter(log_alpha_tensor)
         self._optim, lr_scheduler = optim.create_instances(self)
         if lr_scheduler is not None:
             raise ValueError(
