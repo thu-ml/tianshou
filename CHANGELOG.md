@@ -144,10 +144,9 @@
 * `OUNoise` continues the process between calls when `size` is a list such as `[3]` and
   the shape is unchanged. It used to compare the stored shape, a tuple, with the list, so
   the process restarted from zero on every call.
-* Adding two `Batch` objects with `+` or `+=` matches values by key, also in nested batches.
-  It used to pair them by insertion order, so `Batch(a=1, b=10) + Batch(b=100, a=1000)` gave
-  `a=101, b=1010`. Batches with different keys now always raise `ValueError`. Adding a number
-  is unchanged.
+* Adding two `Batch` objects with `+` or `+=` now matches fields by name at each level.
+  Different key orders used to silently mix up values. Unmatched names raise `ValueError`.
+  At a matching key, `Batch()` on the left stays empty. Adding a number is unchanged.
 
 ## Documentation
 

@@ -108,6 +108,19 @@ def _is_number(value: Any) -> bool:
     return isinstance(value, Number | np.number | np.bool_)
 
 
+def _check_keys_for_add(left: "Batch", right: "Batch") -> None:
+    """Raise if adding `right` to `left` would pair different keys at any level."""
+    if left.__dict__.keys() != right.__dict__.keys():
+        raise ValueError(
+            "Cannot add Batch instances with different keys: "
+            f"{sorted(left.__dict__)} vs {sorted(right.__dict__)}.",
+        )
+    for batch_key, obj in left.__dict__.items():
+        other_obj = right.__dict__[batch_key]
+        if isinstance(obj, Batch) and isinstance(other_obj, Batch) and len(obj.get_keys()) > 0:
+            _check_keys_for_add(obj, other_obj)
+
+
 def _to_array_with_correct_type(obj: Any) -> np.ndarray:
     try:
         obj_array = np.asanyarray(obj)
@@ -815,13 +828,14 @@ class Batch(BatchProtocol):
                     self.__dict__[key][index] = None
 
     def __iadd__(self, other: Self | Number | np.number) -> Self:
-        """Algebraic addition with another Batch instance in-place."""
+        """Algebraic addition with another Batch instance in-place.
+
+        Values are matched by key at each level, and the keys are checked before anything
+        is written. Fields are added one after the other, so if a field of `other` shares
+        memory with a different field of this batch, the result depends on the key order.
+        """
         if isinstance(other, Batch):
-            if self.__dict__.keys() != other.__dict__.keys():
-                raise ValueError(
-                    "Cannot add Batch instances with different keys: "
-                    f"{sorted(self.__dict__)} vs {sorted(other.__dict__)}.",
-                )
+            _check_keys_for_add(self, other)
             for batch_key, obj in self.__dict__.items():
                 if isinstance(obj, Batch) and len(obj.get_keys()) == 0:
                     continue
