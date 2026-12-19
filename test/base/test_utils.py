@@ -21,12 +21,21 @@ from tianshou.utils.torch_utils import create_uniform_action_dist, torch_train_m
 
 
 def test_noise() -> None:
-    noise = GaussianNoise()
     size = (3, 4, 5)
-    assert np.allclose(noise(size).shape, size)
-    noise = OUNoise()
+    assert GaussianNoise()(size).shape == size
+    assert OUNoise()(size).shape == size
+
+
+@pytest.mark.parametrize("resized", [[4], [1, 3]])
+def test_ou_noise_keeps_state_for_list_size(resized: list[int]) -> None:
+    # sigma=0 removes the random part, so the state decays from x0 by 0.9 per call
+    noise = OUNoise(sigma=0.0, theta=1.0, dt=0.1, x0=np.ones(3))
+    assert np.allclose(noise([3]), 0.9)
+    assert np.allclose(noise([3]), 0.81)
+    # a different shape starts again from zero
+    assert np.array_equal(noise(resized), np.zeros(resized))
     noise.reset()
-    assert np.allclose(noise(size).shape, size)
+    assert np.allclose(noise((3,)), 0.9)
 
 
 def test_moving_average() -> None:

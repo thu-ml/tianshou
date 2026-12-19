@@ -69,14 +69,11 @@ class OUNoise(BaseNoise):
         self._x = self._x0
 
     def __call__(self, size: Sequence[int], mu: float | None = None) -> np.ndarray:
-        """Generate new noise.
-
-        Return an numpy array which size is equal to ``size``.
-        """
-        if self._x is None or (isinstance(self._x, np.ndarray) and self._x.shape != size):
+        """Draw noise of shape ``size``, continuing the process when the shape is unchanged."""
+        r = self._beta * np.random.normal(size=size)
+        if self._x is None or (isinstance(self._x, np.ndarray) and self._x.shape != r.shape):
             self._x = 0.0
         if mu is None:
             mu = self._mu
-        r = self._beta * np.random.normal(size=size)
         self._x = self._x + self._alpha * (mu - self._x) + r
         return self._x  # type: ignore
