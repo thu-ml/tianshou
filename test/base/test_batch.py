@@ -1010,3 +1010,14 @@ class TestSlicing:
         with pytest.raises(TypeError):
             # scalar batches have no len
             len(batch_with_dist[0])
+
+    @staticmethod
+    def test_len_scalar_string_entry_raises_type_error() -> None:
+        batch = Batch(obs=[[1, 2], [3, 4]], agent_id=np.array(["player_1", "player_2"]))
+        assert len(batch) == 2
+        with pytest.raises(TypeError):
+            len(batch[0])
+        scalar_str_batch = Batch(obs=[1, 2])
+        scalar_str_batch.__dict__["agent_id"] = "player_1"
+        with pytest.raises(TypeError):
+            len(scalar_str_batch)

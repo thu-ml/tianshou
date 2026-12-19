@@ -1139,7 +1139,11 @@ class Batch(BatchProtocol):
                 continue
             if obj is None:
                 continue
-            if hasattr(obj, "__len__") and (isinstance(obj, Batch) or obj.ndim > 0):
+            if (
+                not isinstance(obj, str | bytes)
+                and hasattr(obj, "__len__")
+                and (isinstance(obj, Batch) or (hasattr(obj, "ndim") and obj.ndim > 0))
+            ):
                 lens.append(len(obj))
                 continue
             if isinstance(obj, Distribution):

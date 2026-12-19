@@ -26,6 +26,21 @@ def dist_fn_categorical_from_logits(
     return torch.distributions.Categorical(logits=logits)
 
 
+def mask_discrete_logits(
+    logits: torch.Tensor,
+    mask: np.ndarray | torch.Tensor,
+) -> torch.Tensor:
+    """Mask unavailable discrete action logits with ``-inf``.
+
+    Rows with no available actions are left unchanged so softmax and
+    Categorical log-normalization remain finite.
+    """
+    legal = torch.as_tensor(mask != 0, dtype=torch.bool, device=logits.device)
+    unavailable = ~legal & legal.any(dim=-1, keepdim=True)
+    fill = -torch.inf if logits.is_floating_point() else torch.iinfo(logits.dtype).min
+    return logits.masked_fill(unavailable, fill)
+
+
 class DiscreteActor(AbstractDiscreteActor):
     """
     Generic discrete actor which uses a preprocessing network to generate a latent representation
@@ -82,8 +97,12 @@ class DiscreteActor(AbstractDiscreteActor):
         The hidden state is only
         not None if a recurrent net is used as part of the learning algorithm.
         """
-        x, hidden_BH = self.preprocess(obs, state)
+        mask = getattr(obs, "mask", None)
+        obs_arr = obs.obs if hasattr(obs, "obs") else obs
+        x, hidden_BH = self.preprocess(obs_arr, state)
         x = self.last(x)
+        if mask is not None:
+            x = mask_discrete_logits(x, mask)
         if self.softmax_output:
             x = F.softmax(x, dim=-1)
         # If we computed softmax, output is probabilities, otherwise it's the non-normalized action values
@@ -116,7 +135,8 @@ class DiscreteCritic(ModuleWithVectorOutput):
     ) -> torch.Tensor:
         """Mapping: s_B -> V(s)_B."""
         # TODO: don't use this mechanism for passing state
-        logits, _ = self.preprocess(obs, state=state)
+        obs_arr = obs.obs if hasattr(obs, "obs") else obs
+        logits, _ = self.preprocess(obs_arr, state=state)
         return self.last(logits)
 
 
