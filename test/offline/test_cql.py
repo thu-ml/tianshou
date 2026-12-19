@@ -16,7 +16,7 @@ from tianshou.algorithm import CQL, Algorithm
 from tianshou.algorithm.imitation.cql import _conservative_loss, _sample_uniform_actions
 from tianshou.algorithm.modelfree.sac import AutoAlpha, SACPolicy
 from tianshou.algorithm.optim import AdamOptimizerFactory
-from tianshou.data import Collector, CollectStats, VectorReplayBuffer
+from tianshou.data import Batch, Collector, CollectStats, ReplayBuffer, VectorReplayBuffer
 from tianshou.env import DummyVectorEnv
 from tianshou.trainer import OfflineTrainerParams
 from tianshou.utils import TensorboardLogger
@@ -47,6 +47,37 @@ def test_cql_uniform_actions(low: float, high: float, dim: int) -> None:
     assert (samples >= low).all() and (samples <= high).all()
     assert (samples.amax(dim=0) > samples.amin(dim=0)).all()
     assert log_prob == pytest.approx(-math.log((high - low) ** dim))
+
+
+def add_episode(buffer: ReplayBuffer, rewards: list[float], env_id: int = 0) -> None:
+    for i, rew in enumerate(rewards, start=1):
+        step = Batch(obs=[0], act=[0], rew=[rew], terminated=[i == len(rewards)], truncated=[False])
+        buffer.add(step, buffer_ids=[env_id])
+
+
+@pytest.mark.parametrize("vector", [False, True], ids=["single", "vector"])
+def test_cql_calibration_returns_follow_sampled_rows(vector: bool) -> None:
+    buffer, wrapped_env = (VectorReplayBuffer(6, 2), 1) if vector else (ReplayBuffer(5), 0)
+    # The first episode is overwritten. Slot 2 also stays empty in vector replay.
+    add_episode(buffer, [0], wrapped_env)
+    add_episode(buffer, [1, 6])
+    add_episode(buffer, [3, 4, 10], wrapped_env)
+
+    make_cql().process_buffer(buffer)
+    batch, _ = buffer.sample(0)
+    np.testing.assert_allclose(batch.calibration_returns, [4, 6, 7.5, 9, 10])
+
+
+def test_cql_recomputes_calibration_returns_after_dropnull() -> None:
+    buffer = ReplayBuffer(3)
+    add_episode(buffer, [1, 100, 6])
+    algorithm = make_cql()
+    algorithm.process_buffer(buffer)
+
+    buffer.rew[1] = np.nan
+    buffer.dropnull()
+    algorithm.process_buffer(buffer)
+    np.testing.assert_allclose(buffer[~buffer.terminated].calibration_returns, [4])
 
 
 @pytest.mark.parametrize("calibrated", [False, True])

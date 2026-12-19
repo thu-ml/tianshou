@@ -1,7 +1,6 @@
 import math
 from copy import deepcopy
 from dataclasses import dataclass
-from typing import cast
 
 import numpy as np
 import torch
@@ -246,14 +245,8 @@ class CQL(OfflineAlgorithm[SACPolicy], LaggedNetworkPolyakUpdateAlgorithmMixin):
 
     @override
     def process_buffer(self, buffer: TBuffer) -> TBuffer:
-        """If `self.calibrated = True`, adds `calibration_returns` to buffer._meta.
-
-        :param buffer:
-        :return:
-        """
+        """Store each transition's Monte Carlo return in the replay if calibration is enabled."""
         if self.calibrated:
-            # otherwise _meta hack cannot work
-            assert isinstance(buffer, ReplayBuffer)
             batch, indices = buffer.sample(0)
             returns, _ = self.compute_episodic_return(
                 batch=batch,
@@ -262,11 +255,10 @@ class CQL(OfflineAlgorithm[SACPolicy], LaggedNetworkPolyakUpdateAlgorithmMixin):
                 gamma=self.gamma,
                 gae_lambda=1.0,
             )
-            # TODO: don't access _meta directly
-            buffer._meta = cast(
-                RolloutBatchProtocol,
-                Batch(**buffer._meta.__dict__, calibration_returns=returns),
-            )
+            # sample(0) visits each environment's valid rows in chronological order.
+            calibration_returns = np.zeros_like(buffer.rew, dtype=returns.dtype)
+            calibration_returns[indices] = returns
+            buffer.set_array_at_key(calibration_returns, "calibration_returns")
         return buffer
 
     def _preprocess_batch(
