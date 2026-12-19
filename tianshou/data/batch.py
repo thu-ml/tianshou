@@ -817,14 +817,15 @@ class Batch(BatchProtocol):
     def __iadd__(self, other: Self | Number | np.number) -> Self:
         """Algebraic addition with another Batch instance in-place."""
         if isinstance(other, Batch):
-            for (batch_key, obj), value in zip(
-                self.__dict__.items(),
-                other.__dict__.values(),
-                strict=True,
-            ):  # TODO are keys consistent?
+            if self.__dict__.keys() != other.__dict__.keys():
+                raise ValueError(
+                    "Cannot add Batch instances with different keys: "
+                    f"{sorted(self.__dict__)} vs {sorted(other.__dict__)}.",
+                )
+            for batch_key, obj in self.__dict__.items():
                 if isinstance(obj, Batch) and len(obj.get_keys()) == 0:
                     continue
-                self.__dict__[batch_key] += value
+                self.__dict__[batch_key] += other.__dict__[batch_key]
             return self
         if _is_number(other):
             for batch_key, obj in self.items():

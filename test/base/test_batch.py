@@ -373,6 +373,30 @@ def test_stack_preserves_large_integer_ids() -> None:
     assert copy.copy(batch[:0]).id.shape == (0,)
 
 
+def test_add_batches_by_key() -> None:
+    first = Batch(
+        a=np.array([1.0]), b=np.array([10.0]), c=Batch(x=np.array([1.0]), y=np.array([2.0]))
+    )
+    second = Batch(
+        b=np.array([100.0]), a=np.array([1000.0]), c=Batch(y=np.array([20.0]), x=np.array([10.0]))
+    )
+    total = first + second
+    assert total.a.tolist() == [1001.0]
+    assert total.b.tolist() == [110.0]
+    assert total.c.x.tolist() == [11.0]
+    assert total.c.y.tolist() == [22.0]
+    first += second
+    assert first.a.tolist() == [1001.0]
+    assert first.c.x.tolist() == [11.0]
+
+    with pytest.raises(ValueError, match="different keys"):
+        Batch(a=1, b=2) + Batch(a=1, c=2)
+    with pytest.raises(ValueError, match="different keys"):
+        Batch(a=1, b=2) + Batch(a=1)
+    with pytest.raises(ValueError, match="different keys"):
+        Batch(c=Batch(x=1)) + Batch(c=Batch(y=1))
+
+
 def test_stack_in_place_includes_empty_rows() -> None:
     batch = Batch(x=1)
     batch.stack_([{}])
