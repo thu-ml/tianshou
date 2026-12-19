@@ -2,6 +2,13 @@
 
 ## Algorithms and training
 
+* `DiscreteActor`, `DiscreteCritic`, `ProbabilisticActorPolicy` (including `DiscreteActorPolicy`),
+  `ActorCriticOnPolicyAlgorithm` (`A2C`, `PPO`, `NPG`, `TRPO`), and `DiscreteSAC` now unwrap masked
+  discrete observations (`Batch(obs=..., mask=...)`, as produced by `PettingZooEnv` for discrete
+  action spaces) and apply `mask` to categorical action distributions ([#1047](https://github.com/thu-ml/tianshou/issues/1047)).
+  `MultiAgentPolicy` also defines `agent_idx` for multi-agent reward columns, aligns mixed
+  tensor/NumPy actions on one device, and `Batch.__len__` raises `TypeError` on scalar string
+  entries instead of `AttributeError`.
 * `C51Policy`, and thus `RainbowDQN`, now uses the noise of `NoisyLinear` layers when collecting
   training data. The collector computes actions in eval mode, in which these layers only use their
   mean weights, so noisy networks never explored: with `eps_training=0`, training data was collected

@@ -2,6 +2,7 @@ from collections.abc import Callable
 from typing import Any, Generic, Literal, Protocol, Self, TypeVar, cast, overload
 
 import numpy as np
+import torch
 from overrides import override
 from sensai.util.helper import mark_used
 from torch.nn import ModuleList
@@ -81,6 +82,7 @@ class MultiAgentPolicy(Policy):
             action_bound_method=None,
         )
         self.policies = policies
+        self.agent_idx = {agent_id: i for i, agent_id in enumerate(policies)}
         self._submodules = ModuleList(policies.values())
 
     _TArrOrActBatch = TypeVar("_TArrOrActBatch", bound="np.ndarray | ActBatchProtocol")
@@ -133,7 +135,7 @@ class MultiAgentPolicy(Policy):
                     "agent_n": xxx}
             }
         """
-        results: list[tuple[bool, np.ndarray, Batch, np.ndarray | Batch, Batch]] = []
+        results: list[tuple[bool, np.ndarray, Batch, np.ndarray | torch.Tensor | Batch, Batch]] = []
         for agent_id, policy in self.policies.items():
             # This part of code is difficult to understand.
             # Let's follow an example with two agents
@@ -148,7 +150,11 @@ class MultiAgentPolicy(Policy):
                 results.append((False, np.array([-1]), Batch(), Batch(), Batch()))
                 continue
             tmp_batch = batch[agent_index]
-            if "rew" in tmp_batch.get_keys() and isinstance(tmp_batch.rew, np.ndarray):
+            if (
+                "rew" in tmp_batch.get_keys()
+                and isinstance(tmp_batch.rew, np.ndarray)
+                and tmp_batch.rew.ndim > 1
+            ):
                 # reward can be empty Batch (after initial reset) or nparray.
                 tmp_batch.rew = tmp_batch.rew[:, self.agent_idx[agent_id]]
             if not hasattr(tmp_batch.obs, "mask"):
@@ -164,6 +170,26 @@ class MultiAgentPolicy(Policy):
             act = out.act
             each_state = out.state if (hasattr(out, "state") and out.state is not None) else Batch()
             results.append((True, agent_index, out, act, each_state))
+        tensor_acts = [
+            act
+            for (has_data, _, _, act, _) in results
+            if has_data and isinstance(act, torch.Tensor)
+        ]
+        if tensor_acts:
+            device = next(
+                (t.device for t in tensor_acts if t.device.type != "cpu"),
+                tensor_acts[0].device,
+            )
+            results = [
+                (
+                    has_data,
+                    agent_index,
+                    out,
+                    torch.as_tensor(act, device=device) if has_data else act,
+                    each_state,
+                )
+                for (has_data, agent_index, out, act, each_state) in results
+            ]
         holder: Batch = Batch.cat(
             [{"act": act} for (has_data, agent_index, out, act, each_state) in results if has_data],
         )

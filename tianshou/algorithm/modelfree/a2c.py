@@ -1,6 +1,6 @@
 from abc import ABC
 from dataclasses import dataclass
-from typing import cast
+from typing import Any, cast
 
 import numpy as np
 import torch
@@ -112,6 +112,10 @@ class ActorCriticOnPolicyAlgorithm(OnPolicyAlgorithm[ProbabilisticActorPolicy], 
         self.ret_rms = RunningMeanStd()
         self._eps = 1e-8
 
+    def _critic_value(self, obs: Any) -> torch.Tensor:
+        obs_arr = obs.obs if hasattr(obs, "obs") else obs
+        return cast(torch.Tensor, self.critic(obs_arr))
+
     def _add_returns_and_advantages(
         self,
         batch: RolloutBatchProtocol,
@@ -122,8 +126,8 @@ class ActorCriticOnPolicyAlgorithm(OnPolicyAlgorithm[ProbabilisticActorPolicy], 
         v_s, v_s_ = [], []
         with torch.no_grad():
             for minibatch in batch.split(self.max_batchsize, shuffle=False, merge_last=True):
-                v_s.append(self.critic(minibatch.obs))
-                v_s_.append(self.critic(minibatch.obs_next))
+                v_s.append(self._critic_value(minibatch.obs))
+                v_s_.append(self._critic_value(minibatch.obs_next))
         batch.v_s = torch.cat(v_s, dim=0).flatten()  # old value
         v_s = batch.v_s.cpu().numpy()
         v_s_ = torch.cat(v_s_, dim=0).flatten().cpu().numpy()
@@ -265,7 +269,7 @@ class A2C(ActorCriticOnPolicyAlgorithm):
                 log_prob = log_prob.reshape(len(minibatch.adv), -1).transpose(0, 1)
                 actor_loss = -(log_prob * minibatch.adv).mean()
                 # calculate loss for critic
-                value = self.critic(minibatch.obs).flatten()
+                value = self._critic_value(minibatch.obs).flatten()
                 vf_loss = F.mse_loss(minibatch.returns, value)
                 # calculate regularization and overall loss
                 ent_loss = dist.entropy().mean()

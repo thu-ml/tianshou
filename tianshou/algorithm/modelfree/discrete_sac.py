@@ -17,7 +17,7 @@ from tianshou.data.types import (
     ObsBatchProtocol,
     RolloutBatchProtocol,
 )
-from tianshou.utils.net.discrete import DiscreteCritic
+from tianshou.utils.net.discrete import DiscreteActor, DiscreteCritic, mask_discrete_logits
 
 
 @dataclass
@@ -70,7 +70,15 @@ class DiscreteSACPolicy(Policy):
         state: dict | BatchProtocol | np.ndarray | None = None,
         **kwargs: Any,
     ) -> Batch:
-        logits_BA, hidden_BH = self.actor(batch.obs, state=state, info=batch.info)
+        obs = batch.obs
+        mask = getattr(obs, "mask", None)
+        if isinstance(self.actor, DiscreteActor):
+            logits_BA, hidden_BH = self.actor(obs, state=state, info=batch.info)
+        else:
+            obs_arr = obs.obs if hasattr(obs, "obs") else obs
+            logits_BA, hidden_BH = self.actor(obs_arr, state=state, info=batch.info)
+            if mask is not None:
+                logits_BA = mask_discrete_logits(logits_BA, mask)
         dist = Categorical(logits=logits_BA)
         act_B = (
             dist.mode
@@ -148,9 +156,10 @@ class DiscreteSAC(ActorDualCriticsOffPolicyAlgorithm[DiscreteSACPolicy, DistBatc
         self, obs_batch: Batch, act_batch: DistBatchProtocol
     ) -> torch.Tensor:
         dist = cast(Categorical, act_batch.dist)
+        obs_next = obs_batch.obs.obs if hasattr(obs_batch.obs, "obs") else obs_batch.obs
         target_q = dist.probs * torch.min(
-            self.critic_old(obs_batch.obs),
-            self.critic2_old(obs_batch.obs),
+            self.critic_old(obs_next),
+            self.critic2_old(obs_next),
         )
         return target_q.sum(dim=-1) + self.alpha.value * dist.entropy()
 
@@ -158,15 +167,16 @@ class DiscreteSAC(ActorDualCriticsOffPolicyAlgorithm[DiscreteSACPolicy, DistBatc
         weight = batch.pop("weight", 1.0)
         target_q = batch.returns.flatten()
         act = to_torch(batch.act[:, np.newaxis], device=target_q.device, dtype=torch.long)
+        obs = batch.obs.obs if hasattr(batch.obs, "obs") else batch.obs
 
         # critic 1
-        current_q1 = self.critic(batch.obs).gather(1, act).flatten()
+        current_q1 = self.critic(obs).gather(1, act).flatten()
         td1 = current_q1 - target_q
         critic1_loss = (td1.pow(2) * weight).mean()
         self.critic_optim.step(critic1_loss)
 
         # critic 2
-        current_q2 = self.critic2(batch.obs).gather(1, act).flatten()
+        current_q2 = self.critic2(obs).gather(1, act).flatten()
         td2 = current_q2 - target_q
         critic2_loss = (td2.pow(2) * weight).mean()
         self.critic2_optim.step(critic2_loss)
@@ -177,8 +187,8 @@ class DiscreteSAC(ActorDualCriticsOffPolicyAlgorithm[DiscreteSACPolicy, DistBatc
         dist = self.policy(batch).dist
         entropy = dist.entropy()
         with torch.no_grad():
-            current_q1a = self.critic(batch.obs)
-            current_q2a = self.critic2(batch.obs)
+            current_q1a = self.critic(obs)
+            current_q2a = self.critic2(obs)
             q = torch.min(current_q1a, current_q2a)
         actor_loss = -(self.alpha.value * entropy + (dist.probs * q).sum(dim=-1)).mean()
         self.policy_optim.step(actor_loss)
