@@ -1,6 +1,6 @@
 from collections.abc import Callable, Sequence
+from functools import partial
 from typing import Any, cast
-from unittest.mock import patch
 
 import gymnasium as gym
 import numpy as np
@@ -22,6 +22,7 @@ from tianshou.data import (
     VectorReplayBuffer,
 )
 from tianshou.data.batch import BatchProtocol
+from tianshou.data.buffer.buffer_base import MalformedBufferError
 from tianshou.data.collector import (
     CollectActionBatchProtocol,
     EpisodeBatchProtocol,
@@ -96,24 +97,58 @@ def collector_with_single_env() -> Collector[CollectStats]:
     return collector
 
 
-def test_collector_resets_only_envs_that_continue_before_final_reset() -> None:
-    # Both finish together. Only the second worker runs a third episode.
-    first = MoveToRightEnv(size=2, sleep=0)
-    second = MoveToRightEnv(size=2, sleep=0)
-    env = DummyVectorEnv([lambda: first, lambda: second])
-    collector = Collector[CollectStats](MaxActionPolicy(), env, VectorReplayBuffer(20, 2))
+@pytest.mark.parametrize("image_workers", [{1}, {0, 2}])
+def test_collector_resets_only_envs_that_continue_before_final_reset(
+    image_workers: set[int],
+) -> None:
+    # Workers 0 and 1 finish together. Only worker 1 runs another episode.
+    env = DummyVectorEnv(
+        [
+            partial(MoveToRightEnv, size=size, array_state=i in image_workers)
+            for i, size in enumerate([2, 2, 4])
+        ],
+    )
+    buf = VectorReplayBuffer(60, 3)
+    collector = Collector[CollectStats](MaxActionPolicy(), env, buf)
     collector.reset()
-    with (
-        patch.object(first, "reset", wraps=first.reset) as first_reset,
-        patch.object(second, "reset", wraps=second.reset) as second_reset,
-    ):
-        stats = collector.collect(n_episode=3)
-        np.testing.assert_array_equal(stats.lens, [2, 2, 2])
-        assert first_reset.call_count == 1
-        assert second_reset.call_count == 2
-        # The final reset leaves both workers ready for step-based collection.
-        assert collector.collect(n_step=2).n_collected_episodes == 0
+    stats = collector.collect(n_episode=4)
+    np.testing.assert_array_equal(stats.lens, [2, 2, 2, 4])
+    assert env.get_env_attr("resets") == [2, 3, 2]
+    obs = buf.buffers[1][:].obs
+    assert np.array_equal(obs[2], obs[0])
+    assert collector.collect(n_step=3).n_collected_episodes == 0
     collector.close()
+
+
+def test_collector_retry_after_buffer_error(
+    collector_with_single_env: Collector[CollectStats],
+) -> None:
+    collector = collector_with_single_env
+    collector.raise_on_nan_in_buffer = True
+    collector.set_on_episode_done_hook(
+        lambda episode_batch: {"extra": np.full(len(episode_batch), np.nan)}
+    )
+    with pytest.raises(MalformedBufferError):
+        collector.collect(n_episode=1)
+    collector.set_on_episode_done_hook(None)
+    collector.reset_buffer()
+    assert collector.collect(n_episode=1).n_collected_episodes == 1
+
+
+def test_collector_interrupted_episode_requires_reset(
+    collector_with_single_env: Collector[CollectStats],
+) -> None:
+    def fail(episode_batch: EpisodeBatchProtocol) -> None:
+        raise RuntimeError("interrupted hook")
+
+    collector = collector_with_single_env
+    collector.set_on_episode_done_hook(fail)
+    with pytest.raises(RuntimeError, match="interrupted hook"):
+        collector.collect(n_episode=1)
+    collector.set_on_episode_done_hook(None)
+    with pytest.raises(ValueError, match="reset_before_collect"):
+        collector.collect(n_episode=1)
+    assert collector.collect(n_episode=1, reset_before_collect=True).n_collected_episodes == 1
 
 
 def test_collector() -> None:

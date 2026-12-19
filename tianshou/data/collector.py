@@ -833,8 +833,8 @@ class Collector(BaseCollector[TCollectStats], Generic[TCollectStats]):
         9.  Extract episodes for the envs that reached done from the buffer
         10. Perform on-episode-done hook. If it has a return, modify the transitions belonging to the episodes inside the buffer inplace
         11. Update the CollectStats instance with the episodes from 9. by using `update_on_episode_done`
-        12. Prepare next step in while loop by saving the last observations and infos
-        13. Remove S surplus envs from collection mechanism, thereby reducing R to R-S, to increase performance
+        12. Remove S surplus envs from collection mechanism, thereby reducing R to R-S, to increase performance
+        13. Reset all envs after episode-based collection
         14. Update instance-level collection counters (contrary to counters with a lifetime of the collect execution)
         15. Prepare for the next call of collect (save last observations and info to collector state)
 
@@ -994,19 +994,29 @@ class Collector(BaseCollector[TCollectStats], Generic[TCollectStats]):
                 episode_start_indices.extend(episode_start_indices_D)
 
                 # Step 8
-                # Step 13 retires the first surplus_env_num finished workers. They won't
+                # Step 12 retires the first surplus_env_num finished workers. They won't
                 # step again before the final reset, so don't consume a reset for them here.
                 surplus_env_num = 0
                 if n_episode:
                     remaining_episodes = n_episode - num_collected_episodes
                     surplus_env_num = max(0, len(ready_env_ids_R) - remaining_episodes)
                 reset_local_idx = env_done_local_idx_D[surplus_env_num:]
-                reset_result = None
+                if surplus_env_num:
+                    # Retired workers are terminal until the final reset. If a hook
+                    # interrupts collection, don't let the next call step them.
+                    self._pre_collect_obs_RO = None
+                    self._pre_collect_info_R = None
+                    self._pre_collect_hidden_state_RH = None
                 if reset_local_idx.size:
-                    reset_result = self.env.reset(
+                    obs_reset, info_reset = self.env.reset(
                         env_id=ready_env_ids_R[reset_local_idx],
                         **(gym_reset_kwargs or {}),
                     )
+                    # A uniform subset can stack densely even when last_obs_RO
+                    # stores variable-shaped observations in individual object slots.
+                    for i, obs in zip(reset_local_idx, obs_reset, strict=True):
+                        last_obs_RO[i] = obs
+                    last_info_R[reset_local_idx] = info_reset
 
                 # Set the hidden state to zero or None for the envs that reached done
                 # TODO: does it have to be so complicated? We should have a single clear type for hidden_state instead of
@@ -1065,11 +1075,6 @@ class Collector(BaseCollector[TCollectStats], Generic[TCollectStats]):
                         collect_stats.lens[-1] = ep_len_R[local_done_idx]
 
                 # Step 12
-                # preparing for the next iteration
-                if reset_result is not None:
-                    last_obs_RO[reset_local_idx], last_info_R[reset_local_idx] = reset_result
-
-                # Step 13
                 # Handling the case when we have more ready envs than desired and are not done yet
                 #
                 # This can only happen if we are collecting a fixed number of episodes
@@ -1101,6 +1106,12 @@ class Collector(BaseCollector[TCollectStats], Generic[TCollectStats]):
             ):
                 break
 
+        # Step 13
+        # Reset retired workers before validation so a buffer error can be
+        # handled by clearing the buffer and retrying collection.
+        if n_episode:
+            self.reset_env(gym_reset_kwargs)
+
         # Check if we screwed up somewhere
         if self.raise_on_nan_in_buffer and self.buffer.hasnull():
             nan_batch = self.buffer.isnull().apply_values_transform(np.sum)
@@ -1125,9 +1136,6 @@ class Collector(BaseCollector[TCollectStats], Generic[TCollectStats]):
             self._pre_collect_obs_RO = last_obs_RO
             self._pre_collect_info_R = last_info_R
             self._pre_collect_hidden_state_RH = last_hidden_state_RH
-        elif n_episode:
-            # Reset all workers together, including those retired in Step 13.
-            self.reset_env(gym_reset_kwargs)
         return collect_stats
 
     @staticmethod
