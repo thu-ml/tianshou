@@ -5,6 +5,7 @@ from typing import Any, Literal, Protocol
 
 from sensai.util.string import ToStringMixin
 
+from tianshou.algorithm.modelfree.sac import TRealScalar
 from tianshou.exploration import BaseNoise
 from tianshou.highlevel.env import Environments
 from tianshou.highlevel.module.core import TDevice
@@ -587,7 +588,7 @@ class ParamsMixinActorAndDualCritics(GetParamTransformersProtocol):
 
 @dataclass(kw_only=True)
 class ParamsMixinAlpha(GetParamTransformersProtocol):
-    alpha: float | AutoAlphaFactory = 0.2
+    alpha: TRealScalar | AutoAlphaFactory = 0.2
     """
     the entropy regularization coefficient, which balances exploration and exploitation.
     This coefficient controls how much the agent values randomness in its policy versus

@@ -11,7 +11,7 @@ from tianshou.algorithm.modelfree.ddpg import (
     ContinuousPolicyWithExplorationNoise,
     DDPGTrainingStats,
 )
-from tianshou.algorithm.modelfree.sac import Alpha
+from tianshou.algorithm.modelfree.sac import Alpha, TRealScalar
 from tianshou.algorithm.optim import OptimizerFactory
 from tianshou.data import Batch
 from tianshou.data.types import (
@@ -145,7 +145,7 @@ class REDQ(ActorCriticOffPolicyAlgorithm[REDQPolicy, DistLogProbBatchProtocol]):
         subset_size: int = 2,
         tau: float = 0.005,
         gamma: float = 0.99,
-        alpha: float | Alpha = 0.2,
+        alpha: TRealScalar | Alpha = 0.2,
         n_step_return_horizon: int = 1,
         actor_delay: int = 20,
         deterministic_eval: bool = True,

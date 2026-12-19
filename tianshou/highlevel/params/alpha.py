@@ -3,7 +3,7 @@ from abc import ABC, abstractmethod
 import numpy as np
 from sensai.util.string import ToStringMixin
 
-from tianshou.algorithm.modelfree.sac import Alpha, AutoAlpha
+from tianshou.algorithm.modelfree.sac import Alpha, AutoAlpha, TRealScalar
 from tianshou.highlevel.env import Environments
 from tianshou.highlevel.module.core import TDevice
 from tianshou.highlevel.params.optim import OptimizerFactoryFactory
@@ -24,7 +24,7 @@ class AutoAlphaFactoryDefault(AutoAlphaFactory):
         self,
         lr: float = 3e-4,
         target_entropy_coefficient: float = -1.0,
-        log_alpha: float = 0.0,
+        log_alpha: TRealScalar = 0.0,
         optim: OptimizerFactoryFactory | None = None,
     ) -> None:
         """

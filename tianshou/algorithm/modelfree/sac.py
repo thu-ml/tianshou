@@ -132,15 +132,23 @@ class SACPolicy(ContinuousPolicyWithExplorationNoise):
         return cast(DistLogProbBatchProtocol, result)
 
 
+TRealScalar = float | Real | np.integer | np.floating
+
+
+def _is_real_scalar(value: object) -> bool:
+    # bool and np.timedelta64 are registered as real numbers but are not meant as one here
+    return isinstance(value, Real) and not isinstance(value, bool | np.timedelta64)
+
+
 class Alpha(ABC):
     """Defines the interface for the entropy regularization coefficient alpha."""
 
     @staticmethod
-    def from_float_or_instance(alpha: Union[float, "Alpha"]) -> "Alpha":
-        if not isinstance(alpha, bool) and isinstance(alpha, Real):
-            return FixedAlpha(float(alpha))
-        elif isinstance(alpha, Alpha):
+    def from_float_or_instance(alpha: Union[TRealScalar, "Alpha"]) -> "Alpha":
+        if isinstance(alpha, Alpha):
             return alpha
+        elif _is_real_scalar(alpha):
+            return FixedAlpha(float(alpha))
         else:
             raise ValueError(f"Expected a real number or Alpha instance, but got {alpha=}")
 
@@ -177,7 +185,7 @@ class FixedAlpha(Alpha):
 class AutoAlpha(torch.nn.Module, Alpha):
     """Represents an entropy regularization coefficient alpha that is automatically tuned."""
 
-    def __init__(self, target_entropy: float, log_alpha: float, optim: OptimizerFactory):
+    def __init__(self, target_entropy: float, log_alpha: TRealScalar, optim: OptimizerFactory):
         """
         :param target_entropy: the target entropy value.
             For discrete action spaces, it is usually `-log(|A|)` for a balance between stochasticity
@@ -190,9 +198,12 @@ class AutoAlpha(torch.nn.Module, Alpha):
         """
         super().__init__()
         self._target_entropy = target_entropy
+        # NumPy floats keep their precision, other real numbers get torch's default dtype
+        if _is_real_scalar(log_alpha) and not isinstance(log_alpha, np.floating):
+            log_alpha = float(log_alpha)
         log_alpha_tensor = torch.tensor(log_alpha)
         if not log_alpha_tensor.is_floating_point():
-            log_alpha_tensor = log_alpha_tensor.float()
+            raise ValueError(f"Expected a real number, but got {log_alpha=}")
         self._log_alpha = torch.nn.Parameter(log_alpha_tensor)
         self._optim, lr_scheduler = optim.create_instances(self)
         if lr_scheduler is not None:
@@ -230,7 +241,7 @@ class SAC(
         critic2_optim: OptimizerFactory | None = None,
         tau: float = 0.005,
         gamma: float = 0.99,
-        alpha: float | Alpha = 0.2,
+        alpha: TRealScalar | Alpha = 0.2,
         n_step_return_horizon: int = 1,
         deterministic_eval: bool = True,
     ) -> None:

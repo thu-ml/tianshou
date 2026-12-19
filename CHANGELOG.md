@@ -141,7 +141,8 @@
   used to give integer masks such as 254 for terminal transitions or raise `TypeError`.
 * `SAC`, `DiscreteSAC`, `REDQ` and `CQL` accept integers and NumPy scalars as `alpha`, such as
   `0` or `np.float32(0.2)`, which used to raise `ValueError`. `AutoAlpha` accepts an integer
-  `log_alpha`, which used to raise `RuntimeError`. Floats and `Alpha` instances work as before.
+  `log_alpha`, which used to raise `RuntimeError`, and raises `ValueError` for a `bool` or
+  complex one, which it used to train from. Floats and `Alpha` instances work as before.
 * `SACPolicy` clips noisy actions to `[-1, 1]` before scaling them to the environment's
   bounds, avoiding an assertion in `map_action`. `action_scaling=False` leaves them unchanged.
 * `OUNoise` continues the process between calls when `size` is a list such as `[3]` and

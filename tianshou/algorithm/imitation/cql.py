@@ -11,7 +11,7 @@ from tianshou.algorithm.algorithm_base import (
     LaggedNetworkPolyakUpdateAlgorithmMixin,
     OfflineAlgorithm,
 )
-from tianshou.algorithm.modelfree.sac import Alpha, SACPolicy, SACTrainingStats
+from tianshou.algorithm.modelfree.sac import Alpha, SACPolicy, SACTrainingStats, TRealScalar
 from tianshou.algorithm.optim import OptimizerFactory
 from tianshou.data import Batch, ReplayBuffer, to_torch
 from tianshou.data.buffer.buffer_base import TBuffer
@@ -69,7 +69,7 @@ class CQL(OfflineAlgorithm[SACPolicy], LaggedNetworkPolyakUpdateAlgorithmMixin):
         cql_weight: float = 1.0,
         tau: float = 0.005,
         gamma: float = 0.99,
-        alpha: float | Alpha = 0.2,
+        alpha: TRealScalar | Alpha = 0.2,
         temperature: float = 1.0,
         with_lagrange: bool = True,
         lagrange_threshold: float = 10.0,
