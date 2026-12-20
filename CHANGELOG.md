@@ -56,6 +56,9 @@
   episode ended, and no longer change the hidden state returned by the policy.
 * `Collector` now reports the full episode length even if the replay buffer wraps or is cleared
   between on-policy updates.
+* `Collector` now passes the complete episode to hooks when it exactly fills a replay
+  subbuffer and wraps back to its starting slot. Previously, the empty slice caused
+  `EpisodeRolloutHookMCReturn` to raise an `IndexError`.
 * `AsyncCollector` no longer raises an `IndexError` on the first step of random collection or
   with a stateless policy such as `DiscreteQLearningPolicy` with an MLP. Policy and hidden-state
   fields can first appear on later steps, even when only one environment is ready. Action

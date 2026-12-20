@@ -1094,6 +1094,29 @@ def test_collector_episode_hook_with_wrapped_buffer() -> None:
     assert stats.lens_stat.mean == 8
 
 
+def test_mc_returns_when_episode_fills_subbuffer_after_wrap() -> None:
+    env = DummyVectorEnv([partial(MoveToRightEnv, size=3) for _ in range(2)])
+    buffer = VectorReplayBuffer(total_size=6, buffer_num=2)
+    collector = Collector[CollectStats](
+        MaxActionPolicy(),
+        env,
+        buffer,
+        on_episode_done_hook=EpisodeRolloutHookMCReturn(gamma=0.5),
+    )
+    # Each worker finishes one step before starting a full lap at slot 1.
+    collector.reset(gym_reset_kwargs={"options": {"state": 2}})
+    stats = collector.collect(n_episode=4)
+
+    np.testing.assert_array_equal(stats.lens, [1, 1, 3, 3])
+    for start in [0, 3]:
+        episode = buffer[np.array([start + 1, start + 2, start])]
+        np.testing.assert_array_equal(
+            episode.get(EpisodeRolloutHookMCReturn.MC_RETURN_TO_GO_KEY),
+            [0.25, 0.5, 1.0],
+        )
+    collector.close()
+
+
 class HiddenStateCounterPolicy(Policy):
     """Moves right and returns ``first_state`` first, then the incoming hidden state plus one."""
 
