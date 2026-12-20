@@ -222,7 +222,7 @@ In the following, let us consider an example application using the _CartPole_ gy
 We shall apply the deep Q-network (DQN) learning algorithm using both APIs.
 
 Both examples show the trained agent in a window, which requires the extra `classic_control`.
-In a clone of the repository, install it with
+In a Python 3.11 environment, run this from the repository root.
 
 ```bash
 poetry install --extras classic_control

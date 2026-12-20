@@ -62,7 +62,7 @@ Use the procedural API when:
 Let's compare both APIs by implementing the same DQN learning task on the CartPole environment.
 
 Both examples show the trained agent in a window, which requires the extra `classic_control`.
-In a clone of the repository, install it with
+In a Python 3.11 environment, run this from the repository root.
 
 ```bash
 poetry install --extras classic_control
