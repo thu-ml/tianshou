@@ -114,17 +114,19 @@ def test_restore_best_policy_and_checkpoints(
     assert world.trainer is not None
     run_directory = Path(world.persist_directory)
     world.trainer.reset()
-    snapshots = {run_directory: _snapshot(world)}
-    for epoch in (1, 2):
+    snapshots = [_snapshot(world)]
+    for _ in range(2):
         world.trainer.execute_epoch()
-        # bring the checkpoint into the form that can be restored
-        checkpoint = run_directory / f"{mode.value}_epoch_{epoch}"
-        restore_directory = tmp_path / checkpoint.name
-        shutil.copytree(checkpoint, restore_directory)
-        shutil.copy(f"{checkpoint}.pt", restore_directory / mode.get_filename())
-        snapshots[restore_directory] = _snapshot(world)
+        snapshots.append(_snapshot(world))
 
-    for restore_directory, snapshot in snapshots.items():
+    for epoch, snapshot in enumerate(snapshots):
+        restore_directory = run_directory
+        if epoch > 0:
+            # bring the checkpoint into the form that can be restored
+            checkpoint = run_directory / f"{mode.value}_epoch_{epoch}"
+            restore_directory = tmp_path / checkpoint.name
+            shutil.copytree(checkpoint, restore_directory)
+            shutil.copy(f"{checkpoint}.pt", restore_directory / mode.get_filename())
         experiment = Experiment.from_directory(str(run_directory))
         experiment.config.persistence_enabled = False
         experiment.config.policy_restore_directory = str(restore_directory)

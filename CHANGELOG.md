@@ -50,12 +50,16 @@
   world = experiment.create_experiment_world()
   ```
 
+  When collecting with `world.test_collector` directly, pass `reset_before_collect=True` to the first
+  call, as its first observation was normalized before the statistics were restored.
+
   The trainer's counters start over. Keep the local directories `policy_epoch_<n>/` when using
   W&B: the uploaded artifacts only contain the policy file.
 * `Persistence.persist_checkpoint` is called when a checkpoint is saved. By default, it calls
   `persist`, as before. If your own `Persistence` writes to a fixed filename, override the new
-  method to write next to the given checkpoint path, or checkpoints will replace the best policy's
-  data. This now also concerns off-policy experiments with a `save_interval`. Subclasses of
+  method to write into the directory named after the checkpoint, e.g.
+  `policy_epoch_1/action_map.json`, or checkpoints will replace the best policy's data. This now also
+  concerns off-policy experiments with a `save_interval`. Subclasses of
   `MujocoEnvObsRmsPersistence` and `PersistenceGroup` that override `persist` must override it too.
 * `PrioritizedReplayBuffer` and `PrioritizedVectorReplayBuffer` now respect `sample_avail=True`
   when stacking frames. Only transitions with a complete stack determine sampling
