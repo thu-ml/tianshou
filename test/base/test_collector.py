@@ -1116,20 +1116,17 @@ def test_mc_returns_when_episode_fills_subbuffer_after_wrap() -> None:
     collector.close()
 
 
-def test_cached_episode_overwritten_in_same_add() -> None:
+def test_cached_episode_recovery_only_for_intact_laps() -> None:
     episodes: list[list[float]] = []
-
-    def record(episode_batch: EpisodeBatchProtocol) -> None:
-        episodes.append(episode_batch.rew.tolist())
-
-    env = DummyVectorEnv([partial(MoveToRightEnv, size=n) for n in (3, 1)])
-    buffer = CachedReplayBuffer(ReplayBuffer(3), 2, 3)
-    collector = Collector[CollectStats](MaxActionPolicy(), env, buffer, on_episode_done_hook=record)
-    collector.reset()
-    collector.collect(n_episode=4)
-
-    # Worker 1 overwrote the first slot of worker 0's full lap before the hooks ran.
-    assert episodes == [[1.0], [1.0], [], [1.0]]
+    collector = Collector[CollectStats](
+        MaxActionPolicy(),
+        DummyVectorEnv([partial(MoveToRightEnv, size=n) for n in (3, 2)]),
+        CachedReplayBuffer(ReplayBuffer(3), 2, 3),
+        on_episode_done_hook=lambda episode_batch: episodes.append(episode_batch.rew.tolist()),
+    )
+    collector.collect(n_episode=5, reset_before_collect=True)
+    # Worker 0's first lap survives. Worker 1 overwrites part of its second lap.
+    assert episodes == [[0, 1], [0, 0, 1], [0, 1], [], [0, 1]]
     collector.close()
 
 
