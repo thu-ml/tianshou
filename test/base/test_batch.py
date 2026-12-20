@@ -373,6 +373,42 @@ def test_stack_preserves_large_integer_ids() -> None:
     assert copy.copy(batch[:0]).id.shape == (0,)
 
 
+def test_add_batches_by_key() -> None:
+    first = Batch(a=[1.0], b=[10.0], c={"x": [1.0], "y": [2.0]}, info={})
+    second = Batch(b=[100.0], a=[1000.0], c={"y": [20.0], "x": [10.0]}, info={"id": [7]})
+    expected = Batch(a=[1001.0], b=[110.0], c={"x": [11.0], "y": [22.0]}, info={}).to_dict()
+    assert not DeepDiff((first + second).to_dict(), expected)
+
+    view = first[:]
+    view += second
+    assert not DeepDiff(view.to_dict(), expected)
+    assert not DeepDiff(first.to_dict(), expected)
+
+
+@pytest.mark.parametrize("fields", [{}, {"other": {"x": [5]}}, {"info": {"y": [5]}}])
+def test_add_rejects_different_keys(fields: dict) -> None:
+    rows = Batch(rew=[1, 2], info={"x": [3, 4]})
+    bad = Batch(rew=[10], **fields)
+    with pytest.raises(ValueError, match="different keys"):
+        rows[:1] + bad
+    with pytest.raises(ValueError, match="different keys"):
+        rows[:1] += bad
+    assert rows.rew.tolist() == [1, 2]
+    rows[:1] += Batch(rew=[10], info={"x": [5]})
+    assert rows.rew.tolist() == [11, 2]
+    assert rows.info.x.tolist() == [8, 4]
+
+
+def test_iadd_uses_nested_override_result() -> None:
+    class Accumulator(Batch):
+        def __iadd__(self, rhs: Any) -> "Accumulator":  # type: ignore[misc]
+            return Accumulator(total=self.total + rhs.delta.sum())
+
+    left = Batch(stats=Accumulator(total=[10]))
+    left += Batch(stats={"delta": [1, 2]})
+    assert left.stats.total.tolist() == [13]
+
+
 def test_stack_in_place_includes_empty_rows() -> None:
     batch = Batch(x=1)
     batch.stack_([{}])
