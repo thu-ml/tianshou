@@ -328,11 +328,7 @@ class Experiment(ToStringMixin):
             log.info(f"Created {envs}")
 
             # initialize persistence
-            additional_persistence = (
-                PersistenceGroup(*envs.persistence, enabled=use_persistence)
-                if envs.persistence
-                else None
-            )
+            additional_persistence = PersistenceGroup(*envs.persistence, enabled=use_persistence)
             policy_persistence = PolicyPersistence(
                 additional_persistence,
                 enabled=use_persistence,

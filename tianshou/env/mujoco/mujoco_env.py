@@ -1,5 +1,6 @@
 import logging
 import pickle
+from pathlib import Path
 
 from gymnasium import Env
 
@@ -46,16 +47,29 @@ def make_mujoco_env(
 
 
 class MujocoEnvObsRmsPersistence(Persistence):
+    """Persists the observation statistics of the training environments.
+
+    The statistics of the best policy are stored in `env_obs_rms.pkl`, and those of a checkpoint in a
+    directory named after the checkpoint, e.g. `policy_epoch_1/env_obs_rms.pkl` for `policy_epoch_1.pt`.
+    """
+
     FILENAME = "env_obs_rms.pkl"
+
+    def _save_obs_rms(self, world: World, path: str | Path) -> None:
+        obs_rms = world.envs.training_envs.get_obs_rms()
+        log.info(f"Saving environment obs_rms value to {path}")
+        with open(path, "wb") as f:
+            pickle.dump(obs_rms, f)
 
     def persist(self, event: PersistEvent, world: World) -> None:
         if event != PersistEvent.PERSIST_POLICY:
             return  # type: ignore[unreachable]  # since PersistEvent has only one member, mypy infers that line is unreachable
-        obs_rms = world.envs.training_envs.get_obs_rms()
-        path = world.persist_path(self.FILENAME)
-        log.info(f"Saving environment obs_rms value to {path}")
-        with open(path, "wb") as f:
-            pickle.dump(obs_rms, f)
+        self._save_obs_rms(world, world.persist_path(self.FILENAME))
+
+    def persist_checkpoint(self, world: World, checkpoint_path: str) -> None:
+        directory = Path(checkpoint_path).with_suffix("")
+        directory.mkdir(exist_ok=True)
+        self._save_obs_rms(world, directory / self.FILENAME)
 
     def restore(self, event: RestoreEvent, world: World) -> None:
         if event != RestoreEvent.RESTORE_POLICY:

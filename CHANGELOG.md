@@ -36,8 +36,27 @@
 * High-level off-policy experiments now save checkpoints when the logger has a
   `save_interval`, e.g. `LoggerFactoryDefault(save_interval=1)`. It was silently ignored.
 * Checkpoints of high-level experiments no longer overwrite the observation statistics of the
-  best policy in `env_obs_rms.pkl`. The statistics of the checkpoint `policy_epoch_<n>.pt`
-  are stored in `policy_epoch_<n>/env_obs_rms.pkl`.
+  best policy in `env_obs_rms.pkl`. The statistics of `policy_epoch_<n>.pt` are stored in
+  `policy_epoch_<n>/env_obs_rms.pkl`.
+
+  To restore a checkpoint, copy `policy_epoch_<n>.pt` to a new directory as `policy.pt`, along with
+  the files in `policy_epoch_<n>/` (if any). With `PolicyPersistence.Mode.POLICY_STATE_DICT`, the
+  names start with `policy_state_dict` instead of `policy`. Then load the experiment:
+
+  ```python
+  experiment = Experiment.from_directory(run_directory)
+  experiment.config.persistence_enabled = False
+  experiment.config.policy_restore_directory = new_directory
+  world = experiment.create_experiment_world()
+  ```
+
+  The trainer's counters start over. Keep the local directories `policy_epoch_<n>/` when using
+  W&B: the uploaded artifacts only contain the policy file.
+* `Persistence.persist_checkpoint` is called when a checkpoint is saved. By default, it calls
+  `persist`, as before. If your own `Persistence` writes to a fixed filename, override the new
+  method to write next to the given checkpoint path, or checkpoints will replace the best policy's
+  data. This now also concerns off-policy experiments with a `save_interval`. Subclasses of
+  `MujocoEnvObsRmsPersistence` and `PersistenceGroup` that override `persist` must override it too.
 * `PrioritizedReplayBuffer` and `PrioritizedVectorReplayBuffer` now respect `sample_avail=True`
   when stacking frames. Only transitions with a complete stack determine sampling
   probabilities and importance weights, even after circular overwrites. Requesting a

@@ -27,7 +27,7 @@ class BaseLogger(ABC):
     :param test_interval: the interval size (in env steps) after which log_test_data() will be called.
     :param update_interval: the interval size (in env steps) after which log_update_data() will be called.
     :param info_interval: the interval size (in env steps) after which the method log_info() will be called.
-    :param save_interval: the interval size (in env steps) after which the checkpoint and end
+    :param save_interval: the interval size (in epochs) after which the checkpoint and end
         of epoch related logs will be saved.
     """
 

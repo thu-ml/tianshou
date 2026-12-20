@@ -1,8 +1,6 @@
 import logging
-import os
 from abc import ABC, abstractmethod
 from collections.abc import Callable
-from dataclasses import replace
 from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -36,6 +34,19 @@ class Persistence(ABC):
     def persist(self, event: PersistEvent, world: World) -> None:
         pass
 
+    def persist_checkpoint(self, world: World, checkpoint_path: str) -> None:
+        """Called after the policy was saved as a checkpoint, i.e. at the end of an epoch and
+        independently of whether it is the best policy.
+
+        By default, this calls :meth:`persist`. A handler whose `persist` writes to a fixed filename
+        must override this method and write elsewhere, as it will otherwise replace
+        the data that belongs to the best policy.
+
+        :param world: the world
+        :param checkpoint_path: the path of the file in which the policy was saved
+        """
+        self.persist(PersistEvent.PERSIST_POLICY, world)
+
     @abstractmethod
     def restore(self, event: RestoreEvent, world: World) -> None:
         pass
@@ -53,6 +64,12 @@ class PersistenceGroup(Persistence):
             return
         for item in self.items:
             item.persist(event, world)
+
+    def persist_checkpoint(self, world: World, checkpoint_path: str) -> None:
+        if not self.enabled:
+            return
+        for item in self.items:
+            item.persist_checkpoint(world, checkpoint_path)
 
     def restore(self, event: RestoreEvent, world: World) -> None:
         for item in self.items:
@@ -95,10 +112,7 @@ class PolicyPersistence:
         self.enabled = enabled
         self.mode = mode
 
-    def persist(self, policy: torch.nn.Module, world: World) -> None:
-        if not self.enabled:
-            return
-        path = world.persist_path(self.mode.get_filename())
+    def _save_policy(self, policy: torch.nn.Module, path: str) -> None:
         match self.mode:
             case self.Mode.POLICY_STATE_DICT:
                 log.info(f"Saving policy state dictionary in {path}")
@@ -108,6 +122,11 @@ class PolicyPersistence:
                 torch.save(policy, path)
             case _:
                 raise NotImplementedError
+
+    def persist(self, policy: torch.nn.Module, world: World) -> None:
+        if not self.enabled:
+            return
+        self._save_policy(policy, world.persist_path(self.mode.get_filename()))
         if self.additional_persistence is not None:
             self.additional_persistence.persist(PersistEvent.PERSIST_POLICY, world)
 
@@ -149,22 +168,9 @@ class PolicyPersistence:
             path = Path(self.mode.get_filename())
             path_with_epoch = path.with_stem(f"{path.stem}_epoch_{epoch}")
             path = world.persist_path(path_with_epoch.name)
-            match self.mode:
-                case self.Mode.POLICY_STATE_DICT:
-                    log.info(f"Saving policy state dictionary in {path}")
-                    torch.save(world.algorithm.state_dict(), path)
-                case self.Mode.POLICY:
-                    log.info(f"Saving policy object in {path}")
-                    torch.save(world.algorithm, path)
-                case _:
-                    raise NotImplementedError
+            self._save_policy(world.algorithm, path)
             if self.additional_persistence is not None:
-                # use a separate directory, since the files in the main one belong to the best policy
-                checkpoint_dir = world.persist_path(path_with_epoch.stem)
-                os.makedirs(checkpoint_dir, exist_ok=True)
-                self.additional_persistence.persist(
-                    PersistEvent.PERSIST_POLICY, replace(world, persist_directory=checkpoint_dir)
-                )
+                self.additional_persistence.persist_checkpoint(world, path)
             return path
 
         return save_checkpoint_fn
