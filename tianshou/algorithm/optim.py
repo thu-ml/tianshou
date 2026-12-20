@@ -22,7 +22,14 @@ class LRSchedulerFactory(ToStringMixin, ABC):
 class LRSchedulerFactoryLinear(LRSchedulerFactory):
     """
     Factory for a learning rate scheduler where the learning rate linearly decays towards
-    zero for the given trainer parameters.
+    zero for the given trainer parameters. It reaches zero after
+    `ceil(epoch_num_steps / collection_step_num_env_steps) * max_epochs` scheduler steps and
+    stays there. The scheduler is stepped once per update, and off-policy trainers update once
+    per gradient step.
+
+    The count is not adjusted to the number of updates the trainer actually performs. If the
+    trainer performs more, the rate is zero for the rest of training and the weights stop
+    changing while training continues. If it performs fewer, the rate does not reach zero.
     """
 
     def __init__(self, max_epochs: int, epoch_num_steps: int, collection_step_num_env_steps: int):
@@ -41,7 +48,7 @@ class LRSchedulerFactoryLinear(LRSchedulerFactory):
             )
 
         def compute(self, epoch: int) -> float:
-            return 1.0 - epoch / self.max_update_num
+            return max(0.0, 1.0 - epoch / self.max_update_num)
 
 
 class OptimizerFactory(ABC, ToStringMixin):

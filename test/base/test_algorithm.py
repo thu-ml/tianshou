@@ -64,6 +64,19 @@ def create_replay_buffer() -> ReplayBuffer:
     return buffer
 
 
+def test_linear_lr_scheduler_stays_at_zero_after_the_last_update() -> None:
+    optim = AdamOptimizerFactory(lr=4e-4).with_lr_scheduler_factory(
+        LRSchedulerFactoryLinear(max_epochs=2, epoch_num_steps=3, collection_step_num_env_steps=2)
+    )
+    dqn = make_dqn(optim)
+    buffer = create_replay_buffer()
+    group = dqn.lr_schedulers[0].optimizer.param_groups[0]
+    with policy_within_training_step(dqn.policy):
+        for expected in (4e-4, 3e-4, 2e-4, 1e-4, 0, 0, 0):
+            assert group["lr"] == pytest.approx(expected)
+            dqn.update(buffer, sample_size=0)
+
+
 class ScheduledOnPolicyWrapper(OnPolicyWrapperAlgorithm):
     def __init__(self, wrapped_algorithm: OnPolicyAlgorithm) -> None:
         super().__init__(wrapped_algorithm)

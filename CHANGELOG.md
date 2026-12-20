@@ -149,6 +149,12 @@
 * Adding two `Batch` objects with `+` or `+=` now matches fields by name at each level.
   Different key orders used to silently mix up values. Unmatched names raise `ValueError`.
   At a matching key, `Batch()` on the left stays empty. Adding a number is unchanged.
+* `LRSchedulerFactoryLinear` now keeps the learning rate at zero once the scheduler has been
+  stepped more often than its parameters imply. Off-policy trainers step it once per gradient
+  step, so with more than one gradient step per collection step the rate used to turn negative
+  and make the optimizer ascend the loss. If you're resuming the same linear schedule from an
+  older checkpoint, check its optimizer's parameter groups after loading. Set any negative
+  learning rate to zero before the first update.
 
 ## Documentation
 
