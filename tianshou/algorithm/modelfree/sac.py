@@ -201,6 +201,8 @@ class AutoAlpha(torch.nn.Module, Alpha):
         # NumPy floats keep their precision, other real numbers get torch's default dtype
         if _is_real_scalar(log_alpha) and not isinstance(log_alpha, np.floating):
             log_alpha = float(log_alpha)
+        elif isinstance(log_alpha, np.longdouble):
+            log_alpha = np.float64(log_alpha)  # PyTorch cannot infer NumPy's longdouble dtype.
         log_alpha_tensor = torch.tensor(log_alpha)
         if not log_alpha_tensor.is_floating_point():
             raise ValueError(f"Expected a real number, but got {log_alpha=}")
