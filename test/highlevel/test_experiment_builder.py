@@ -160,9 +160,11 @@ def test_experiment_module_does_not_require_eval_extra() -> None:
 def test_missing_eval_extra_is_reported_before_training(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setitem(sys.modules, "rliable", None)
     monkeypatch.delitem(sys.modules, "tianshou.evaluation.rliable_evaluation", raising=False)
-    monkeypatch.setattr(
-        ExperimentCollection, "run", lambda *_: pytest.fail("Experiments should not have been run")
-    )
+
+    def fail_if_run(*_: object) -> None:
+        pytest.fail("Experiments should not have been run")
+
+    monkeypatch.setattr(ExperimentCollection, "run", fail_if_run)
     builder = DQNExperimentBuilder(
         experiment_config=ExperimentConfig(persistence_enabled=False),
         env_factory=DiscreteTestEnvFactory(),
