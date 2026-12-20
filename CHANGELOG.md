@@ -33,6 +33,11 @@
 * `ExperimentBuilder.with_score_function` lets on-policy and off-policy experiments
   select the best model and stop training using a custom score. Each experiment
   keeps the callbacks configured when it was built.
+* High-level off-policy experiments now save checkpoints when the logger has a
+  `save_interval`, e.g. `LoggerFactoryDefault(save_interval=1)`. It was silently ignored.
+* Checkpoints of high-level experiments no longer overwrite the observation statistics of the
+  best policy in `env_obs_rms.pkl`. The statistics of the checkpoint `policy_epoch_<n>.pt`
+  are stored in `policy_epoch_<n>/env_obs_rms.pkl`.
 * `PrioritizedReplayBuffer` and `PrioritizedVectorReplayBuffer` now respect `sample_avail=True`
   when stacking frames. Only transitions with a complete stack determine sampling
   probabilities and importance weights, even after circular overwrites. Requesting a

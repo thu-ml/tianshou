@@ -1,6 +1,8 @@
 import logging
+import os
 from abc import ABC, abstractmethod
 from collections.abc import Callable
+from dataclasses import replace
 from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -157,7 +159,12 @@ class PolicyPersistence:
                 case _:
                     raise NotImplementedError
             if self.additional_persistence is not None:
-                self.additional_persistence.persist(PersistEvent.PERSIST_POLICY, world)
+                # use a separate directory, since the files in the main one belong to the best policy
+                checkpoint_dir = world.persist_path(path_with_epoch.stem)
+                os.makedirs(checkpoint_dir, exist_ok=True)
+                self.additional_persistence.persist(
+                    PersistEvent.PERSIST_POLICY, replace(world, persist_directory=checkpoint_dir)
+                )
             return path
 
         return save_checkpoint_fn

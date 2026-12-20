@@ -289,6 +289,7 @@ class OffPolicyAlgorithmFactory(AlgorithmFactory[OffPolicyTrainingConfig], ABC):
                 test_step_num_episodes=training_config.test_step_num_episodes,
                 batch_size=training_config.batch_size,
                 save_best_fn=policy_persistence.get_save_best_fn(world),
+                save_checkpoint_fn=policy_persistence.get_save_checkpoint_fn(world),
                 logger=world.logger,
                 update_step_num_gradient_steps_per_sample=training_config.update_step_num_gradient_steps_per_sample,
                 test_in_training=training_config.test_in_training,
