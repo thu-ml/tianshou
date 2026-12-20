@@ -220,7 +220,7 @@ def process_shard(url: str, fname: str, ofname: str, maxsize: int = 500000) -> N
             print(f"...{i}", end="", flush=True)
     print("\nDataset size:", i)
     # Following D4RL dataset naming conventions
-    with h5py.File(ofname, "w") as f:
+    with h5py.File(ofname, "x") as f:
         f.create_dataset("observations", data=obs, compression="gzip")
         f.create_dataset("actions", data=act, compression="gzip")
         f.create_dataset("rewards", data=rew, compression="gzip")
@@ -240,16 +240,14 @@ def process_dataset(
     url = f"{URL_PREFIX}/{fn}"
     filepath = f"{download_path}/{fn}"
     ofname = f"{dst_path}/{fn}.hdf5"
+    if os.path.exists(ofname):
+        raise OSError(f"Found existing dataset at {ofname}. Will not overwrite.")
     process_shard(url, filepath, ofname)
 
 
 def main(args: Namespace) -> None:
     if args.task not in ALL_GAMES:
         raise KeyError(f"`{args.task}` is not in the list of games.")
-    fn = _filename(args.run_id, args.shard_id, total_num_shards=args.total_num_shards)
-    dataset_path = os.path.join(args.dataset_dir, args.task, f"{fn}.hdf5")
-    if os.path.exists(dataset_path):
-        raise OSError(f"Found existing dataset at {dataset_path}. Will not overwrite.")
     args.cache_dir = os.environ.get("RLU_CACHE_DIR", args.cache_dir)
     args.dataset_dir = os.environ.get("RLU_DATASET_DIR", args.dataset_dir)
     cache_path = os.path.join(args.cache_dir, args.task)

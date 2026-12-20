@@ -141,7 +141,8 @@ The BCQ example needs the Atari dependencies and imports `d4rl` through `example
 This example downloads shard 1 of Breakout run 1 (shards start at 0). By default, the converter caches the raw shard
 at `~/.rl_unplugged/cache/Breakout/run_1-00001-of-00100` and writes the converted HDF5 file to
 `~/.rl_unplugged/datasets/Breakout/run_1-00001-of-00100.hdf5`. Use `--cache_dir` and `--dataset_dir` to change
-these directories.
+these directories. If set, `RLU_CACHE_DIR` and `RLU_DATASET_DIR` override the respective flags.
+If you change the output directory, update `--load_buffer_name` in the BCQ command below to match.
 
 ```bash
 python3 -m examples.offline.convert_rl_unplugged_atari --task Breakout --run_id 1 --shard_id 1
