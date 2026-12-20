@@ -61,6 +61,20 @@ Use the procedural API when:
 
 Let's compare both APIs by implementing the same DQN learning task on the CartPole environment.
 
+Both examples show the trained agent in a window, which requires the extra `classic_control`.
+In a clone of the repository, install it with
+
+```bash
+poetry install --extras classic_control
+```
+
+With the latest release from PyPI, use the following command. Version 2.1.0 also needs the extra
+`eval` in order to import the high-level API.
+
+```bash
+pip install "tianshou[classic_control,eval]==2.1.0"
+```
+
 ### High-Level API Example
 
 ```python
