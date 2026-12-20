@@ -78,6 +78,8 @@
   fields. Update handlers that caught `AttributeError` or `AssertionError` for these errors.
   Pass both `terminated` and `truncated`. The buffer derives `done` from them
   ([#1219](https://github.com/thu-ml/tianshou/issues/1219)).
+* `ReplayBuffer.add` now raises `ValueError` for invalid `buffer_ids` such as `[1]` or `[0, 0]`.
+  These calls used to write to buffer 0. `None` (the default) and `[0]` still work.
 * `PSRL` keeps the reward prior for state-action pairs without observed rewards, and the
   posterior mean of the other pairs depends only on their observed rewards, as its
   docstring says. Before, untried pairs' reward standard deviation dropped from 1 to
