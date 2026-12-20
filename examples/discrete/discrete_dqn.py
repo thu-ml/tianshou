@@ -92,6 +92,7 @@ def main() -> None:
 
     # watch performance
     collector = ts.data.Collector[CollectStats](algorithm, env, exploration_noise=True)
+    collector.reset()
     collector.collect(n_episode=100, render=1 / 35)
 
 

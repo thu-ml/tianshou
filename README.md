@@ -125,6 +125,7 @@ Available extras are:
 - `vizdoom` (for ViZDoom environments)
 - `envpool` (for [envpool](https://github.com/sail-sg/envpool/) integration)
 - `argparse` (in order to be able to run the high level API examples)
+- `eval` (for running multiple experiments in parallel with joblib and evaluating them with rliable)
 
 [^1]:
     `mujoco-py` is a legacy package and is not recommended for new projects.
@@ -247,8 +248,6 @@ experiment = (
         EnvFactoryRegistered(
             task="CartPole-v1",
             venv_type=VectorEnvType.DUMMY,
-            training_seed=0,
-            test_seed=10,
         ),
         ExperimentConfig(
             persistence_enabled=False,
@@ -336,6 +335,8 @@ First, import the relevant packages:
 ```python
 import gymnasium as gym
 import tianshou as ts
+import torch
+from tianshou.algorithm import DQN
 from tianshou.algorithm.modelfree.dqn import DiscreteQLearningPolicy
 from tianshou.algorithm.optim import AdamOptimizerFactory
 from tianshou.data import CollectStats
@@ -451,6 +452,7 @@ Now let's watch the agent with 35 FPS:
 
 ```python
 collector = ts.data.Collector(policy, env, exploration_noise=True)
+collector.reset()
 collector.collect(n_episode=1, render=1 / 35)
 ```
 

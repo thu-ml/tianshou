@@ -77,8 +77,6 @@ experiment = (
         EnvFactoryRegistered(
             task="CartPole-v1",
             venv_type=VectorEnvType.DUMMY,
-            training_seed=0,
-            test_seed=10,
         ),
         # Experiment settings
         ExperimentConfig(
@@ -227,6 +225,7 @@ print(f"Finished training in {result.timing.total_time} seconds")
 
 # Watch the trained agent
 collector = ts.data.Collector[CollectStats](algorithm, env, exploration_noise=True)
+collector.reset()
 collector.collect(n_episode=100, render=1 / 35)
 ```
 

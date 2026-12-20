@@ -8,8 +8,6 @@ from dataclasses import asdict, dataclass
 from enum import Enum
 from typing import TYPE_CHECKING, Literal
 
-from joblib import Parallel, delayed
-
 from tianshou.data import InfoStats
 
 if TYPE_CHECKING:
@@ -134,6 +132,9 @@ class JoblibExpLauncher(ExpLauncher):
             self.joblib_cfg.backend = "loky"
 
     def _launch(self, experiments: Sequence["Experiment"]) -> list[InfoStats | None]:
+        # joblib is an optional dependency (extra `eval`)
+        from joblib import Parallel, delayed
+
         results = Parallel(**asdict(self.joblib_cfg))(
             delayed(self._safe_execute)(exp) for exp in experiments
         )
