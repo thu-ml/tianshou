@@ -48,7 +48,7 @@ def main(
     hidden_size: int = 512,
     num_training_envs: int = 10,
     num_test_envs: int = 10,
-    return_scaling: int = False,
+    return_scaling: int = 0,
     persistence_base_dir: str = "log",
     render: float = 0.0,
     device: str | None = None,

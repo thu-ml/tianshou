@@ -54,7 +54,7 @@ def main(
     vf_coef: float = 0.25,
     ent_coef: float = 0.01,
     gae_lambda: float = 0.95,
-    lr_decay: int = True,
+    lr_decay: int = 1,
     max_grad_norm: float = 0.5,
     eps_clip: float = 0.1,
     dual_clip: float | None = None,
