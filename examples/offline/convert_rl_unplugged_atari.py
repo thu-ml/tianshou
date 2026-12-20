@@ -220,6 +220,8 @@ def process_shard(url: str, fname: str, ofname: str, maxsize: int = 500000) -> N
         if i % 1000 == 0:
             print(f"...{i}", end="", flush=True)
     print("\nDataset size:", i)
+    if i == 0 and maxsize > 0:
+        raise ValueError(f"No transitions in {fname}. Move the cached shard aside and retry.")
     # Following D4RL dataset naming conventions
     with h5py.File(ofname, "x") as f:
         f.create_dataset("observations", data=obs, compression="gzip")
