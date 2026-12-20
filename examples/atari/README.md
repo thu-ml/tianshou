@@ -35,7 +35,7 @@ One epoch here is equal to 100,000 env step, 100 epochs stand for 10M.
 |-----------------------------|-------------|---------------------------------------|---------------------------------------------------------------------------------|---------------------|
 | PongNoFrameskip-v4          | 20          | ![](results/dqn/Pong_rew.png)         | `python3 atari_dqn.py --task "PongNoFrameskip-v4" --batch_size 64`              | ~30 min (~15 epoch) |
 | BreakoutNoFrameskip-v4      | 316         | ![](results/dqn/Breakout_rew.png)     | `python3 atari_dqn.py --task "BreakoutNoFrameskip-v4" --num_test_envs 100`      | 3~4h (100 epoch)    |
-| EnduroNoFrameskip-v4        | 670         | ![](results/dqn/Enduro_rew.png)       | `python3 atari_dqn.py --task "EnduroNoFrameskip-v4 " --num_test_envs 100`       | 3~4h (100 epoch)    |
+| EnduroNoFrameskip-v4        | 670         | ![](results/dqn/Enduro_rew.png)       | `python3 atari_dqn.py --task "EnduroNoFrameskip-v4" --num_test_envs 100`        | 3~4h (100 epoch)    |
 | QbertNoFrameskip-v4         | 7307        | ![](results/dqn/Qbert_rew.png)        | `python3 atari_dqn.py --task "QbertNoFrameskip-v4" --num_test_envs 100`         | 3~4h (100 epoch)    |
 | MsPacmanNoFrameskip-v4      | 2107        | ![](results/dqn/MsPacman_rew.png)     | `python3 atari_dqn.py --task "MsPacmanNoFrameskip-v4" --num_test_envs 100`      | 3~4h (100 epoch)    |
 | SeaquestNoFrameskip-v4      | 2088        | ![](results/dqn/Seaquest_rew.png)     | `python3 atari_dqn.py --task "SeaquestNoFrameskip-v4" --num_test_envs 100`      | 3~4h (100 epoch)    |
@@ -55,8 +55,8 @@ One epoch here is equal to 100,000 env step, 100 epochs stand for 10M.
 | task                        | best reward | reward curve                          | parameters                                                         |
 |-----------------------------|-------------|---------------------------------------|--------------------------------------------------------------------|
 | PongNoFrameskip-v4          | 20          | ![](results/c51/Pong_rew.png)         | `python3 atari_c51.py --task "PongNoFrameskip-v4" --batch_size 64` |
-| BreakoutNoFrameskip-v4      | 536.6       | ![](results/c51/Breakout_rew.png)     | `python3 atari_c51.py --task "BreakoutNoFrameskip-v4" --n-step 1`  |
-| EnduroNoFrameskip-v4        | 1032        | ![](results/c51/Enduro_rew.png)       | `python3 atari_c51.py --task "EnduroNoFrameskip-v4 " `             |
+| BreakoutNoFrameskip-v4      | 536.6       | ![](results/c51/Breakout_rew.png)     | `python3 atari_c51.py --task "BreakoutNoFrameskip-v4" --n_step 1`  |
+| EnduroNoFrameskip-v4        | 1032        | ![](results/c51/Enduro_rew.png)       | `python3 atari_c51.py --task "EnduroNoFrameskip-v4"`               |
 | QbertNoFrameskip-v4         | 16245       | ![](results/c51/Qbert_rew.png)        | `python3 atari_c51.py --task "QbertNoFrameskip-v4"`                |
 | MsPacmanNoFrameskip-v4      | 3133        | ![](results/c51/MsPacman_rew.png)     | `python3 atari_c51.py --task "MsPacmanNoFrameskip-v4"`             |
 | SeaquestNoFrameskip-v4      | 6226        | ![](results/c51/Seaquest_rew.png)     | `python3 atari_c51.py --task "SeaquestNoFrameskip-v4"`             |
@@ -71,7 +71,7 @@ One epoch here is equal to 100,000 env step, 100 epochs stand for 10M.
 | task                        | best reward | reward curve                            | parameters                                                           |
 |-----------------------------|-------------|-----------------------------------------|----------------------------------------------------------------------|
 | PongNoFrameskip-v4          | 20          | ![](results/qrdqn/Pong_rew.png)         | `python3 atari_qrdqn.py --task "PongNoFrameskip-v4" --batch_size 64` |
-| BreakoutNoFrameskip-v4      | 409.2       | ![](results/qrdqn/Breakout_rew.png)     | `python3 atari_qrdqn.py --task "BreakoutNoFrameskip-v4" --n-step 1`  |
+| BreakoutNoFrameskip-v4      | 409.2       | ![](results/qrdqn/Breakout_rew.png)     | `python3 atari_qrdqn.py --task "BreakoutNoFrameskip-v4" --n_step 1`  |
 | EnduroNoFrameskip-v4        | 1055.9      | ![](results/qrdqn/Enduro_rew.png)       | `python3 atari_qrdqn.py --task "EnduroNoFrameskip-v4"`               |
 | QbertNoFrameskip-v4         | 14990       | ![](results/qrdqn/Qbert_rew.png)        | `python3 atari_qrdqn.py --task "QbertNoFrameskip-v4"`                |
 | MsPacmanNoFrameskip-v4      | 2886        | ![](results/qrdqn/MsPacman_rew.png)     | `python3 atari_qrdqn.py --task "MsPacmanNoFrameskip-v4"`             |
@@ -85,7 +85,7 @@ One epoch here is equal to 100,000 env step, 100 epochs stand for 10M.
 | task                        | best reward | reward curve                           | parameters                                                         |
 |-----------------------------|-------------|----------------------------------------|--------------------------------------------------------------------|
 | PongNoFrameskip-v4          | 20.3        | ![](results/iqn/Pong_rew.png)          | `python3 atari_iqn.py --task "PongNoFrameskip-v4" --batch_size 64` |
-| BreakoutNoFrameskip-v4      | 496.7       | ![](results/iqn/Breakout_rew.png)      | `python3 atari_iqn.py --task "BreakoutNoFrameskip-v4" --n-step 1`  |
+| BreakoutNoFrameskip-v4      | 496.7       | ![](results/iqn/Breakout_rew.png)      | `python3 atari_iqn.py --task "BreakoutNoFrameskip-v4" --n_step 1`  |
 | EnduroNoFrameskip-v4        | 1545        | ![](results/iqn/Enduro_rew.png)        | `python3 atari_iqn.py --task "EnduroNoFrameskip-v4"`               |
 | QbertNoFrameskip-v4         | 15342.5     | ![](results/iqn/Qbert_rew.png)         | `python3 atari_iqn.py --task "QbertNoFrameskip-v4"`                |
 | MsPacmanNoFrameskip-v4      | 2915        | ![](results/iqn/MsPacman_rew.png)      | `python3 atari_iqn.py --task "MsPacmanNoFrameskip-v4"`             |
@@ -99,7 +99,7 @@ One epoch here is equal to 100,000 env step, 100 epochs stand for 10M.
 | task                        | best reward | reward curve                           | parameters                                                         |
 |-----------------------------|-------------|----------------------------------------|--------------------------------------------------------------------|
 | PongNoFrameskip-v4          | 20.7        | ![](results/fqf/Pong_rew.png)          | `python3 atari_fqf.py --task "PongNoFrameskip-v4" --batch_size 64` |
-| BreakoutNoFrameskip-v4      | 517.3       | ![](results/fqf/Breakout_rew.png)      | `python3 atari_fqf.py --task "BreakoutNoFrameskip-v4" --n-step 1`  |
+| BreakoutNoFrameskip-v4      | 517.3       | ![](results/fqf/Breakout_rew.png)      | `python3 atari_fqf.py --task "BreakoutNoFrameskip-v4" --n_step 1`  |
 | EnduroNoFrameskip-v4        | 2240.5      | ![](results/fqf/Enduro_rew.png)        | `python3 atari_fqf.py --task "EnduroNoFrameskip-v4"`               |
 | QbertNoFrameskip-v4         | 16172.5     | ![](results/fqf/Qbert_rew.png)         | `python3 atari_fqf.py --task "QbertNoFrameskip-v4"`                |
 | MsPacmanNoFrameskip-v4      | 2429        | ![](results/fqf/MsPacman_rew.png)      | `python3 atari_fqf.py --task "MsPacmanNoFrameskip-v4"`             |
@@ -113,7 +113,7 @@ One epoch here is equal to 100,000 env step, 100 epochs stand for 10M.
 | task                        | best reward | reward curve                               | parameters                                                             |
 |-----------------------------|-------------|--------------------------------------------|------------------------------------------------------------------------|
 | PongNoFrameskip-v4          | 21          | ![](results/rainbow/Pong_rew.png)          | `python3 atari_rainbow.py --task "PongNoFrameskip-v4" --batch_size 64` |
-| BreakoutNoFrameskip-v4      | 684.6       | ![](results/rainbow/Breakout_rew.png)      | `python3 atari_rainbow.py --task "BreakoutNoFrameskip-v4" --n-step 1`  |
+| BreakoutNoFrameskip-v4      | 684.6       | ![](results/rainbow/Breakout_rew.png)      | `python3 atari_rainbow.py --task "BreakoutNoFrameskip-v4" --n_step 1`  |
 | EnduroNoFrameskip-v4        | 1625.9      | ![](results/rainbow/Enduro_rew.png)        | `python3 atari_rainbow.py --task "EnduroNoFrameskip-v4"`               |
 | QbertNoFrameskip-v4         | 16192.5     | ![](results/rainbow/Qbert_rew.png)         | `python3 atari_rainbow.py --task "QbertNoFrameskip-v4"`                |
 | MsPacmanNoFrameskip-v4      | 3101        | ![](results/rainbow/MsPacman_rew.png)      | `python3 atari_rainbow.py --task "MsPacmanNoFrameskip-v4"`             |
@@ -141,7 +141,7 @@ One epoch here is equal to 100,000 env step, 100 epochs stand for 10M.
 | task                        | best reward | reward curve                                    | parameters                                                                                         |
 |-----------------------------|-------------|-------------------------------------------------|----------------------------------------------------------------------------------------------------|
 | PongNoFrameskip-v4          | 20.1        | ![](results/discrete_sac/Pong_rew.png)          | `python3 atari_sac.py --task "PongNoFrameskip-v4"`                                                 |
-| BreakoutNoFrameskip-v4      | 211.2       | ![](results/discrete_sac/Breakout_rew.png)      | `python3 atari_sac.py --task "BreakoutNoFrameskip-v4" --n-step 1 --actor-lr 1e-4 --critic-lr 1e-4` |
+| BreakoutNoFrameskip-v4      | 211.2       | ![](results/discrete_sac/Breakout_rew.png)      | `python3 atari_sac.py --task "BreakoutNoFrameskip-v4" --n_step 1 --actor_lr 1e-4 --critic_lr 1e-4` |
 | EnduroNoFrameskip-v4        | 1290.7      | ![](results/discrete_sac/Enduro_rew.png)        | `python3 atari_sac.py --task "EnduroNoFrameskip-v4"`                                               |
 | QbertNoFrameskip-v4         | 13157.5     | ![](results/discrete_sac/Qbert_rew.png)         | `python3 atari_sac.py --task "QbertNoFrameskip-v4"`                                                |
 | MsPacmanNoFrameskip-v4      | 3836        | ![](results/discrete_sac/MsPacman_rew.png)      | `python3 atari_sac.py --task "MsPacmanNoFrameskip-v4"`                                             |
