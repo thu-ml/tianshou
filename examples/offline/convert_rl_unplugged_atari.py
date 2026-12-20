@@ -30,6 +30,7 @@ Every transition in the dataset is a tuple containing the following features:
 
 import os
 from argparse import ArgumentParser, Namespace
+from tempfile import TemporaryDirectory
 
 import h5py
 import numpy as np
@@ -175,24 +176,24 @@ def _tf_example_to_tianshou_batch(tf_example: tf.train.Example) -> Batch:
 
 # Adapted From https://gist.github.com/yanqd0/c13ed29e29432e3cf3e7c38467f42f51
 def download(url: str, fname: str, chunk_size: int | None = 1024) -> None:
-    resp = requests.get(url, stream=True)
-    total = int(resp.headers.get("content-length", 0))
     if os.path.exists(fname):
         print(f"Found cached file at {fname}.")
         return
+
+    # Other conversions must not see a partial shard as a cache hit.
     with (
-        open(fname, "wb") as ofile,
-        tqdm(
-            desc=fname,
-            total=total,
-            unit="iB",
-            unit_scale=True,
-            unit_divisor=1024,
-        ) as bar,
+        requests.get(url, stream=True) as resp,
+        TemporaryDirectory(dir=os.path.dirname(fname)) as tmp,
     ):
-        for data in resp.iter_content(chunk_size=chunk_size):
-            size = ofile.write(data)
-            bar.update(size)
+        resp.raise_for_status()
+        total = int(resp.headers.get("content-length", 0))
+        part = os.path.join(tmp, "shard")
+        with open(part, "wb") as f, tqdm.wrapattr(f, "write", total=total, desc=fname) as progress:
+            for chunk in resp.iter_content(chunk_size=chunk_size):
+                progress.write(chunk)
+        if total and resp.raw.tell() != total:
+            raise OSError(f"Incomplete download of {url}")
+        os.replace(part, fname)
 
 
 def process_shard(url: str, fname: str, ofname: str, maxsize: int = 500000) -> None:
