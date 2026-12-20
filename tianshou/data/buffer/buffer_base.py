@@ -508,12 +508,13 @@ class ReplayBuffer:
         Return all available indices in the buffer if batch_size is 0; return an empty
         numpy array if batch_size < 0 or no available index can be sampled.
 
-        :param batch_size: the number of indices to be sampled. If None, it will be set
-            to the length of the buffer (i.e. return all available indices in a
-            random order).
+        :param batch_size: the number of indices to be sampled. If None, return all
+            available indices, each exactly once, in a random order.
         """
         if batch_size is None:
-            batch_size = len(self)
+            # every available index exactly once; call the base method directly so that
+            # subclasses (e.g. HERReplayBuffer) do not process the indices twice
+            return self._random_state.permutation(ReplayBuffer.sample_indices(self, 0))
         if self.stack_num == 1 or not self._sample_avail:  # most often case
             if batch_size > 0:
                 return self._random_state.choice(self._size, batch_size)
@@ -549,7 +550,8 @@ class ReplayBuffer:
     def sample(self, batch_size: int | None) -> tuple[RolloutBatchProtocol, np.ndarray]:
         """Get a random sample from buffer with size = batch_size.
 
-        Return all the data in the buffer if batch_size is 0.
+        Return all the data in the buffer if batch_size is 0, and all the data in
+        random order if batch_size is None.
 
         :return: Sample data and its corresponding index inside the buffer.
         """

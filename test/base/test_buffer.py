@@ -2050,3 +2050,58 @@ def test_add_last_frame_requires_obs_next_only_when_stored() -> None:
     buffer = ReplayBuffer(2, save_only_last_obs=True, ignore_obs_next=True)
     buffer.add(batch, buffer_ids=[0])
     assert buffer[0].obs == 2
+
+
+@pytest.mark.parametrize("num_steps", [6, 13])
+def test_sample_indices_none_returns_all_indices_shuffled(num_steps: int) -> None:
+    buffer = ReplayBuffer(10, random_seed=0)
+    for t in range(num_steps):
+        buffer.add(
+            Batch(obs=[t], act=[0], rew=[0.0], terminated=[False], truncated=[False], obs_next=[t])
+        )
+    indices = buffer.sample_indices(None)
+    assert sorted(indices) == list(range(min(num_steps, 10)))
+    assert indices.tolist() != buffer.sample_indices(0).tolist()
+    assert sorted(buffer.sample(None)[1]) == list(range(min(num_steps, 10)))
+
+
+@pytest.mark.parametrize("num_steps", [5, 13])
+def test_vector_sample_indices_none_returns_all_indices_shuffled(num_steps: int) -> None:
+    buffer = VectorReplayBuffer(20, 2)
+    for t in range(num_steps):
+        buffer.add(
+            Batch(
+                obs=[t, t],
+                act=[0, 0],
+                rew=[0.0, 0.0],
+                terminated=[False, False],
+                truncated=[False, False],
+                obs_next=[t, t],
+            )
+        )
+    size = min(num_steps, 10)
+    stored = [*range(size), *range(10, 10 + size)]
+    indices = buffer.sample_indices(None)
+    assert sorted(indices) == stored
+    assert indices.tolist() != buffer.sample_indices(0).tolist()
+    assert sorted(buffer.sample(None)[1]) == stored
+
+
+def test_her_sample_none_relabels_once() -> None:
+    """The goals and rewards stored before sampling must come back afterwards."""
+    buf = _make_her_buffer(False, 4)
+    assert isinstance(buf, HERReplayBuffer)
+    for t in range(3):
+        _add_her_transition(buf, _her_goal_obs(t), _her_goal_obs(t + 1), terminated=t == 2)
+    assert isinstance(buf.obs, Batch)
+    stored_goal, stored_rew = buf.obs.desired_goal.copy(), buf.rew.copy()
+
+    sampled, indices = buf.sample(None)
+    assert sorted(indices) == [0, 1, 2]
+    assert isinstance(sampled.obs, Batch)
+    # with future_p = 1, every transition is relabeled with the last achieved goal
+    assert np.array_equal(sampled.obs.desired_goal, np.full((3, 1), 3.0))
+
+    buf._restore_cache()
+    assert np.array_equal(buf.obs.desired_goal, stored_goal)
+    assert np.array_equal(buf.rew, stored_rew)

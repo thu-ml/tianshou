@@ -200,6 +200,8 @@ class ReplayBufferManager(ReplayBuffer):
         if batch_size is not None and batch_size < 0:
             # TODO: raise error instead?
             return np.array([], int)
+        if batch_size is None:  # all available indices, each exactly once, in a random order
+            return self._random_state.permutation(ReplayBufferManager.sample_indices(self, 0))
         if self._sample_avail and self.stack_num > 1:
             all_indices = np.concatenate(
                 [
@@ -209,10 +211,8 @@ class ReplayBufferManager(ReplayBuffer):
             )
             if batch_size == 0:
                 return all_indices
-            if batch_size is None:
-                batch_size = len(all_indices)
             return self._random_state.choice(all_indices, batch_size)
-        if batch_size == 0 or batch_size is None:  # get all available indices
+        if batch_size == 0:  # get all available indices
             sample_num = np.zeros(self.buffer_num, int)
         else:
             buffer_idx = self._random_state.choice(
