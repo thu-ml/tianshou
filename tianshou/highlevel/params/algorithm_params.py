@@ -599,7 +599,7 @@ class ParamsMixinAlpha(GetParamTransformersProtocol):
     more focused on the highest-value actions.
     A value of 0 would completely remove entropy regularization, potentially leading to
     premature convergence to suboptimal deterministic policies.
-    Can be provided as a fixed float (0.2 is a reasonable default) or via a factory
+    Can be provided as a fixed real scalar such as `0` or `np.float32(0.2)` (0.2 is a reasonable default) or via a factory
     to support automatic tuning during training.
     """
 

@@ -198,9 +198,8 @@ class AutoAlpha(torch.nn.Module, Alpha):
         """
         super().__init__()
         self._target_entropy = target_entropy
-        # NumPy floats keep their precision, other real numbers get torch's default dtype
         if _is_real_scalar(log_alpha) and not isinstance(log_alpha, np.floating):
-            log_alpha = float(log_alpha)
+            log_alpha = float(log_alpha)  # Use PyTorch's default floating dtype.
         elif isinstance(log_alpha, np.longdouble):
             log_alpha = np.float64(log_alpha)  # PyTorch cannot infer NumPy's longdouble dtype.
         log_alpha_tensor = torch.tensor(log_alpha)
@@ -280,7 +279,7 @@ class SAC(
             more focused on the highest-value actions.
             A value of 0 would completely remove entropy regularization, potentially leading to
             premature convergence to suboptimal deterministic policies.
-            Can be provided as a fixed float (0.2 is a reasonable default) or as an instance of,
+            Can be provided as a fixed real scalar such as `0` or `np.float32(0.2)` (0.2 is a reasonable default) or as an instance of,
             in particular, class `AutoAlpha` for automatic tuning during training.
         :param n_step_return_horizon: the number of future steps (> 0) to consider when computing temporal
             difference (TD) targets. Controls the balance between TD learning and Monte Carlo methods:

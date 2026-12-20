@@ -198,7 +198,7 @@ class REDQ(ActorCriticOffPolicyAlgorithm[REDQPolicy, DistLogProbBatchProtocol]):
             more focused on the highest-value actions.
             A value of 0 would completely remove entropy regularization, potentially leading to
             premature convergence to suboptimal deterministic policies.
-            Can be provided as a fixed float (0.2 is a reasonable default) or as an instance of,
+            Can be provided as a fixed real scalar such as `0` or `np.float32(0.2)` (0.2 is a reasonable default) or as an instance of,
             in particular, class `AutoAlpha` for automatic tuning during training.
         :param n_step_return_horizon: the number of future steps (> 0) to consider when computing temporal
             difference (TD) targets. Controls the balance between TD learning and Monte Carlo methods:
