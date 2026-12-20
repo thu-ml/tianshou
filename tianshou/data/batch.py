@@ -108,6 +108,22 @@ def _is_number(value: Any) -> bool:
     return isinstance(value, Number | np.number | np.bool_)
 
 
+def _check_keys_for_add(left: "Batch", right: "Batch") -> None:
+    """Raise if adding `right` to `left` would pair different keys, here or in nested Batch pairs."""
+    if left.__dict__.keys() != right.__dict__.keys():
+        raise ValueError(
+            "Cannot add Batch instances with different keys: "
+            f"{sorted(left.__dict__)} vs {sorted(right.__dict__)}.",
+        )
+    for batch_key, obj in left.__dict__.items():
+        if not isinstance(obj, Batch) or not obj.get_keys():
+            continue
+        other_obj = right.__dict__[batch_key]
+        # a subclass with its own __iadd__ decides itself what it accepts
+        if isinstance(other_obj, Batch) and type(obj).__iadd__ is Batch.__iadd__:
+            _check_keys_for_add(obj, other_obj)
+
+
 def _to_array_with_correct_type(obj: Any) -> np.ndarray:
     try:
         obj_array = np.asanyarray(obj)
@@ -815,16 +831,18 @@ class Batch(BatchProtocol):
                     self.__dict__[key][index] = None
 
     def __iadd__(self, other: Self | Number | np.number) -> Self:
-        """Algebraic addition with another Batch instance in-place."""
+        """Algebraic addition with another Batch instance in-place.
+
+        Adds by key in left-hand order. At a matching key, Batch() on the left stays empty.
+        Checks keys here and in directly nested Batch pairs before writing. Shared storage can
+        affect later sums. A leaf error (e.g. in an object array) can leave earlier fields changed.
+        """
         if isinstance(other, Batch):
-            for (batch_key, obj), value in zip(
-                self.__dict__.items(),
-                other.__dict__.values(),
-                strict=True,
-            ):  # TODO are keys consistent?
+            _check_keys_for_add(self, other)
+            for batch_key, obj in self.__dict__.items():
                 if isinstance(obj, Batch) and len(obj.get_keys()) == 0:
                     continue
-                self.__dict__[batch_key] += value
+                self.__dict__[batch_key] += other.__dict__[batch_key]
             return self
         if _is_number(other):
             for batch_key, obj in self.items():
