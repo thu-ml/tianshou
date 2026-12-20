@@ -399,14 +399,13 @@ def test_add_rejects_different_keys(fields: dict) -> None:
     assert rows.info.x.tolist() == [8, 4]
 
 
-def test_add_leaves_nested_subclass_with_own_iadd_to_it() -> None:
+def test_iadd_uses_nested_override_result() -> None:
     class Accumulator(Batch):
         def __iadd__(self, rhs: Any) -> "Accumulator":  # type: ignore[misc]
-            self.total += rhs.delta
-            return self
+            return Accumulator(total=self.total + rhs.delta.sum())
 
     left = Batch(stats=Accumulator(total=[10]))
-    left += Batch(stats={"delta": [3]})
+    left += Batch(stats={"delta": [1, 2]})
     assert left.stats.total.tolist() == [13]
 
 
