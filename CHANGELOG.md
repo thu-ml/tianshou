@@ -146,6 +146,10 @@
 * `OUNoise` continues the process between calls when `size` is a list such as `[3]` and
   the shape is unchanged. It used to compare the stored shape, a tuple, with the list, so
   the process restarted from zero on every call.
+* `LRSchedulerFactoryLinear` now keeps the learning rate at zero once the scheduler has been
+  stepped more often than its parameters imply. Off-policy trainers step it once per gradient
+  step, so with more than one gradient step per collection step the rate used to turn negative
+  and make the optimizer ascend the loss.
 
 ## Documentation
 

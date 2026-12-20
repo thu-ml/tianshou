@@ -37,6 +37,21 @@ def scheduled_adam() -> AdamOptimizerFactory:
     )
 
 
+def test_linear_lr_scheduler_stays_at_zero_after_the_last_update() -> None:
+    factory = LRSchedulerFactoryLinear(
+        max_epochs=2, epoch_num_steps=10, collection_step_num_env_steps=5
+    )
+    param = torch.nn.Parameter(torch.zeros(1))
+    optimizer = torch.optim.SGD([param], lr=1.0)
+    scheduler = factory.create_scheduler(optimizer)
+    lrs: list[float] = []
+    for _ in range(6):
+        optimizer.step()
+        scheduler.step()
+        lrs.append(optimizer.param_groups[0]["lr"])
+    assert lrs == pytest.approx([0.75, 0.5, 0.25, 0.0, 0.0, 0.0])
+
+
 def make_ppo() -> PPO:
     net = Net(state_shape=1, hidden_sizes=[4])
     policy = ProbabilisticActorPolicy(
