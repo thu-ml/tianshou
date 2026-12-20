@@ -1048,7 +1048,11 @@ class Collector(BaseCollector[TCollectStats], Generic[TCollectStats]):
                         edges = self.buffer.subbuffer_edges
                         right = np.searchsorted(edges, ep_start_idx, side="right")
                         lower, upper = edges[right - 1], edges[right]
-                        if ep_len_R[local_done_idx] == upper - lower:
+                        # CachedReplayBuffer flushes all completed episodes before hooks run.
+                        # Any later write to the same ring overwrites part of a full lap.
+                        later = insertion_idx_R[local_done_idx + 1 :]
+                        overwritten = np.any((lower <= later) & (later < upper))
+                        if ep_len_R[local_done_idx] == upper - lower and not overwritten:
                             ep_index_array = np.concatenate(
                                 (np.arange(ep_start_idx, upper), np.arange(lower, ep_stop_idx)),
                             )

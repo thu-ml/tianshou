@@ -57,7 +57,7 @@
 * `Collector` now reports the full episode length even if the replay buffer wraps or is cleared
   between on-policy updates.
 * `Collector` now passes the complete episode to hooks when it exactly fills a replay
-  subbuffer and wraps back to its starting slot. Previously, the empty slice caused
+  subbuffer, wraps back to its starting slot and remains intact. Previously, the empty slice caused
   `EpisodeRolloutHookMCReturn` to raise an `IndexError`.
 * `AsyncCollector` no longer raises an `IndexError` on the first step of random collection or
   with a stateless policy such as `DiscreteQLearningPolicy` with an MLP. Policy and hidden-state

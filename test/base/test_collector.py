@@ -21,6 +21,7 @@ from tianshou.data import (
     CollectStats,
     PrioritizedReplayBuffer,
     ReplayBuffer,
+    ReplayBufferManager,
     VectorReplayBuffer,
 )
 from tianshou.data.batch import BatchProtocol
@@ -1095,25 +1096,40 @@ def test_collector_episode_hook_with_wrapped_buffer() -> None:
 
 
 def test_mc_returns_when_episode_fills_subbuffer_after_wrap() -> None:
-    env = DummyVectorEnv([partial(MoveToRightEnv, size=3) for _ in range(2)])
-    buffer = VectorReplayBuffer(total_size=6, buffer_num=2)
+    sizes = (2, 3)
+    env = DummyVectorEnv([partial(MoveToRightEnv, size=n) for n in sizes])
+    buffer = ReplayBufferManager([ReplayBuffer(n) for n in sizes])
     collector = Collector[CollectStats](
         MaxActionPolicy(),
         env,
         buffer,
         on_episode_done_hook=EpisodeRolloutHookMCReturn(gamma=0.5),
     )
-    # Each worker finishes one step before starting a full lap at slot 1.
-    collector.reset(gym_reset_kwargs={"options": {"state": 2}})
+    collector.reset(gym_reset_kwargs={"options": {"state": 1}})
     stats = collector.collect(n_episode=4)
 
-    np.testing.assert_array_equal(stats.lens, [1, 1, 3, 3])
-    for start in [0, 3]:
-        episode = buffer[np.array([start + 1, start + 2, start])]
-        np.testing.assert_array_equal(
-            episode.get(EpisodeRolloutHookMCReturn.MC_RETURN_TO_GO_KEY),
-            [0.25, 0.5, 1.0],
-        )
+    np.testing.assert_array_equal(stats.lens, [1, 2, 2, 3])
+    np.testing.assert_array_equal(
+        buffer[:].get(EpisodeRolloutHookMCReturn.MC_RETURN_TO_GO_KEY),
+        [0.5, 1.0, 0.25, 0.5, 1.0],
+    )
+    collector.close()
+
+
+def test_cached_episode_overwritten_in_same_add() -> None:
+    episodes: list[list[float]] = []
+
+    def record(episode_batch: EpisodeBatchProtocol) -> None:
+        episodes.append(episode_batch.rew.tolist())
+
+    env = DummyVectorEnv([partial(MoveToRightEnv, size=n) for n in (3, 1)])
+    buffer = CachedReplayBuffer(ReplayBuffer(3), 2, 3)
+    collector = Collector[CollectStats](MaxActionPolicy(), env, buffer, on_episode_done_hook=record)
+    collector.reset()
+    collector.collect(n_episode=4)
+
+    # Worker 1 overwrote the first slot of worker 0's full lap before the hooks ran.
+    assert episodes == [[1.0], [1.0], [], [1.0]]
     collector.close()
 
 
