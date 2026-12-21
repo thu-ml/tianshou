@@ -137,3 +137,22 @@ class TestWandbLogger:
         restored_logger.load(SummaryWriter(str(tmp_path)))
         assert restored_logger.restore_data() == (3, 1000, 50)
         assert _log_after_restore(restored_logger, tmp_path) == {"training": [1100], "test": [1100]}
+
+    @staticmethod
+    def test_existing_run_syncs_tensorboard(monkeypatch: pytest.MonkeyPatch) -> None:
+        wandb = pytest.importorskip("wandb")
+        patch_tensorboard = Mock()
+        monkeypatch.setattr(wandb, "run", Mock())
+        monkeypatch.setattr(wandb, "init", Mock())
+        monkeypatch.setitem(wandb.patched, "tensorboard", [])
+        monkeypatch.setattr("wandb.integration.tensorboard.patch", patch_tensorboard)
+
+        logger = WandbLogger()
+
+        assert logger.wandb_run is wandb.run
+        wandb.init.assert_not_called()
+        patch_tensorboard.assert_called_once_with()
+
+        monkeypatch.setitem(wandb.patched, "tensorboard", [["module", "EventFileWriter"]])
+        WandbLogger()
+        patch_tensorboard.assert_called_once_with()

@@ -68,8 +68,8 @@ class WandbLogger(BaseLogger):
         if project is None:
             project = os.getenv("WANDB_PROJECT", "tianshou")
 
-        wandb_run = (
-            wandb.init(
+        if not wandb.run:
+            wandb_run = wandb.init(
                 project=project,
                 group=group,
                 job_type=job_type,
@@ -83,9 +83,13 @@ class WandbLogger(BaseLogger):
                 config=config,  # type: ignore
                 settings=wandb.Settings(x_disable_stats=disable_stats),
             )
-            if not wandb.run
-            else wandb.run
-        )
+        else:
+            wandb_run = wandb.run
+            # W&B only uploads the TensorBoard data this logger writes if TensorBoard is patched
+            if not wandb.patched["tensorboard"]:
+                from wandb.integration.tensorboard import patch as patch_tensorboard
+
+                patch_tensorboard()
         assert wandb_run is not None
         self.wandb_run = wandb_run
         self.wandb_run._label(repo="tianshou")
