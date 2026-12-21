@@ -159,9 +159,10 @@
 ## Replay and data collection
 
 * `PrioritizedReplayBuffer` now samples from its own `random_seed` instead of the global NumPy RNG,
-  so prioritized replay is reproducible from the seed the way plain `ReplayBuffer` already is. Two
-  prioritized buffers created with the same seed in one process now share a sampling stream, so
-  pinned snapshots of prioritized runs shift once.
+  including the vector and frame-stack paths, so the seed decides the draws rather than whatever
+  else in the process touched NumPy. Each buffer advances its own RNG. To vary replay draws
+  between experiments, pass `random_seed` when constructing the buffer. Snapshots of prioritized
+  runs may change as a result.
 
 ## Documentation
 
