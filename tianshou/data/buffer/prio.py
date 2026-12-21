@@ -94,7 +94,7 @@ class PrioritizedReplayBuffer(ReplayBuffer):
         if not available.size:
             raise ValueError("No transition with a complete frame stack has positive priority.")
         cumulative = np.cumsum(priorities)
-        scalar = np.random.rand(batch_size) * cumulative[-1]
+        scalar = self._random_state.rand(batch_size) * cumulative[-1]
         position = np.searchsorted(cumulative, scalar, side="right")
         return available.take(position, mode="clip"), priorities.min()
 
