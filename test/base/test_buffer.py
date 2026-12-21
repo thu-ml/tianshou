@@ -1935,11 +1935,10 @@ def test_prioritized_weights(
     state = np.random.get_state()
     buffer = fresh()
     sampled, indices = buffer.sample(1)
-    draws = np.concatenate([indices, buffer.sample_indices(2)])
-    np.testing.assert_array_equal(draws, [1, 0, 1])
-    np.testing.assert_array_equal(fresh().sample_indices(3), draws)
-    np.testing.assert_equal(np.random.get_state(), state)
     assert indices.item() == 1
+    np.testing.assert_array_equal(fresh().sample_indices(3), [1, 0, 1])
+    np.testing.assert_array_equal(buffer.sample_indices(2), [0, 1])
+    np.testing.assert_equal(np.random.get_state(), state)
     assert sampled.weight.item() == pytest.approx(expected)
     assert buffer.get_weight(1) == pytest.approx(0.5)
 
