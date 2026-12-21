@@ -158,11 +158,10 @@
 
 ## Replay and data collection
 
-* `PrioritizedReplayBuffer` now samples from its own `random_seed` instead of the global NumPy RNG,
-  including the vector and frame-stack paths, so the seed decides the draws rather than whatever
-  else in the process touched NumPy. Each buffer advances its own RNG. To vary replay draws
-  between experiments, pass `random_seed` when constructing the buffer. Snapshots of prioritized
-  runs may change as a result.
+* `PrioritizedReplayBuffer` now uses its own RNG, including for vector and frame-stack
+  sampling. Pass `random_seed` when creating a buffer to choose its sampling sequence.
+  Training traces may change. Older vector checkpoints retain the manager's saved RNG,
+  which may still be at the default seed (42).
 
 ## Documentation
 
