@@ -139,20 +139,37 @@ class TestWandbLogger:
         assert _log_after_restore(restored_logger, tmp_path) == {"training": [1100], "test": [1100]}
 
     @staticmethod
-    def test_existing_run_syncs_tensorboard(monkeypatch: pytest.MonkeyPatch) -> None:
+    @pytest.mark.parametrize("sync_tensorboard", [True, False])
+    def test_existing_run_leaves_tensorboard_sync_to_caller(
+        sync_tensorboard: bool,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        request: pytest.FixtureRequest,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
         wandb = pytest.importorskip("wandb")
-        patch_tensorboard = Mock()
-        monkeypatch.setattr(wandb, "run", Mock())
+        from wandb.integration import tensorboard as wandb_tensorboard
+
+        if wandb.patched["tensorboard"]:
+            pytest.skip("TensorBoard is already patched in this process")
+        run = Mock()
+        monkeypatch.setattr(wandb, "run", run)
         monkeypatch.setattr(wandb, "init", Mock())
-        monkeypatch.setitem(wandb.patched, "tensorboard", [])
-        monkeypatch.setattr("wandb.integration.tensorboard.patch", patch_tensorboard)
+        if sync_tensorboard:
+            wandb_tensorboard.patch(save=False)
+        request.addfinalizer(wandb_tensorboard.unpatch)
 
-        logger = WandbLogger()
+        loggers = [WandbLogger(), WandbLogger()]
+        writer = SummaryWriter(str(tmp_path))
+        for logger in loggers:
+            logger.load(writer)
+        writer.add_scalar("x", 1.0, 0)
+        for logger in loggers:
+            logger.finalize()
 
-        assert logger.wandb_run is wandb.run
         wandb.init.assert_not_called()
-        patch_tensorboard.assert_called_once_with()
-
-        monkeypatch.setitem(wandb.patched, "tensorboard", [["module", "EventFileWriter"]])
-        WandbLogger()
-        patch_tensorboard.assert_called_once_with()
+        assert bool(wandb.patched["tensorboard"]) is sync_tensorboard
+        assert [call.args[0] for call in run._tensorboard_callback.call_args_list] == (
+            [str(tmp_path)] if sync_tensorboard else []
+        )
+        assert ("sync_tensorboard=True" in caplog.text) is not sync_tensorboard

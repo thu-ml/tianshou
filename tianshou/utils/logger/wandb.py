@@ -23,6 +23,19 @@ class WandbLogger(BaseLogger):
         logger = WandbLogger()
         logger.load(SummaryWriter(log_path))
 
+    The logger writes its data as TensorBoard event files and W&B uploads them through
+    its TensorBoard sync. If no W&B run is active, the logger starts one with
+    ``sync_tensorboard=True``. If you start the run yourself, pass
+    ``sync_tensorboard=True`` too and create the writer afterwards:
+    ::
+
+        wandb.init(config=config, sync_tensorboard=True)
+        logger = WandbLogger()
+        logger.load(SummaryWriter(log_path))
+
+    The sync is process-wide: it patches TensorBoard, so every writer created later in the
+    same process is uploaded to the active run, and it stays patched after the run finishes.
+
     :param training_interval: the log interval in log_training_data().
     :param test_interval: the log interval in log_test_data().
     :param update_interval: the log interval in log_update_data().
@@ -68,8 +81,9 @@ class WandbLogger(BaseLogger):
         if project is None:
             project = os.getenv("WANDB_PROJECT", "tianshou")
 
-        if not wandb.run:
-            wandb_run = wandb.init(
+        self._reused_run = wandb.run is not None
+        wandb_run = (
+            wandb.init(
                 project=project,
                 group=group,
                 job_type=job_type,
@@ -83,13 +97,9 @@ class WandbLogger(BaseLogger):
                 config=config,  # type: ignore
                 settings=wandb.Settings(x_disable_stats=disable_stats),
             )
-        else:
-            wandb_run = wandb.run
-            # W&B only uploads the TensorBoard data this logger writes if TensorBoard is patched
-            if not wandb.patched["tensorboard"]:
-                from wandb.integration.tensorboard import patch as patch_tensorboard
-
-                patch_tensorboard()
+            if not wandb.run
+            else wandb.run
+        )
         assert wandb_run is not None
         self.wandb_run = wandb_run
         self.wandb_run._label(repo="tianshou")
@@ -105,6 +115,14 @@ class WandbLogger(BaseLogger):
         return self.tensorboard_logger.prepare_dict_for_logging(log_data)
 
     def load(self, writer: SummaryWriter) -> None:
+        import wandb
+
+        if self._reused_run and not wandb.patched["tensorboard"]:
+            log.warning(
+                "WandbLogger is using a W&B run it did not start, and TensorBoard sync is off, "
+                "so W&B will not receive the data this logger writes. Start the run with "
+                "`wandb.init(..., sync_tensorboard=True)` before creating the SummaryWriter.",
+            )
         self.writer = writer
         self.tensorboard_logger = TensorboardLogger(
             writer,
