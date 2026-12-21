@@ -156,6 +156,13 @@
   older checkpoint, check its optimizer's parameter groups after loading. Set any negative
   learning rate to zero before the first update.
 
+## Replay and data collection
+
+* `PrioritizedReplayBuffer` now samples from its own `random_seed` instead of the global NumPy RNG,
+  so prioritized replay is reproducible from the seed the way plain `ReplayBuffer` already is. Two
+  prioritized buffers created with the same seed in one process now share a sampling stream, so
+  pinned snapshots of prioritized runs shift once.
+
 ## Documentation
 
 * The network API reference now matches the constructor signatures and explains how
