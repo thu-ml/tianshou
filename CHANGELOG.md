@@ -74,11 +74,10 @@
 * `TensorboardLogger` and `WandbLogger` now count `training_interval` and `test_interval` from
   the restored env step after `restore_data()`. When resuming with `resume_from_log=True`, they
   used to log the first training collection and the first test regardless of these intervals.
-* `WandbLogger.load()` now warns when the logger reuses a W&B run that was started without
-  `sync_tensorboard=True`. W&B does not receive the TensorBoard data the logger writes to such a
-  run, so it only showed system metrics. The `WandbLogger` docstring shows how to start the run
-  yourself with `sync_tensorboard=True` before creating the writer
-  ([#1222](https://github.com/thu-ml/tianshou/issues/1222)).
+* `WandbLogger` now logs a hint when TensorBoard sync is off for an active W&B run, for example
+  one started without `sync_tensorboard=True`. W&B only uploads writers opened while sync is on,
+  so such runs showed only system metrics. The `WandbLogger` docstring has a runnable example
+  for checking the setup ([#1222](https://github.com/thu-ml/tianshou/issues/1222)).
 * `ReplayBuffer.add` and `ReplayBufferManager.add` now raise `ValueError` listing missing
   fields. Update handlers that caught `AttributeError` or `AssertionError` for these errors.
   Pass both `terminated` and `truncated`. The buffer derives `done` from them
