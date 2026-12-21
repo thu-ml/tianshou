@@ -1931,20 +1931,14 @@ def test_prioritized_weights(
         buf.update_weight(np.arange(2), np.array([0.25, 4.0]))
         return buf
 
-    # The buffer's own seed drives the draw: high, low, high, and the global RNG never moves.
-    np.random.seed(0)
-    global_state = np.random.get_state()[1].copy()
-    seeded_draws = fresh().sample_indices(3)
-    np.testing.assert_array_equal(seeded_draws, [1, 0, 1])
-    assert np.array_equal(global_state, np.random.get_state()[1])
-
-    # The same seed draws the same whatever the global RNG holds.
-    np.random.seed(1)
-    np.testing.assert_array_equal(fresh().sample_indices(3), seeded_draws)
-
-    # Sample only the higher priority so batch and buffer normalization differ.
+    # Sample the higher priority alone so batch and buffer normalization differ.
+    state = np.random.get_state()
     buffer = fresh()
     sampled, indices = buffer.sample(1)
+    draws = np.concatenate([indices, buffer.sample_indices(2)])
+    np.testing.assert_array_equal(draws, [1, 0, 1])
+    np.testing.assert_array_equal(fresh().sample_indices(3), draws)
+    np.testing.assert_equal(np.random.get_state(), state)
     assert indices.item() == 1
     assert sampled.weight.item() == pytest.approx(expected)
     assert buffer.get_weight(1) == pytest.approx(0.5)
@@ -1975,7 +1969,7 @@ def test_prioritized_sample_avail(
         stack_num=3,
         sample_avail=True,
         weight_norm=False,
-        random_seed=239,
+        random_seed=1,
     )
     rows = Batch.stack([dummy_rollout_batch] * buffer_num)
     ids = np.arange(buffer_num)
@@ -1989,10 +1983,10 @@ def test_prioritized_sample_avail(
     # Only these two rows have a full stack. Their sampling probabilities are 0.2 and 0.8.
     high = size - 1
     buffer.update_weight(np.array([2, high]), np.array([0.25, 4.0]))
-    np.testing.assert_array_equal(buffer.sample_indices(2), [high, 2])
     sampled, indices = buffer.sample(1)
     assert indices.item() == high
     assert sampled.weight.item() == pytest.approx(0.5)
+    np.testing.assert_array_equal(buffer.sample_indices(2), [high, 2])
 
     # Overwriting row 0 leaves row 2 in storage but removes its oldest frame.
     buffer.add(rows[:1], buffer_ids=[0])
