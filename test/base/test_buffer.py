@@ -301,6 +301,36 @@ def test_stack(size: int = 5, bufsize: int = 9, stack_num: int = 4, cached_num: 
         buf[bufsize * 2]
 
 
+def test_prioritized_sampling_uses_the_buffer_random_state() -> None:
+    """The buffer's own seed decides the sample, not the global NumPy RNG."""
+
+    def make_buffer(seed: int) -> PrioritizedReplayBuffer:
+        buf = PrioritizedReplayBuffer(size=64, alpha=0.6, beta=0.4, random_seed=seed)
+        for i in range(32):
+            buf.add(
+                cast(
+                    RolloutBatchProtocol,
+                    Batch(
+                        obs=np.array([i]),
+                        act=np.array([0]),
+                        rew=np.array([1.0]),
+                        terminated=np.array([False]),
+                        truncated=np.array([False]),
+                        obs_next=np.array([i + 1]),
+                    ),
+                ),
+            )
+        return buf
+
+    first, second = make_buffer(7), make_buffer(7)
+    np.random.seed(0)
+    first_indices = first.sample_indices(4)
+    np.random.seed(1)
+    second_indices = second.sample_indices(4)
+
+    assert np.array_equal(first_indices, second_indices)
+
+
 def test_prioritized_replaybuffer(size: int = 32, bufsize: int = 15) -> None:
     env = MoveToRightEnv(size)
     buf = PrioritizedReplayBuffer(bufsize, 0.5, 0.5)
