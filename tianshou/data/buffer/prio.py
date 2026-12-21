@@ -105,7 +105,7 @@ class PrioritizedReplayBuffer(ReplayBuffer):
             return self._sample_available(batch_size)[0]
         if not len(self):
             raise ValueError("Cannot sample from an empty replay buffer.")
-        scalar = np.random.rand(batch_size) * self.weight.reduce()
+        scalar = self._random_state.rand(batch_size) * self.weight.reduce()
         return cast(np.ndarray, self.weight.get_prefix_sum_idx(scalar))
 
     def get_weight(self, index: int | np.ndarray) -> float | np.ndarray:
