@@ -191,6 +191,8 @@ def test_returns_bootstrap_only_from_available_next_observations(
     final_value = 40.0 if not ignore_obs_next and boundary != "terminated" else 0.0
 
     if n_step is None:
+        assert isinstance(batch.obs_next, np.ndarray)
+        assert isinstance(batch.obs, np.ndarray)
         returns, advantages = Algorithm.compute_episodic_return(
             batch, buffer, indices, v_s_=batch.obs_next, v_s=batch.obs, gamma=0.5, gae_lambda=0.5
         )
