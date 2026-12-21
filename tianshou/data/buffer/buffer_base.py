@@ -332,9 +332,13 @@ class ReplayBuffer:
         end_flag = self.done[index] | (index == self.last_index[0])
         return (index + (1 - end_flag)) % self._size
 
+    def _restore_cache(self) -> None:
+        """Undo temporary changes to stored transitions made by sampling."""
+
     def update(self, buffer: "ReplayBuffer") -> np.ndarray:
         """Move the data from the given buffer to current buffer.
 
+        Copies original transitions, not temporary HER goals and rewards.
         Return the updated indices. If update fails, return an empty array.
         """
         if len(buffer) == 0 or self.maxsize == 0:
@@ -342,6 +346,7 @@ class ReplayBuffer:
         stack_num, buffer.stack_num = buffer.stack_num, 1
         from_indices = buffer.sample_indices(0)  # get all available indices
         buffer.stack_num = stack_num
+        buffer._restore_cache()
         if len(from_indices) == 0:
             return np.array([], int)
         updated_indices = []

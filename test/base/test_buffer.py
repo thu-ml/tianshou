@@ -594,6 +594,61 @@ def _add_her_transition(
 _HER_STORED_REW = 16777217.0
 
 
+@pytest.mark.parametrize("vectorized", [False, True])
+@pytest.mark.parametrize("destination_her", [False, True])
+@pytest.mark.parametrize("ignore_obs_next", [False, True])
+@pytest.mark.parametrize("previously_sampled", [False, True])
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_update_from_her_keeps_original_transitions(
+    vectorized: bool,
+    destination_her: bool,
+    ignore_obs_next: bool,
+    previously_sampled: bool,
+    wrapped: bool,
+) -> None:
+    """Copying a HER buffer must not persist its temporary training goals and rewards."""
+    source = _make_her_buffer(vectorized, 4, ignore_obs_next=ignore_obs_next, stack_num=2)
+    for position in range(6 if wrapped else 4):
+        _add_her_transition(
+            source,
+            _her_goal_obs(position),
+            _her_goal_obs(position + 1),
+            terminated=position % 2 == 1,
+            rew=_HER_STORED_REW,
+        )
+    indices = np.array([2, 3, 0, 1] if wrapped else [0, 1, 2, 3])
+    if vectorized:
+        indices = np.concatenate([indices, indices + 4])
+    original = source._meta[indices]
+    if previously_sampled:
+        sampled, _ = source.sample(0)
+        assert np.any(sampled.rew != original.rew)
+
+    destination = (
+        _make_her_buffer(False, 10, ignore_obs_next=ignore_obs_next)
+        if destination_her
+        else ReplayBuffer(10, ignore_obs_next=ignore_obs_next)
+    )
+    updated = destination.update(source)
+    copied = destination._meta[updated]
+    assert len(updated) == len(source)
+    assert source.stack_num == 2
+    assert isinstance(copied.obs, Batch)
+    assert isinstance(original.obs, Batch)
+    for key in ("observation", "achieved_goal", "desired_goal"):
+        np.testing.assert_array_equal(copied.obs[key], original.obs[key])
+    np.testing.assert_array_equal(copied.rew, original.rew)
+    np.testing.assert_array_equal(copied.done, original.done)
+    if not ignore_obs_next:
+        assert isinstance(copied.obs_next, Batch)
+        assert isinstance(original.obs_next, Batch)
+        np.testing.assert_array_equal(copied.obs_next.desired_goal, original.obs_next.desired_goal)
+
+    sampled, _ = source.sample(0)
+    assert np.any(sampled.rew != original.rew)
+    np.testing.assert_array_equal(destination._meta[updated].rew, original.rew)
+
+
 @pytest.mark.parametrize("ignore_obs_next", [False, True])
 @pytest.mark.parametrize("vectorized", [False, True])
 @pytest.mark.parametrize("episode_end", ["terminated", "truncated", "unfinished"])

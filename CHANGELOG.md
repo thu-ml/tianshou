@@ -2,6 +2,11 @@
 
 ## Algorithms and training
 
+* `ReplayBuffer.update()` now copies original goals and rewards from `HERReplayBuffer`
+  and `HERVectorReplayBuffer`. Enumerating a HER source's indices could relabel its
+  episodes, and those temporary training targets were then permanently stored in the
+  destination. Copying restores the source's cached transitions before reading them;
+  subsequent HER sampling still relabels normally.
 * `C51Policy`, and thus `RainbowDQN`, now uses the noise of `NoisyLinear` layers when collecting
   training data. The collector computes actions in eval mode, in which these layers only use their
   mean weights, so noisy networks never explored: with `eps_training=0`, training data was collected
