@@ -1879,9 +1879,8 @@ def _prioritized_buffer(total_size: int, buffer_num: int, **kwargs: Any) -> Prio
 def test_prioritized_reset_removes_old_samples(
     buffer_num: int,
     keep_statistics: bool,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    buffer = _prioritized_buffer(4 * buffer_num, buffer_num)
+    buffer = _prioritized_buffer(4 * buffer_num, buffer_num, random_seed=54)
     buffer_ids = np.arange(buffer_num)
     for step in range(4):
         batch = cast(
@@ -1906,7 +1905,6 @@ def test_prioritized_reset_removes_old_samples(
     np.testing.assert_array_equal(episode_return, [9.0 if keep_statistics else 5.0])
     np.testing.assert_array_equal(episode_length, [5 if keep_statistics else 1])
 
-    monkeypatch.setattr(np.random, "rand", lambda size: np.linspace(0.01, 0.99, size))
     sampled, indices = buffer.sample(32)
     np.testing.assert_array_equal(indices, np.full(32, new_indices[0]))
     sampled_obs = sampled.obs
@@ -1924,18 +1922,23 @@ def test_prioritized_weights(
     weight_norm: bool,
     expected: float,
     dummy_rollout_batch: RolloutBatchProtocol,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    buffer = _prioritized_buffer(2, buffer_num, weight_norm=weight_norm)
-    row = Batch.stack([dummy_rollout_batch])
-    for buffer_id in (0, buffer_num - 1):
-        buffer.add(row, buffer_ids=[buffer_id])
-    buffer.update_weight(np.arange(2), np.array([0.25, 4.0]))
+    def fresh() -> PrioritizedReplayBuffer:
+        buf = _prioritized_buffer(2, buffer_num, weight_norm=weight_norm, random_seed=239)
+        row = Batch.stack([dummy_rollout_batch])
+        for buffer_id in (0, buffer_num - 1):
+            buf.add(row, buffer_ids=[buffer_id])
+        buf.update_weight(np.arange(2), np.array([0.25, 4.0]))
+        return buf
 
-    # Sample only the higher priority so batch and buffer normalization differ.
-    monkeypatch.setattr(np.random, "rand", lambda size: np.full(size, 0.9))
+    # Sample the higher priority alone so batch and buffer normalization differ.
+    state = np.random.get_state()
+    buffer = fresh()
     sampled, indices = buffer.sample(1)
     assert indices.item() == 1
+    np.testing.assert_array_equal(fresh().sample_indices(3), [1, 0, 1])
+    np.testing.assert_array_equal(buffer.sample_indices(2), [0, 1])
+    np.testing.assert_equal(np.random.get_state(), state)
     assert sampled.weight.item() == pytest.approx(expected)
     assert buffer.get_weight(1) == pytest.approx(0.5)
 
@@ -1949,7 +1952,7 @@ def test_prioritized_weights(
     assert buffer.get_weight(1) == pytest.approx(1.0)
     buffer.update_weight(np.array([0]), np.array([0.0]))
     assert buffer.get_weight(1) < 0.5
-    buffer.add(row, buffer_ids=[0])
+    buffer.add(Batch.stack([dummy_rollout_batch]), buffer_ids=[0])
     assert buffer.get_weight(1) == pytest.approx(1.0)
 
 
@@ -1958,10 +1961,14 @@ def test_prioritized_sample_avail(
     buffer_num: int,
     size: int,
     dummy_rollout_batch: RolloutBatchProtocol,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     buffer = _prioritized_buffer(
-        size, buffer_num, stack_num=3, sample_avail=True, weight_norm=False
+        size,
+        buffer_num,
+        stack_num=3,
+        sample_avail=True,
+        weight_norm=False,
+        random_seed=1,
     )
     rows = Batch.stack([dummy_rollout_batch] * buffer_num)
     ids = np.arange(buffer_num)
@@ -1976,11 +1983,10 @@ def test_prioritized_sample_avail(
     high = size - 1
     assert sorted(buffer.sample(None)[1]) == [2, high]
     buffer.update_weight(np.array([2, high]), np.array([0.25, 4.0]))
-    monkeypatch.setattr(np.random, "rand", lambda size: np.array([0.3, 0.1])[:size])
-    np.testing.assert_array_equal(buffer.sample_indices(2), [high, 2])
     sampled, indices = buffer.sample(1)
     assert indices.item() == high
     assert sampled.weight.item() == pytest.approx(0.5)
+    np.testing.assert_array_equal(buffer.sample_indices(2), [high, 2])
 
     # Overwriting row 0 leaves row 2 in storage but removes its oldest frame.
     buffer.add(rows[:1], buffer_ids=[0])

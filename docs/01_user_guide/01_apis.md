@@ -61,6 +61,20 @@ Use the procedural API when:
 
 Let's compare both APIs by implementing the same DQN learning task on the CartPole environment.
 
+Both examples show the trained agent in a window, which requires the extra `classic_control`.
+In a Python 3.11 environment, run this from the repository root.
+
+```bash
+poetry install --extras classic_control
+```
+
+With the latest release from PyPI, use the following command. Version 2.1.0 also needs the extra
+`eval` in order to import the high-level API.
+
+```bash
+pip install "tianshou[classic_control,eval]==2.1.0"
+```
+
 ### High-Level API Example
 
 ```python
@@ -77,8 +91,6 @@ experiment = (
         EnvFactoryRegistered(
             task="CartPole-v1",
             venv_type=VectorEnvType.DUMMY,
-            training_seed=0,
-            test_seed=10,
         ),
         # Experiment settings
         ExperimentConfig(
@@ -227,6 +239,7 @@ print(f"Finished training in {result.timing.total_time} seconds")
 
 # Watch the trained agent
 collector = ts.data.Collector[CollectStats](algorithm, env, exploration_noise=True)
+collector.reset()
 collector.collect(n_episode=100, render=1 / 35)
 ```
 

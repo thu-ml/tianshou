@@ -136,6 +136,23 @@ def main(args: argparse.Namespace = get_args()) -> None:
     if args.resume_path:
         algorithm.load_state_dict(torch.load(args.resume_path, map_location=args.device))
         print("Loaded agent from: ", args.resume_path)
+
+    # collector
+    test_collector = Collector[CollectStats](algorithm, test_envs, exploration_noise=True)
+
+    # watch agent's performance
+    def watch() -> None:
+        print("Setup test envs ...")
+        test_envs.seed(args.seed)
+        print("Testing agent ...")
+        test_collector.reset()
+        result = test_collector.collect(n_episode=args.num_test_envs, render=args.render)
+        result.pprint_asdict()
+
+    if args.watch:
+        watch()
+        sys.exit(0)
+
     # buffer
     if args.buffer_from_rl_unplugged:
         buffer = load_buffer(args.load_buffer_name)
@@ -152,9 +169,6 @@ def main(args: argparse.Namespace = get_args()) -> None:
             print(f"Unknown buffer format: {args.load_buffer_name}")
             sys.exit(0)
     print("Replay buffer size:", len(buffer), flush=True)
-
-    # collector
-    test_collector = Collector[CollectStats](algorithm, test_envs, exploration_noise=True)
 
     # log
     now = datetime.datetime.now().strftime("%y%m%d-%H%M%S")
@@ -182,20 +196,6 @@ def main(args: argparse.Namespace = get_args()) -> None:
 
     def stop_fn(mean_rewards: float) -> bool:
         return False
-
-    # watch agent's performance
-    def watch() -> None:
-        print("Setup test envs ...")
-        policy.set_eps(args.eps_test)
-        test_envs.seed(args.seed)
-        print("Testing agent ...")
-        test_collector.reset()
-        result = test_collector.collect(n_episode=args.num_test_envs, render=args.render)
-        result.pprint_asdict()
-
-    if args.watch:
-        watch()
-        sys.exit(0)
 
     result = algorithm.run_training(
         OfflineTrainerParams(

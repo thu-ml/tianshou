@@ -47,9 +47,7 @@ def main(
         start_timesteps_random=False,
     )
 
-    env_factory = EnvFactoryRegistered(
-        task=task, venv_type=VectorEnvType.DUMMY, training_seed=0, test_seed=10
-    )
+    env_factory = EnvFactoryRegistered(task=task, venv_type=VectorEnvType.DUMMY)
 
     hidden_sizes = (64, 64)
     experiment_builder = (

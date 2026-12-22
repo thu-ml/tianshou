@@ -56,6 +56,10 @@
   episode ended, and no longer change the hidden state returned by the policy.
 * `Collector` now reports the full episode length even if the replay buffer wraps or is cleared
   between on-policy updates.
+* `Collector.collect()` now raises a `ValueError` when both `n_step` and `n_episode` are given,
+  as documented. Previously collection stopped at whichever was reached first and reset every
+  environment, but kept the observations from before that reset, so the next step-based
+  collection recorded a transition that never happened or raised an `IndexError`.
 * `AsyncCollector` no longer raises an `IndexError` on the first step of random collection or
   with a stateless policy such as `DiscreteQLearningPolicy` with an MLP. Policy and hidden-state
   fields can first appear on later steps, even when only one environment is ready. Action
@@ -74,6 +78,9 @@
 * `TensorboardLogger` and `WandbLogger` now count `training_interval` and `test_interval` from
   the restored env step after `restore_data()`. When resuming with `resume_from_log=True`, they
   used to log the first training collection and the first test regardless of these intervals.
+* If you start your own W&B run, pass `sync_tensorboard=True` to `wandb.init()` before opening
+  the writer. For an active run with sync off, the `WandbLogger` constructor now tells you
+  how to enable it on that run ([#1222](https://github.com/thu-ml/tianshou/issues/1222)).
 * `ReplayBuffer.add` and `ReplayBufferManager.add` now raise `ValueError` listing missing
   fields. Update handlers that caught `AttributeError` or `AssertionError` for these errors.
   Pass both `terminated` and `truncated`. The buffer derives `done` from them
@@ -146,6 +153,10 @@
 * `OUNoise` continues the process between calls when `size` is a list such as `[3]` and
   the shape is unchanged. It used to compare the stored shape, a tuple, with the list, so
   the process restarted from zero on every call.
+* `tianshou.highlevel.experiment` can be imported without the extra `eval`. A plain
+  `pip install tianshou` failed with `No module named 'joblib'` for every high-level experiment.
+  `joblib` is now only needed for the joblib launcher, and `rliable` for the analysis of
+  multiple experiments in `ExperimentBuilder.build_and_run`.
 * Adding two `Batch` objects with `+` or `+=` now matches fields by name at each level.
   Different key orders used to silently mix up values. Unmatched names raise `ValueError`.
   At a matching key, `Batch()` on the left stays empty. Adding a number is unchanged.
@@ -163,12 +174,23 @@
   is empty, for example `update(sample_size=None)` when no frame stack is complete, now raises a
   `ValueError` instead of running on zero samples.
 
+## Replay and data collection
+
+* `PrioritizedReplayBuffer` now uses its own RNG, including for vector and frame-stack
+  sampling. Pass `random_seed` when creating a buffer to choose its sampling sequence.
+  Training traces may change. Older vector checkpoints retain the manager's saved RNG,
+  which may still be at the default seed (42).
+
 ## Documentation
 
 * The network API reference now matches the constructor signatures and explains how
   `MLP`, `Net` and `BranchingNet` apply normalization and activation to hidden layers.
 * The documentation for `OnlineTrainingConfig.test_in_training` now links to
   `ExperimentBuilder.with_epoch_stop_callback`.
+* The quick start examples in the README, the user guide and `examples/discrete` run again.
+  They passed the removed seed parameters to `EnvFactoryRegistered`, lacked imports and did not
+  reset the collector used for watching the agent. `mujoco_trpo_hl.py` now uses `return_scaling`
+  instead of a parameter that `TRPOParams` does not have.
 
 ## Development environment
 

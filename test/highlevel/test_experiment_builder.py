@@ -1,3 +1,6 @@
+import subprocess
+import sys
+
 import pytest
 
 from test.highlevel.env_factory import ContinuousTestEnvFactory, DiscreteTestEnvFactory
@@ -12,6 +15,7 @@ from tianshou.highlevel.experiment import (
     DiscreteSACExperimentBuilder,
     DQNExperimentBuilder,
     ExperimentBuilder,
+    ExperimentCollection,
     ExperimentConfig,
     IQNExperimentBuilder,
     OffPolicyExperimentBuilder,
@@ -142,3 +146,28 @@ def test_experiment_builder_discrete_default_params(
     experiment = builder.build()
     experiment.run(run_name="test")
     print(experiment)
+
+
+def test_experiment_module_does_not_require_eval_extra() -> None:
+    """A plain installation lacks joblib and rliable, which are only needed for multiple experiments."""
+    code = (
+        "import sys; sys.modules.update({'joblib': None, 'rliable': None}); "
+        "import tianshou.highlevel.experiment"
+    )
+    subprocess.run([sys.executable, "-c", code], check=True)
+
+
+def test_missing_eval_extra_is_reported_before_training(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, "rliable", None)
+    monkeypatch.delitem(sys.modules, "tianshou.evaluation.rliable_evaluation", raising=False)
+
+    def fail_if_run(*_: object) -> None:
+        pytest.fail("Experiments should not have been run")
+
+    monkeypatch.setattr(ExperimentCollection, "run", fail_if_run)
+    builder = DQNExperimentBuilder(
+        experiment_config=ExperimentConfig(persistence_enabled=False),
+        env_factory=DiscreteTestEnvFactory(),
+    )
+    with pytest.raises(ModuleNotFoundError, match="rliable"):
+        builder.build_and_run(num_experiments=2)

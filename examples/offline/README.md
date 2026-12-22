@@ -134,26 +134,29 @@ Note that CRR itself does not work well in Atari tasks but adding CQL loss/regul
 
 ### RL Unplugged Data
 
-We provide a script to convert the Atari datasets
-of [RL Unplugged](https://github.com/deepmind/deepmind-research/tree/master/rl_unplugged) to Tianshou ReplayBuffer.
+Run both commands from the repository root. The
+[RL Unplugged](https://github.com/deepmind/deepmind-research/tree/master/rl_unplugged) converter requires TensorFlow.
+The BCQ example needs the Atari dependencies and imports `d4rl` through `examples.offline.utils`.
 
-For example, the following command will download the first shard of the first run of Breakout game to
-`~/.rl_unplugged/datasets/Breakout/run_1-00001-of-00100` then convert it to a `tianshou.data.ReplayBuffer` and save it
-to `~/.rl_unplugged/buffers/Breakout/run_1-00001-of-00100.hdf5` (use `--dataset-dir` and `--buffer-dir` to change the
-default directories):
+This example downloads shard 1 of Breakout run 1 (shards start at 0). By default, the converter caches the raw shard
+at `~/.rl_unplugged/cache/Breakout/run_1-00001-of-00100` and writes the converted HDF5 file to
+`~/.rl_unplugged/datasets/Breakout/run_1-00001-of-00100.hdf5`. Use `--cache_dir` and `--dataset_dir` to change
+these directories. If set, `RLU_CACHE_DIR` and `RLU_DATASET_DIR` override the respective flags.
+If you change the output directory, update `--load_buffer_name` in the BCQ command below to match.
 
 ```bash
-python3 convert_rl_unplugged_atari.py --task Breakout --run-id 1 --shard-id 1
+python3 -m examples.offline.convert_rl_unplugged_atari --task Breakout --run_id 1 --shard_id 1
 ```
 
-Then you can use it to train an agent by:
+Train a BCQ agent with the converted file.
 
 ```bash
-python3 atari_bcq.py --task BreakoutNoFrameskip-v4 --load-buffer-name ~/.rl_unplugged/datasets/Breakout/run_1-00001-of-00100.hdf5 --buffer-from-rl-unplugged --epoch 12
+python3 -m examples.offline.atari_bcq --task BreakoutNoFrameskip-v4 \
+  --load_buffer_name ~/.rl_unplugged/datasets/Breakout/run_1-00001-of-00100.hdf5 \
+  --buffer_from_rl_unplugged --epoch 12
 ```
 
 Note:
 
 - Each shard contains about 500k transitions.
-- This conversion script depends on Tensorflow.
 - It takes about 1 hour to process one shard on my machine. YMMV.

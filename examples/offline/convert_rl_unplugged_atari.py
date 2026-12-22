@@ -30,6 +30,7 @@ Every transition in the dataset is a tuple containing the following features:
 
 import os
 from argparse import ArgumentParser, Namespace
+from tempfile import TemporaryDirectory
 
 import h5py
 import numpy as np
@@ -175,24 +176,24 @@ def _tf_example_to_tianshou_batch(tf_example: tf.train.Example) -> Batch:
 
 # Adapted From https://gist.github.com/yanqd0/c13ed29e29432e3cf3e7c38467f42f51
 def download(url: str, fname: str, chunk_size: int | None = 1024) -> None:
-    resp = requests.get(url, stream=True)
-    total = int(resp.headers.get("content-length", 0))
     if os.path.exists(fname):
         print(f"Found cached file at {fname}.")
         return
+
+    # Other conversions must not see a partial shard as a cache hit.
     with (
-        open(fname, "wb") as ofile,
-        tqdm(
-            desc=fname,
-            total=total,
-            unit="iB",
-            unit_scale=True,
-            unit_divisor=1024,
-        ) as bar,
+        requests.get(url, stream=True) as resp,
+        TemporaryDirectory(dir=os.path.dirname(fname)) as tmp,
     ):
-        for data in resp.iter_content(chunk_size=chunk_size):
-            size = ofile.write(data)
-            bar.update(size)
+        resp.raise_for_status()
+        total = int(resp.headers.get("content-length", 0))
+        part = os.path.join(tmp, "shard")
+        with open(part, "wb") as f, tqdm.wrapattr(f, "write", total=total, desc=fname) as progress:
+            for chunk in resp.iter_content(chunk_size=chunk_size):
+                progress.write(chunk)
+        if total and resp.raw.tell() != total:
+            raise OSError(f"Incomplete download of {url}")
+        os.replace(part, fname)
 
 
 def process_shard(url: str, fname: str, ofname: str, maxsize: int = 500000) -> None:
@@ -219,8 +220,10 @@ def process_shard(url: str, fname: str, ofname: str, maxsize: int = 500000) -> N
         if i % 1000 == 0:
             print(f"...{i}", end="", flush=True)
     print("\nDataset size:", i)
+    if i == 0 and maxsize > 0:
+        raise ValueError(f"No transitions in {fname}. Move the cached shard aside and retry.")
     # Following D4RL dataset naming conventions
-    with h5py.File(ofname, "w") as f:
+    with h5py.File(ofname, "x") as f:
         f.create_dataset("observations", data=obs, compression="gzip")
         f.create_dataset("actions", data=act, compression="gzip")
         f.create_dataset("rewards", data=rew, compression="gzip")
@@ -240,16 +243,14 @@ def process_dataset(
     url = f"{URL_PREFIX}/{fn}"
     filepath = f"{download_path}/{fn}"
     ofname = f"{dst_path}/{fn}.hdf5"
+    if os.path.exists(ofname):
+        raise OSError(f"Found existing dataset at {ofname}. Will not overwrite.")
     process_shard(url, filepath, ofname)
 
 
 def main(args: Namespace) -> None:
     if args.task not in ALL_GAMES:
         raise KeyError(f"`{args.task}` is not in the list of games.")
-    fn = _filename(args.run_id, args.shard_id, total_num_shards=args.total_num_shards)
-    dataset_path = os.path.join(args.dataset_dir, args.task, f"{fn}.hdf5")
-    if os.path.exists(dataset_path):
-        raise OSError(f"Found existing dataset at {dataset_path}. Will not overwrite.")
     args.cache_dir = os.environ.get("RLU_CACHE_DIR", args.cache_dir)
     args.dataset_dir = os.environ.get("RLU_DATASET_DIR", args.dataset_dir)
     cache_path = os.path.join(args.cache_dir, args.task)

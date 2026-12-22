@@ -268,6 +268,7 @@ class PrioritizedReplayBufferManager(PrioritizedReplayBuffer, ReplayBufferManage
         #  but it currently leads to infinite recursion. This kind of multiple inheritance with overlapping
         #  interfaces is evil and we should get rid of it
         self.last_index = last_index_from_buffer_manager
+        self._random_state.set_state(buffer_list[0]._random_state.get_state())
 
 
 class HERReplayBufferManager(ReplayBufferManager):
