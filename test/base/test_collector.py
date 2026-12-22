@@ -122,6 +122,18 @@ def test_collector_resets_only_envs_that_continue_before_final_reset(
     collector.close()
 
 
+@pytest.mark.parametrize(("n_step", "n_episode"), [(100, 1), (10, 0), (0, 10)])
+def test_collector_rejects_n_step_and_n_episode_together(
+    collector_with_single_env: Collector[CollectStats],
+    n_step: int,
+    n_episode: int,
+) -> None:
+    collector = collector_with_single_env
+    with pytest.raises(ValueError, match="Only one of n_step and n_episode"):
+        collector.collect(n_step=n_step, n_episode=n_episode)
+    assert len(collector.buffer) == 0
+
+
 def test_collector_retry_after_buffer_error(
     collector_with_single_env: Collector[CollectStats],
 ) -> None:

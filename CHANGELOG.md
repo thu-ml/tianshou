@@ -56,6 +56,10 @@
   episode ended, and no longer change the hidden state returned by the policy.
 * `Collector` now reports the full episode length even if the replay buffer wraps or is cleared
   between on-policy updates.
+* `Collector.collect()` now raises a `ValueError` when both `n_step` and `n_episode` are given,
+  as documented. Previously collection stopped at whichever was reached first and reset every
+  environment, but kept the observations from before that reset, so the next step-based
+  collection recorded a transition that never happened or raised an `IndexError`.
 * `AsyncCollector` no longer raises an `IndexError` on the first step of random collection or
   with a stateless policy such as `DiscreteQLearningPolicy` with an MLP. Policy and hidden-state
   fields can first appear on later steps, even when only one environment is ready. Action
