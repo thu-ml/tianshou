@@ -61,7 +61,7 @@ def main(
                 gamma=0.99,
                 gae_lambda=0.95,
                 action_bound_method="clip",
-                return_standardization=True,
+                return_scaling=True,
                 advantage_normalization=True,
                 optim_critic_iters=20,
                 max_kl=0.01,

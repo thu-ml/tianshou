@@ -37,7 +37,6 @@ from tianshou.algorithm import Algorithm
 from tianshou.data import BaseCollector, Collector, CollectStats, InfoStats
 from tianshou.env import BaseVectorEnv
 from tianshou.evaluation.launcher import ExpLauncher, RegisteredExpLauncher
-from tianshou.evaluation.rliable_evaluation import load_and_eval_experiment
 from tianshou.highlevel.algorithm import (
     A2CAlgorithmFactory,
     AlgorithmFactory,
@@ -726,8 +725,14 @@ class ExperimentBuilder(ABC, Generic[TTrainingConfig]):
         :param launcher: the launcher (or the corresponding enum value) to use for running the experiments
         :param perform_rliable_analysis: whether to perform rliable analysis on the results (only applicable if
             `num_experiments > 1`). This will show plots and store them in the persistence directory.
+            Requires the extra `eval`.
         :return: list of results, one per experiment
         """
+        if perform_rliable_analysis and num_experiments > 1:
+            # import before running the experiments, such that a missing optional dependency
+            # (extra `eval`) is reported before any training is done
+            from tianshou.evaluation.rliable_evaluation import load_and_eval_experiment
+
         collection = self.build_seeded_collection(num_experiments)
         successful_experiment_stats = collection.run(launcher)
         num_successful_experiments = len(successful_experiment_stats)

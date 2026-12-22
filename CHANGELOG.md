@@ -153,6 +153,10 @@
 * `OUNoise` continues the process between calls when `size` is a list such as `[3]` and
   the shape is unchanged. It used to compare the stored shape, a tuple, with the list, so
   the process restarted from zero on every call.
+* `tianshou.highlevel.experiment` can be imported without the extra `eval`. A plain
+  `pip install tianshou` failed with `No module named 'joblib'` for every high-level experiment.
+  `joblib` is now only needed for the joblib launcher, and `rliable` for the analysis of
+  multiple experiments in `ExperimentBuilder.build_and_run`.
 * Adding two `Batch` objects with `+` or `+=` now matches fields by name at each level.
   Different key orders used to silently mix up values. Unmatched names raise `ValueError`.
   At a matching key, `Batch()` on the left stays empty. Adding a number is unchanged.
@@ -176,6 +180,10 @@
   `MLP`, `Net` and `BranchingNet` apply normalization and activation to hidden layers.
 * The documentation for `OnlineTrainingConfig.test_in_training` now links to
   `ExperimentBuilder.with_epoch_stop_callback`.
+* The quick start examples in the README, the user guide and `examples/discrete` run again.
+  They passed the removed seed parameters to `EnvFactoryRegistered`, lacked imports and did not
+  reset the collector used for watching the agent. `mujoco_trpo_hl.py` now uses `return_scaling`
+  instead of a parameter that `TRPOParams` does not have.
 
 ## Development environment
 
