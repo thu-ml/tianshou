@@ -119,7 +119,7 @@ class MultiRunExperimentResult:
 
         :param exp_dir: The directory from where the experiment results are restored.
         :param exp_name: The name of the experiment. If not passed, will be inferred from the experiment directory name.
-        :param max_env_step: The maximum number of environment steps to consider. If None, all data is considered.
+        :param max_env_step: Keep measurements at or before this environment step. If None, no budget is applied.
             Note: if the experiments have different numbers of steps, the minimum number is used.
         """
         test_episode_returns_RE = []
@@ -199,23 +199,22 @@ class MultiRunExperimentResult:
             raise RuntimeError(f"No test or train data found in {exp_dir}.")
 
         min_training_data_len = min([len(arr) for arr in training_episode_returns_RE])
-        if max_env_step is not None:
-            min_training_data_len = min(min_training_data_len, max_env_step)
         min_test_data_len = min([len(arr) for arr in test_episode_returns_RE])
-        if max_env_step is not None:
-            min_test_data_len = min(min_test_data_len, max_env_step)
 
         assert test_env_steps_E is not None
         assert training_env_steps_E is not None
 
+        if max_env_step is not None:
+            min_test_data_len = min(
+                min_test_data_len,
+                int(np.searchsorted(test_env_steps_E, max_env_step, side="right")),
+            )
+            min_training_data_len = min(
+                min_training_data_len,
+                int(np.searchsorted(training_env_steps_E, max_env_step, side="right")),
+            )
         test_env_steps_E = test_env_steps_E[:min_test_data_len]
         training_env_steps_E = training_env_steps_E[:min_training_data_len]
-        if max_env_step:
-            # find the index at which the maximum env step is reached with searchsorted
-            min_test_data_len = int(np.searchsorted(test_env_steps_E, max_env_step))
-            min_training_data_len = int(np.searchsorted(training_env_steps_E, max_env_step))
-            test_env_steps_E = test_env_steps_E[:min_test_data_len]
-            training_env_steps_E = training_env_steps_E[:min_training_data_len]
 
         test_episode_returns_RE = np.array(
             [arr[:min_test_data_len] for arr in test_episode_returns_RE]

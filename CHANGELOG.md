@@ -1,5 +1,10 @@
 # Unreleased
 
+## Evaluation
+
+* The rliable result loader includes measurements exactly at `max_env_step`,
+  including the initial evaluation at step zero.
+
 ## Algorithms and training
 
 * `C51Policy`, and thus `RainbowDQN`, now uses the noise of `NoisyLinear` layers when collecting
