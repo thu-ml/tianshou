@@ -70,13 +70,13 @@ def test_sparse_returns_use_their_own_event_step(tmp_path: Path) -> None:
         logger.log_training_data({"n_collected_steps": 1}, 1)
         logger.log_training_data(_stats(21), 2)
 
-    for budget, expected_steps, expected_returns in (
-        (1, [], []),
-        (2, [2], [21]),
-    ):
-        result = MultiRunExperimentResult.load_from_disk(str(tmp_path), max_env_step=budget)
-        np.testing.assert_array_equal(result.training_env_steps_E, expected_steps)
-        np.testing.assert_array_equal(result.training_episode_returns_RE, [expected_returns])
+    before = MultiRunExperimentResult.load_from_disk(str(tmp_path), max_env_step=1)
+    np.testing.assert_array_equal(before.training_env_steps_E, [])
+    np.testing.assert_array_equal(before.training_episode_returns_RE, [[]])
+
+    exact = MultiRunExperimentResult.load_from_disk(str(tmp_path), max_env_step=2)
+    np.testing.assert_array_equal(exact.training_env_steps_E, [2])
+    np.testing.assert_array_equal(exact.training_episode_returns_RE, [[21]])
 
 
 def test_large_event_step_keeps_integer_precision(tmp_path: Path) -> None:
