@@ -2,8 +2,9 @@
 
 ## Evaluation
 
-* The rliable result loader includes measurements exactly at `max_env_step`,
-  including the initial evaluation at step zero.
+* The rliable result loader keeps restored TensorBoard returns up to and
+  including `max_env_step` in each run. It requires matching step labels
+  before combining finite-budget results across runs.
 
 ## Algorithms and training
 

@@ -6,7 +6,7 @@ import json
 import os
 from collections.abc import Iterator
 from dataclasses import asdict, dataclass, fields
-from typing import Literal, cast
+from typing import Literal
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -14,11 +14,54 @@ import scipy.stats as sst
 from rliable import library as rly
 from rliable import plot_utils
 from sensai.util import logging
+from tensorboard.backend.event_processing.event_accumulator import EventAccumulator
 
 from tianshou.utils import TensorboardLogger
 from tianshou.utils.logger.logger_base import DataScope
 
 log = logging.getLogger(__name__)
+
+
+def _load_budgeted_returns(
+    exp_dir: str,
+    max_env_step: int,
+) -> dict[DataScope, tuple[np.ndarray, np.ndarray]]:
+    runs: dict[DataScope, list[tuple[np.ndarray, np.ndarray]]] = {
+        DataScope.TEST: [],
+        DataScope.TRAINING: [],
+    }
+    reward_tags = {scope: f"{scope}/returns_stat/mean" for scope in runs}
+    with os.scandir(exp_dir) as entries:
+        for entry in entries:
+            if entry.name.startswith(".") or not entry.is_dir():
+                continue
+            accumulator = EventAccumulator(entry.path)
+            accumulator.Reload()
+            tags = set(accumulator.scalars.Keys())
+            if not tags:
+                raise ValueError(f"Could not restore data from {entry.path}.")
+            if tags.isdisjoint(reward_tags.values()):
+                continue
+            for scope, tag in reward_tags.items():
+                events = accumulator.Scalars(tag) if tag in tags else []
+                kept = [event for event in events if event.step <= max_env_step]
+                steps = np.array([event.step for event in kept], dtype=np.int64)
+                scores = np.array([event.value for event in kept])
+                runs[scope].append((steps, scores))
+
+    if not runs[DataScope.TEST]:
+        raise RuntimeError(f"No test or train data found in {exp_dir}.")
+
+    result = {}
+    for scope, scope_runs in runs.items():
+        length = min(len(scores) for _, scores in scope_runs)
+        steps = scope_runs[0][0][:length]
+        if any(not np.array_equal(steps, run_steps[:length]) for run_steps, _ in scope_runs[1:]):
+            raise ValueError(
+                f"Runs in {exp_dir} have different {scope} return steps through the budget."
+            )
+        result[scope] = steps, np.array([scores[:length] for _, scores in scope_runs])
+    return result
 
 
 @dataclass
@@ -119,9 +162,26 @@ class MultiRunExperimentResult:
 
         :param exp_dir: The directory from where the experiment results are restored.
         :param exp_name: The name of the experiment. If not passed, will be inferred from the experiment directory name.
-        :param max_env_step: Keep measurements at or before this environment step. If None, no budget is applied.
-            Note: if the experiments have different numbers of steps, the minimum number is used.
+        :param max_env_step: Keep restored TensorBoard return measurements at or before this step
+            in each run. Use the shortest filtered run in each scope and require matching steps
+            across those measurements. If None, no budget is applied.
         """
+        if exp_name is None:
+            exp_name = os.path.basename(os.path.normpath(exp_dir))
+
+        if max_env_step is not None:
+            budgeted = _load_budgeted_returns(exp_dir, max_env_step)
+            test_steps, test_returns = budgeted[DataScope.TEST]
+            training_steps, training_returns = budgeted[DataScope.TRAINING]
+            return cls(
+                exp_dir=exp_dir,
+                exp_name=exp_name,
+                test_episode_returns_RE=test_returns,
+                training_episode_returns_RE=training_returns,
+                test_env_steps_E=test_steps,
+                training_env_steps_E=training_steps,
+            )
+
         test_episode_returns_RE = []
         training_episode_returns_RE = []
         test_env_steps_E = None
@@ -130,9 +190,6 @@ class MultiRunExperimentResult:
         training_env_steps_E = None
         """The number of steps of the training run,
         will try extracting it from the loaded stats or from loaded arrays."""
-
-        if exp_name is None:
-            exp_name = os.path.basename(os.path.normpath(exp_dir))
 
         from tianshou.highlevel.experiment import Experiment
 
@@ -204,15 +261,6 @@ class MultiRunExperimentResult:
         assert test_env_steps_E is not None
         assert training_env_steps_E is not None
 
-        if max_env_step is not None:
-            min_test_data_len = min(
-                min_test_data_len,
-                int(np.searchsorted(test_env_steps_E, max_env_step, side="right")),
-            )
-            min_training_data_len = min(
-                min_training_data_len,
-                int(np.searchsorted(training_env_steps_E, max_env_step, side="right")),
-            )
         test_env_steps_E = test_env_steps_E[:min_test_data_len]
         training_env_steps_E = training_env_steps_E[:min_training_data_len]
 
@@ -426,7 +474,7 @@ class MultiRunExperimentResult:
         iqm_scores_dict, iqm_confidence_intervals_dict = self._compute_iqm_scores(scope=scope)
         iqm_scores = iqm_scores_dict[self.exp_name]
         iqm_confidence_intervals = iqm_confidence_intervals_dict[self.exp_name]
-        for i, env_step in enumerate(env_steps_E):
+        for i, env_step in enumerate(env_steps_E.tolist()):
             returns_R = returns_RE[:, i]
             returns_mean, returns_std = np.mean(returns_R), np.std(returns_R)
             yield EvaluationSequenceEntry(
@@ -455,19 +503,20 @@ def load_and_eval_experiment(
     :param save_as_json: whether to save the evaluation results as a JSON file (in a format compatible by the Tianshou
           benchmarking visualization) in the experiment directory.
     :param scope: The scope of the evaluation (training or test) or 'both'.
-    :param max_env_step: The maximum number of environment steps to consider. If None, all data is considered.
-            Note: if the experiments have different numbers of steps, the minimum number is used.
+    :param max_env_step: The inclusive step budget for restored TensorBoard returns. See
+        :meth:`MultiRunExperimentResult.load_from_disk` for how runs are aligned.
     """
     rliable_result = MultiRunExperimentResult.load_from_disk(log_dir, max_env_step=max_env_step)
-    scopes = [scope]
-    if scope == "both":
-        scopes = [DataScope.TEST, DataScope.TRAINING]
-    for scope in scopes:
-        scope = cast(DataScope, scope)
+    scopes = [DataScope.TEST, DataScope.TRAINING] if scope == "both" else [scope]
+    for requested_scope in scopes:
+        _, returns = rliable_result._get_env_steps_and_returns(scope=requested_scope)
+        if not returns.size:
+            raise ValueError(f"No {requested_scope} return measurements to evaluate in {log_dir}.")
+    for requested_scope in scopes:
         rliable_result.eval_results(
             show_plots=show_plots,
             save_plots=save_plots,
             save_as_json=save_as_json,
-            scope=scope,
+            scope=requested_scope,
         )
     return rliable_result
