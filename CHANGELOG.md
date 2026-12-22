@@ -163,6 +163,13 @@
   older checkpoint, check its optimizer's parameter groups after loading. Set any negative
   learning rate to zero before the first update.
 
+## Replay and data collection
+
+* `PrioritizedReplayBuffer` now uses its own RNG, including for vector and frame-stack
+  sampling. Pass `random_seed` when creating a buffer to choose its sampling sequence.
+  Training traces may change. Older vector checkpoints retain the manager's saved RNG,
+  which may still be at the default seed (42).
+
 ## Documentation
 
 * The network API reference now matches the constructor signatures and explains how
