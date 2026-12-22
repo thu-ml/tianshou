@@ -14,10 +14,10 @@
   files cannot always be repaired automatically. If loading warns, rebuild before sampling,
   copying or resaving: give `add()` independently verified original transitions in each
   worker's chronological order, with the original `obs_next` whenever it was provided.
-  This also applies when the buffer uses `ignore_obs_next=True`. Do not assume indexed
-  parent rows contain those originals: they can include relabeled goals/rewards or
-  reconstructed next observations, and `old[:]` invokes sampling. Some checkpoints are
-  unrecoverable without the original collected data.
+  This also applies with `ignore_obs_next=True`. For retained rows, restore any collector
+  MC return columns separately with `set_array_at_key` at the new indices returned by `add()`.
+  Reading the old buffer by index can give relabeled values or a reconstructed `obs_next`.
+  `old[:]` samples the buffer. Some files cannot be recovered without the original transitions.
 * `C51Policy`, and thus `RainbowDQN`, now uses the noise of `NoisyLinear` layers when collecting
   training data. The collector computes actions in eval mode, in which these layers only use their
   mean weights, so noisy networks never explored: with `eps_training=0`, training data was collected

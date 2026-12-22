@@ -5,6 +5,7 @@ import warnings
 from copy import deepcopy
 from pathlib import Path
 from typing import Any, cast
+from unittest.mock import patch
 
 import gymnasium as gym
 import h5py
@@ -901,9 +902,7 @@ def test_update_from_vector_preserves_worker_boundary(terminated: bool, capacity
 
 @pytest.mark.parametrize("source_kind", ["single", "vector", "cached"])
 @pytest.mark.parametrize("depth", [1, 14])
-def test_update_avoids_recursive_batch_length(
-    source_kind: str, depth: int, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_update_avoids_recursive_batch_length(source_kind: str, depth: int) -> None:
     nested_info: Any = np.array([1])
     for _ in range(depth):
         nested_info = {"nested": nested_info}
@@ -916,6 +915,7 @@ def test_update_avoids_recursive_batch_length(
         truncated=[False],
         info=nested_info,
     )
+    expected = Batch(deepcopy(row), done=[True], policy=Batch())
     source: ReplayBuffer = ReplayBuffer(1)
     if source_kind == "vector":
         source = VectorReplayBuffer(2, 2)
@@ -926,24 +926,17 @@ def test_update_avoids_recursive_batch_length(
         CachedReplayBuffer(ReplayBuffer(1), 1, 1) if source_kind == "cached" else ReplayBuffer(1)
     )
     if source_kind == "cached":
-        destination.add(row)
-    calls = 0
-    original_len = Batch.__len__
+        destination.add(Batch(Batch.empty(row), truncated=[True]))
 
-    def counted_len(batch: Batch) -> int:
-        nonlocal calls
-        calls += 1
-        return original_len(batch)
-
-    with monkeypatch.context() as patcher:
-        patcher.setattr(Batch, "__len__", counted_len)
+    with patch.object(Batch, "__len__", return_value=1) as length:
         if source_kind == "cached":
             destination.add(row)
         else:
             destination.update(source)
-    assert calls == 0
-    np.testing.assert_array_equal(np.asarray(destination[0].obs), 42)
-    np.testing.assert_array_equal(destination[0].rew, 1)
+    length.assert_not_called()
+    copied, slots = destination.sample(0)
+    assert slots.tolist() == [0]
+    assert copied == expected
 
 
 def test_update_from_vector_with_no_eligible_frames() -> None:
