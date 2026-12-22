@@ -1,5 +1,5 @@
 from collections.abc import Sequence
-from typing import Union, cast
+from typing import Any, Union, cast
 
 import numpy as np
 from numba import njit
@@ -52,6 +52,12 @@ class ReplayBufferManager(ReplayBuffer):
         self.last_index = np.array(last_index)
         self._compile()
         self._meta: RolloutBatchProtocol
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        super().__setstate__(state)
+        if self._meta.get_keys():
+            for offset, buf in zip(self._offset, self.buffers, strict=True):
+                buf._meta = self._meta[offset : offset + buf.maxsize]
 
     @property
     @override
@@ -132,7 +138,7 @@ class ReplayBufferManager(ReplayBuffer):
     def _get_update_indices(self) -> np.ndarray:
         return np.concatenate(
             [
-                buf._get_update_indices() + offset
+                ReplayBuffer.sample_indices(buf, 0) + offset
                 for offset, buf in zip(self._offset, self.buffers, strict=True)
             ]
         )
@@ -140,7 +146,7 @@ class ReplayBufferManager(ReplayBuffer):
     def _restore_original_data(self, batch: RolloutBatchProtocol, indices: np.ndarray) -> None:
         row_start = 0
         for offset, buf in zip(self._offset, self.buffers, strict=True):
-            row_end = row_start + len(buf)
+            row_end = row_start + len(ReplayBuffer.sample_indices(buf, 0))
             buf._restore_original_data(
                 batch[row_start:row_end], indices[row_start:row_end] - offset
             )

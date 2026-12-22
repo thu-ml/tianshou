@@ -6,7 +6,9 @@
   and managers containing HER buffers. Enumerating a HER source's indices could relabel its
   episodes, and those temporary training targets were then permanently stored in the
   destination. Copying applies cached originals only to copied rows, leaving the source's
-  sampled goals, rewards and random state unchanged, including after a pickle round trip.
+  sampled goals, rewards and random state unchanged. Restoring HER fields preserves extra
+  columns such as collector MC returns. Managers retain their per-child frame-stack filter,
+  and rebind child storage after pickle/HDF5 loading without discarding pending HER caches.
 * `C51Policy`, and thus `RainbowDQN`, now uses the noise of `NoisyLinear` layers when collecting
   training data. The collector computes actions in eval mode, in which these layers only use their
   mean weights, so noisy networks never explored: with `eps_training=0`, training data was collected

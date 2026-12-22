@@ -339,13 +339,14 @@ class ReplayBuffer:
         )
 
     def _restore_original_data(self, batch: RolloutBatchProtocol, indices: np.ndarray) -> None:
-        """Replace copied rows with cached originals without changing the source."""
+        """Restore original fields in copied rows without changing the source."""
 
     def update(self, buffer: "ReplayBuffer") -> np.ndarray:
         """Move the data from the given buffer to current buffer.
 
         Copies original transitions, not temporary HER goals and rewards, without
         resampling the source or changing its pending training targets.
+        For managers, each child's existing frame-stack availability filter is kept.
         Return the updated indices. If update fails, return an empty array.
         """
         if len(buffer) == 0 or self.maxsize == 0:

@@ -132,10 +132,14 @@ class HERReplayBuffer(ReplayBuffer):
             indices, self._altered_indices, return_indices=True
         )
         cache_index = cast(IndexType, np.unravel_index(cache_indices, self._altered_indices.shape))
-        batch[batch_indices] = Batch(self._original_meta)[cache_index]
+        original = Batch(self._original_meta)[cache_index]
+        batch.rew[batch_indices] = original.rew
+        keys = ("obs", "obs_next") if self._save_obs_next else ("obs",)
+        for key in keys:
+            batch[key]["desired_goal"][batch_indices] = original[key]["desired_goal"]
 
     def _restore_cache(self) -> None:
-        """Write cached original meta back to `self._meta`.
+        """Write cached original goals and rewards back to `self._meta`.
 
         It's called everytime before 'writing', 'sampling' or 'saving' the buffer.
         """
@@ -144,7 +148,11 @@ class HERReplayBuffer(ReplayBuffer):
 
         if self._altered_indices.size == 0:
             return
-        self._meta[self._altered_indices] = self._original_meta
+        original = Batch(self._original_meta)
+        self._meta.rew[self._altered_indices] = original.rew
+        keys = ("obs", "obs_next") if self._save_obs_next else ("obs",)
+        for key in keys:
+            self._meta[key]["desired_goal"][self._altered_indices] = original[key]["desired_goal"]
         # Clean
         self._original_meta = Batch()
         self._altered_indices = np.array([])
@@ -185,6 +193,12 @@ class HERReplayBuffer(ReplayBuffer):
         result = super().add(batch, buffer_ids)
         store_next_achieved_goal(self, next_goal, result[0])
         return result
+
+    def _update_state_pre_add(
+        self, rew: float | np.ndarray, done: bool
+    ) -> tuple[int, float, int, int]:
+        self._restore_cache()
+        return super()._update_state_pre_add(rew, done)
 
     def sample_indices(self, batch_size: int | None) -> np.ndarray:
         """Get a random sample of index with size = batch_size.
