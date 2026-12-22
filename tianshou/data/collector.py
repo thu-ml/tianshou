@@ -1046,6 +1046,20 @@ class Collector(BaseCollector[TCollectStats], Generic[TCollectStats]):
                     )
 
                     ep_index_array = self.buffer.get_buffer_indices(ep_start_idx, ep_stop_idx)
+                    if ep_start_idx == ep_stop_idx:
+                        # Equal bounds are ambiguous. Only recover a full lap if every
+                        # transition in the episode still fits in this subbuffer.
+                        edges = self.buffer.subbuffer_edges
+                        right = np.searchsorted(edges, ep_start_idx, side="right")
+                        lower, upper = edges[right - 1], edges[right]
+                        # CachedReplayBuffer flushes all completed episodes before hooks run.
+                        # Any later write to the same ring overwrites part of a full lap.
+                        later = insertion_idx_R[local_done_idx + 1 :]
+                        overwritten = np.any((lower <= later) & (later < upper))
+                        if ep_len_R[local_done_idx] == upper - lower and not overwritten:
+                            ep_index_array = np.concatenate(
+                                (np.arange(ep_start_idx, upper), np.arange(lower, ep_stop_idx)),
+                            )
                     ep_batch = cast(EpisodeBatchProtocol, self.buffer[ep_index_array])
 
                     # Step 10

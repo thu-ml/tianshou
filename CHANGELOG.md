@@ -56,6 +56,9 @@
   episode ended, and no longer change the hidden state returned by the policy.
 * `Collector` now reports the full episode length even if the replay buffer wraps or is cleared
   between on-policy updates.
+* `Collector` now passes the complete episode to hooks when it exactly fills a replay
+  subbuffer, wraps back to its starting slot and remains intact. Previously, the empty slice caused
+  `EpisodeRolloutHookMCReturn` to raise an `IndexError`.
 * `Collector.collect()` now raises a `ValueError` when both `n_step` and `n_episode` are given,
   as documented. Previously collection stopped at whichever was reached first and reset every
   environment, but kept the observations from before that reset, so the next step-based
