@@ -512,40 +512,37 @@ class ReplayBuffer:
             available indices, each exactly once, in a random order.
         """
         if batch_size is None:
-            # every available index exactly once; call the base method directly so that
-            # subclasses (e.g. HERReplayBuffer) do not process the indices twice
-            return self._random_state.permutation(ReplayBuffer.sample_indices(self, 0))
-        if self.stack_num == 1 or not self._sample_avail:  # most often case
-            if batch_size > 0:
-                return self._random_state.choice(self._size, batch_size)
-            # TODO: is this behavior really desired?
-            if batch_size == 0:  # construct current available indices
-                return np.concatenate(
-                    [
-                        np.arange(self._insertion_idx, self._size),
-                        np.arange(self._insertion_idx),
-                    ],
-                )
-            return np.array([], int)
+            # shuffle the fresh array in place, so that subclasses (e.g. HERReplayBuffer)
+            # do not process the indices twice
+            indices = self._available_indices()
+            self._random_state.shuffle(indices)
+            return indices
+        if (self.stack_num == 1 or not self._sample_avail) and batch_size > 0:  # most often case
+            return self._random_state.choice(self._size, batch_size)
         # TODO: raise error on negative batch_size instead?
         if batch_size < 0:
             return np.array([], int)
-        # TODO: simplify this code - shouldn't have such a large if-else
-        #  with many returns for handling different stack nums.
-        #  It is also not clear whether this is really necessary - frame stacking usually is handled
-        #  by environment wrappers (e.g. FrameStack) and not by the replay buffer.
+        all_indices = self._available_indices()
+        if batch_size > 0:
+            return self._random_state.choice(all_indices, batch_size)
+        return all_indices
+
+    def _available_indices(self) -> np.ndarray:
+        """Return a new array with all indices that can be sampled, from oldest to newest."""
+        # TODO: is this behavior really desired?
         all_indices = prev_indices = np.concatenate(
             [
                 np.arange(self._insertion_idx, self._size),
                 np.arange(self._insertion_idx),
             ],
         )
+        if self.stack_num == 1 or not self._sample_avail:
+            return all_indices
+        # TODO: simplify this code - frame stacking usually is handled by environment
+        #  wrappers (e.g. FrameStack) and not by the replay buffer.
         for _ in range(self.stack_num - 2):
             prev_indices = self.prev(prev_indices)
-        all_indices = all_indices[prev_indices != self.prev(prev_indices)]
-        if batch_size > 0:
-            return self._random_state.choice(all_indices, batch_size)
-        return all_indices
+        return all_indices[prev_indices != self.prev(prev_indices)]
 
     def sample(self, batch_size: int | None) -> tuple[RolloutBatchProtocol, np.ndarray]:
         """Get a random sample from buffer with size = batch_size.

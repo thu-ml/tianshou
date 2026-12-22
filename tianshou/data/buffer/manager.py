@@ -201,33 +201,38 @@ class ReplayBufferManager(ReplayBuffer):
             # TODO: raise error instead?
             return np.array([], int)
         if batch_size is None:  # all available indices, each exactly once, in a random order
-            return self._random_state.permutation(ReplayBufferManager.sample_indices(self, 0))
+            indices = self._available_indices()
+            self._random_state.shuffle(indices)
+            return indices
         if self._sample_avail and self.stack_num > 1:
-            all_indices = np.concatenate(
-                [
-                    buf.sample_indices(0) + offset
-                    for offset, buf in zip(self._offset, self.buffers, strict=True)
-                ],
-            )
+            all_indices = self._available_indices()
             if batch_size == 0:
                 return all_indices
             return self._random_state.choice(all_indices, batch_size)
         if batch_size == 0:  # get all available indices
-            sample_num = np.zeros(self.buffer_num, int)
-        else:
-            buffer_idx = self._random_state.choice(
-                self.buffer_num,
-                batch_size,
-                p=self._lengths / self._lengths.sum(),
-            )
-            sample_num = np.bincount(buffer_idx, minlength=self.buffer_num)
-            # avoid batch_size > 0 and sample_num == 0 -> get child's all data
-            sample_num[sample_num == 0] = -1
+            return self._available_indices()
+        buffer_idx = self._random_state.choice(
+            self.buffer_num,
+            batch_size,
+            p=self._lengths / self._lengths.sum(),
+        )
+        sample_num: np.ndarray = np.bincount(buffer_idx, minlength=self.buffer_num)
+        # avoid batch_size > 0 and sample_num == 0 -> get child's all data
+        sample_num[sample_num == 0] = -1
 
         return np.concatenate(
             [
                 buf.sample_indices(int(bsz)) + offset
                 for offset, buf, bsz in zip(self._offset, self.buffers, sample_num, strict=True)
+            ],
+        )
+
+    def _available_indices(self) -> np.ndarray:
+        """Return a new array with the available indices of every child buffer."""
+        return np.concatenate(
+            [
+                buf.sample_indices(0) + offset
+                for offset, buf in zip(self._offset, self.buffers, strict=True)
             ],
         )
 

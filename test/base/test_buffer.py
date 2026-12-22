@@ -1974,6 +1974,7 @@ def test_prioritized_sample_avail(
 
     # Only these two rows have a full stack. Their sampling probabilities are 0.2 and 0.8.
     high = size - 1
+    assert sorted(buffer.sample(None)[1]) == [2, high]
     buffer.update_weight(np.array([2, high]), np.array([0.25, 4.0]))
     monkeypatch.setattr(np.random, "rand", lambda size: np.array([0.3, 0.1])[:size])
     np.testing.assert_array_equal(buffer.sample_indices(2), [high, 2])
@@ -1983,6 +1984,7 @@ def test_prioritized_sample_avail(
 
     # Overwriting row 0 leaves row 2 in storage but removes its oldest frame.
     buffer.add(rows[:1], buffer_ids=[0])
+    assert sorted(buffer.sample(None)[1]) == [0, high]
     assert buffer.get_weight(high) == pytest.approx(1.0)
     sampled, _ = buffer.sample(1)
     assert sampled.weight.item() == pytest.approx(1.0)
@@ -2052,39 +2054,33 @@ def test_add_last_frame_requires_obs_next_only_when_stored() -> None:
     assert buffer[0].obs == 2
 
 
-@pytest.mark.parametrize("num_steps", [6, 13])
-def test_sample_indices_none_returns_all_indices_shuffled(num_steps: int) -> None:
-    buffer = ReplayBuffer(10, random_seed=0)
-    for t in range(num_steps):
-        buffer.add(
-            Batch(obs=[t], act=[0], rew=[0.0], terminated=[False], truncated=[False], obs_next=[t])
-        )
-    indices = buffer.sample_indices(None)
-    assert sorted(indices) == list(range(min(num_steps, 10)))
-    assert indices.tolist() != buffer.sample_indices(0).tolist()
-    assert sorted(buffer.sample(None)[1]) == list(range(min(num_steps, 10)))
+@pytest.mark.parametrize("num_steps", [6, 13], ids=["partly_filled", "wrapped"])
+@pytest.mark.parametrize("worker_num", [1, 3])
+def test_sample_indices_none_returns_all_indices_shuffled(
+    worker_num: int, num_steps: int, dummy_rollout_batch: RolloutBatchProtocol
+) -> None:
+    def make_buffer() -> ReplayBuffer:
+        if worker_num == 1:
+            return ReplayBuffer(10, random_seed=0)
+        buffer = VectorReplayBuffer(10 * worker_num, worker_num)
+        buffer._random_state = np.random.RandomState(0)
+        return buffer
 
+    buffer, twin = make_buffer(), make_buffer()
+    rows = Batch.stack([dummy_rollout_batch] * worker_num)
+    for _ in range(num_steps):
+        for each in (buffer, twin):
+            each.add(rows, buffer_ids=np.arange(worker_num))
+    available = sorted(buffer.sample_indices(0))
+    assert len(available) == worker_num * min(num_steps, 10)
 
-@pytest.mark.parametrize("num_steps", [5, 13])
-def test_vector_sample_indices_none_returns_all_indices_shuffled(num_steps: int) -> None:
-    buffer = VectorReplayBuffer(20, 2)
-    for t in range(num_steps):
-        buffer.add(
-            Batch(
-                obs=[t, t],
-                act=[0, 0],
-                rew=[0.0, 0.0],
-                terminated=[False, False],
-                truncated=[False, False],
-                obs_next=[t, t],
-            )
-        )
-    size = min(num_steps, 10)
-    stored = [*range(size), *range(10, 10 + size)]
-    indices = buffer.sample_indices(None)
-    assert sorted(indices) == stored
-    assert indices.tolist() != buffer.sample_indices(0).tolist()
-    assert sorted(buffer.sample(None)[1]) == stored
+    # sample(None) draws from the same stream as sample_indices(None)
+    draws = [buffer.sample_indices(None) for _ in range(4)]
+    twin_draws = [twin.sample(None)[1] for _ in range(4)]
+    for draw, twin_draw in zip(draws, twin_draws, strict=True):
+        assert sorted(draw) == available
+        np.testing.assert_array_equal(draw, twin_draw)
+    assert len({tuple(draw) for draw in draws}) > 1
 
 
 def test_her_sample_none_relabels_once() -> None:

@@ -665,6 +665,12 @@ class Algorithm(torch.nn.Module, Generic[TPolicy, TTrainerParams], ABC):
             return TrainingStats()
         start_time = time.time()
         batch, indices = buffer.sample(sample_size)
+        if len(indices) == 0:
+            raise ValueError(
+                "Cannot update with an empty sample: the replay buffer holds no transition "
+                f"that can be sampled with sample_size={sample_size}. This happens, for "
+                "example, when frame stacking with sample_avail=True and no stack is complete."
+            )
         TraceLogger.log(logger, lambda: f"Updating with batch: indices={pickle_hash(indices)}")
         batch = self._preprocess_batch(batch, buffer, indices)
         with torch_train_mode(self):
