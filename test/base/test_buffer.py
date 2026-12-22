@@ -899,6 +899,53 @@ def test_update_from_vector_preserves_worker_boundary(terminated: bool, capacity
     assert stats.get_loss_stats_dict()["loss"] == pytest.approx(1.0)
 
 
+@pytest.mark.parametrize("source_kind", ["single", "vector", "cached"])
+@pytest.mark.parametrize("depth", [1, 14])
+def test_update_avoids_recursive_batch_length(
+    source_kind: str, depth: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    nested_info: Any = np.array([1])
+    for _ in range(depth):
+        nested_info = {"nested": nested_info}
+    row = Batch(
+        obs=[42],
+        obs_next=[43],
+        act=[0],
+        rew=[1.0],
+        terminated=[True],
+        truncated=[False],
+        info=nested_info,
+    )
+    source: ReplayBuffer = ReplayBuffer(1)
+    if source_kind == "vector":
+        source = VectorReplayBuffer(2, 2)
+        source.add(row, buffer_ids=[0])
+    elif source_kind == "single":
+        source.add(row[0])
+    destination = (
+        CachedReplayBuffer(ReplayBuffer(1), 1, 1) if source_kind == "cached" else ReplayBuffer(1)
+    )
+    if source_kind == "cached":
+        destination.add(row)
+    calls = 0
+    original_len = Batch.__len__
+
+    def counted_len(batch: Batch) -> int:
+        nonlocal calls
+        calls += 1
+        return original_len(batch)
+
+    with monkeypatch.context() as patcher:
+        patcher.setattr(Batch, "__len__", counted_len)
+        if source_kind == "cached":
+            destination.add(row)
+        else:
+            destination.update(source)
+    assert calls == 0
+    np.testing.assert_array_equal(np.asarray(destination[0].obs), 42)
+    np.testing.assert_array_equal(destination[0].rew, 1)
+
+
 def test_update_from_vector_with_no_eligible_frames() -> None:
     """Two individually unstackable workers cannot supply a combined training sample."""
     source = VectorReplayBuffer(8, 2, stack_num=2, sample_avail=True)

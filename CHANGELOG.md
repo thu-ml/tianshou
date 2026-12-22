@@ -11,10 +11,13 @@
   and rebind HER child storage after pickle/HDF5 loading without discarding pending caches.
   Loading legacy managers with pending HER caches emits a warning: older versions could
   detach child storage on resume, so caches may refer to overwritten transitions. Such
-  files cannot always be repaired automatically. Before sampling, copying or resaving,
-  verify the parent rows' rewards and goals against the original collected transitions,
-  then rebuild a fresh buffer using `add()`. Do not assume parent rows are original:
-  a valid pending checkpoint can contain relabeled rewards and goals there.
+  files cannot always be repaired automatically. If loading warns, rebuild before sampling,
+  copying or resaving: give `add()` independently verified original transitions in each
+  worker's chronological order, with the original `obs_next` whenever it was provided.
+  This also applies when the buffer uses `ignore_obs_next=True`. Do not assume indexed
+  parent rows contain those originals: they can include relabeled goals/rewards or
+  reconstructed next observations, and `old[:]` invokes sampling. Some checkpoints are
+  unrecoverable without the original collected data.
 * `C51Policy`, and thus `RainbowDQN`, now uses the noise of `NoisyLinear` layers when collecting
   training data. The collector computes actions in eval mode, in which these layers only use their
   mean weights, so noisy networks never explored: with `eps_training=0`, training data was collected

@@ -67,7 +67,9 @@ class ReplayBufferManager(ReplayBuffer):
                     "Loading a replay manager with a legacy pending HER cache. Original "
                     "transitions cannot be recovered automatically from possibly stale caches. "
                     "Verify stored rewards and goals against original data, then rebuild a "
-                    "fresh buffer with add() before sampling, copying or resaving it.",
+                    "fresh buffer with add(), passing verified original transitions in "
+                    "per-worker order and including original obs_next when supplied, "
+                    "before sampling, copying or resaving it.",
                     RuntimeWarning,
                     stacklevel=2,
                 )
@@ -151,7 +153,7 @@ class ReplayBufferManager(ReplayBuffer):
         """The ReplayBufferManager cannot be updated by any buffer."""
         raise NotImplementedError
 
-    def _get_update_data(self) -> RolloutBatchProtocol:
+    def _get_update_data(self) -> tuple[RolloutBatchProtocol, int]:
         selected = [ReplayBuffer.sample_indices(buf, 0) for buf in self.buffers]
         parts = zip(selected, self._offset, strict=True)
         batch = self._meta[np.concatenate([slots + offset for slots, offset in parts])]
@@ -160,7 +162,7 @@ class ReplayBufferManager(ReplayBuffer):
             row_end = row_start + len(slots)
             buf._restore_original_data(batch[row_start:row_end], slots)
             row_start = row_end
-        return batch
+        return batch, row_start
 
     def add(
         self,

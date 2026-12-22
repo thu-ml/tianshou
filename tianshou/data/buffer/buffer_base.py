@@ -341,11 +341,11 @@ class ReplayBuffer:
     def _restore_original_data(self, batch: RolloutBatchProtocol, indices: np.ndarray) -> None:
         """Restore original fields in copied rows without changing the source."""
 
-    def _get_update_data(self) -> RolloutBatchProtocol:
+    def _get_update_data(self) -> tuple[RolloutBatchProtocol, int]:
         indices = self._get_chronological_indices()
         batch = self._meta[indices]
         self._restore_original_data(batch, indices)
-        return batch
+        return batch, len(indices)
 
     def update(self, buffer: "ReplayBuffer") -> np.ndarray:
         """Move the data from the given buffer to current buffer.
@@ -357,11 +357,11 @@ class ReplayBuffer:
         """
         if len(buffer) == 0 or self.maxsize == 0:
             return np.array([], int)
-        source_data = buffer._get_update_data()
-        if len(source_data) == 0:
+        source_data, row_count = buffer._get_update_data()
+        if row_count == 0:
             return np.array([], int)
         updated_indices = []
-        for _ in range(len(source_data)):
+        for _ in range(row_count):
             updated_indices.append(self._insertion_idx)
             self.last_index[0] = self._insertion_idx
             self._insertion_idx = (self._insertion_idx + 1) % self.maxsize
