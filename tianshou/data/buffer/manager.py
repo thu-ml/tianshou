@@ -129,6 +129,23 @@ class ReplayBufferManager(ReplayBuffer):
         """The ReplayBufferManager cannot be updated by any buffer."""
         raise NotImplementedError
 
+    def _get_update_indices(self) -> np.ndarray:
+        return np.concatenate(
+            [
+                buf._get_update_indices() + offset
+                for offset, buf in zip(self._offset, self.buffers, strict=True)
+            ]
+        )
+
+    def _restore_original_data(self, batch: RolloutBatchProtocol, indices: np.ndarray) -> None:
+        row_start = 0
+        for offset, buf in zip(self._offset, self.buffers, strict=True):
+            row_end = row_start + len(buf)
+            buf._restore_original_data(
+                batch[row_start:row_end], indices[row_start:row_end] - offset
+            )
+            row_start = row_end
+
     def add(
         self,
         batch: RolloutBatchProtocol,

@@ -1,6 +1,7 @@
 import os
 import pickle
 import tempfile
+from copy import deepcopy
 from typing import Any, cast
 
 import h5py
@@ -10,6 +11,7 @@ import pytest
 import torch
 
 from test.base.env import MoveToRightEnv, MyGoalEnv
+from tianshou.algorithm.algorithm_base import Algorithm
 from tianshou.data import (
     Batch,
     CachedReplayBuffer,
@@ -18,6 +20,7 @@ from tianshou.data import (
     PrioritizedReplayBuffer,
     PrioritizedVectorReplayBuffer,
     ReplayBuffer,
+    ReplayBufferManager,
     SegmentTree,
     VectorReplayBuffer,
 )
@@ -567,7 +570,7 @@ def _make_her_buffer(
 
 
 def _add_her_transition(
-    buf: HERReplayBuffer | HERVectorReplayBuffer,
+    buf: ReplayBuffer,
     obs: dict[str, np.ndarray],
     obs_next: dict[str, np.ndarray] | None,
     terminated: bool = False,
@@ -582,7 +585,7 @@ def _add_her_transition(
     batch = Batch(obs=obs, act=0, rew=rew, terminated=terminated, truncated=truncated, info={})
     if obs_next is not None:
         batch.obs_next = obs_next
-    if isinstance(buf, HERVectorReplayBuffer):
+    if isinstance(buf, ReplayBufferManager):
         buf.add(Batch.stack([batch, batch]), buffer_ids=[0, 1])
     elif batched:
         buf.add(Batch.stack([batch]), buffer_ids=[0])
@@ -594,20 +597,30 @@ def _add_her_transition(
 _HER_STORED_REW = 16777217.0
 
 
-@pytest.mark.parametrize("vectorized", [False, True])
+@pytest.mark.parametrize(
+    ("source_kind", "ignore_obs_next"),
+    [("single", False), ("single", True), ("vector", False), ("vector", True), ("manager", False)],
+)
 @pytest.mark.parametrize("destination_her", [False, True])
-@pytest.mark.parametrize("ignore_obs_next", [False, True])
 @pytest.mark.parametrize("previously_sampled", [False, True])
 @pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize("pickle_round_trip", [False, True])
 def test_update_from_her_keeps_original_transitions(
-    vectorized: bool,
+    source_kind: str,
     destination_her: bool,
     ignore_obs_next: bool,
     previously_sampled: bool,
     wrapped: bool,
+    pickle_round_trip: bool,
 ) -> None:
     """Copying a HER buffer must not persist its temporary training goals and rewards."""
-    source = _make_her_buffer(vectorized, 4, ignore_obs_next=ignore_obs_next, stack_num=2)
+    vectorized = source_kind != "single"
+    source: HERReplayBuffer | ReplayBufferManager = _make_her_buffer(
+        vectorized, 4, ignore_obs_next=ignore_obs_next, stack_num=2
+    )
+    if source_kind == "manager":
+        assert isinstance(source, HERVectorReplayBuffer)
+        source = ReplayBufferManager(list(source.buffers))
     for position in range(6 if wrapped else 4):
         _add_her_transition(
             source,
@@ -621,8 +634,14 @@ def test_update_from_her_keeps_original_transitions(
         indices = np.concatenate([indices, indices + 4])
     original = source._meta[indices]
     if previously_sampled:
-        sampled, _ = source.sample(0)
+        sampled, sampled_indices = source.sample(0)
         assert np.any(sampled.rew != original.rew)
+    if pickle_round_trip:
+        source = pickle.loads(pickle.dumps(source))
+    stored = deepcopy(source._meta)
+    children = list(source.buffers) if vectorized else [source]
+    cached = [(deepcopy(child._original_meta), child._altered_indices.copy()) for child in children]
+    random_state = pickle.dumps(np.random.get_state())
 
     destination = (
         _make_her_buffer(False, 10, ignore_obs_next=ignore_obs_next)
@@ -631,6 +650,13 @@ def test_update_from_her_keeps_original_transitions(
     )
     updated = destination.update(source)
     copied = destination._meta[updated]
+    assert source._meta == stored
+    assert pickle.dumps(np.random.get_state()) == random_state
+    for child, (cached_meta, cached_indices) in zip(children, cached, strict=True):
+        assert Batch(child._original_meta) == Batch(cached_meta)
+        np.testing.assert_array_equal(child._altered_indices, cached_indices)
+    if previously_sampled:
+        np.testing.assert_array_equal(source[sampled_indices].rew, sampled.rew)
     assert len(updated) == len(source)
     assert source.stack_num == 2
     assert isinstance(copied.obs, Batch)
@@ -644,9 +670,101 @@ def test_update_from_her_keeps_original_transitions(
         assert isinstance(original.obs_next, Batch)
         np.testing.assert_array_equal(copied.obs_next.desired_goal, original.obs_next.desired_goal)
 
-    sampled, _ = source.sample(0)
-    assert np.any(sampled.rew != original.rew)
+    if not pickle_round_trip:
+        sampled, _ = source.sample(0)
+        assert np.any(sampled.rew != original.rew)
     np.testing.assert_array_equal(destination._meta[updated].rew, original.rew)
+
+
+@pytest.mark.parametrize("source_kind", ["single", "vector", "manager"])
+@pytest.mark.parametrize("pickle_round_trip", [False, True])
+def test_update_from_her_preserves_pending_returns(
+    source_kind: str, pickle_round_trip: bool
+) -> None:
+    """Copying storage must not change returns for an already sampled HER batch."""
+    source: HERReplayBuffer | ReplayBufferManager = _make_her_buffer(
+        source_kind != "single", 4, future_p=None
+    )
+    if source_kind == "manager":
+        assert isinstance(source, HERVectorReplayBuffer)
+        source = ReplayBufferManager(list(source.buffers))
+    for position in range(4):
+        _add_her_transition(
+            source,
+            _her_goal_obs(position),
+            _her_goal_obs(position + 1),
+            terminated=position % 2 == 1,
+        )
+    sampled, indices = source.sample(0)
+    if pickle_round_trip:
+        source = pickle.loads(pickle.dumps(source))
+
+    def target_q_fn(buffer: ReplayBuffer, target_indices: np.ndarray) -> torch.Tensor:
+        return torch.zeros((len(target_indices), 1))
+
+    expected = Algorithm.compute_nstep_return(
+        sampled, source, indices, target_q_fn, gamma=0.9, n_step=2
+    ).returns.clone()
+    assert torch.any(expected > 0)
+
+    destination = ReplayBuffer(len(source))
+    updated = destination.update(source)
+    np.testing.assert_array_equal(destination[updated].rew, 0)
+    actual = Algorithm.compute_nstep_return(
+        sampled, source, indices, target_q_fn, gamma=0.9, n_step=2
+    ).returns
+    torch.testing.assert_close(actual, expected)
+
+
+@pytest.mark.parametrize("pickle_round_trip", [False, True])
+def test_update_from_her_manager_with_unequal_lengths(pickle_round_trip: bool) -> None:
+    """Map child caches to copied rows rather than to padded manager storage."""
+    children: list[ReplayBuffer] = [_make_her_buffer(False, capacity) for capacity in (3, 5, 2)]
+    source = ReplayBufferManager(children)
+    for buffer_id, count in enumerate((4, 2)):
+        for position in range(count):
+            source.add(
+                Batch.stack(
+                    [
+                        Batch(
+                            obs=_her_goal_obs(position),
+                            obs_next=_her_goal_obs(position + 1),
+                            act=buffer_id,
+                            rew=10.0 + position,
+                            terminated=position % 2 == 1,
+                            truncated=False,
+                            info={},
+                        )
+                    ]
+                ),
+                buffer_ids=[buffer_id],
+            )
+    original = source._meta[np.array([1, 2, 0, 3, 4])]
+    source.sample(0)
+    if pickle_round_trip:
+        source = pickle.loads(pickle.dumps(source))
+    stored = deepcopy(source._meta)
+
+    destination = ReplayBuffer(8)
+    updated = destination.update(source)
+
+    assert destination._meta[updated] == original
+    assert source._meta == stored
+
+
+@pytest.mark.parametrize("vectorized", [False, True])
+def test_update_from_her_copies_unstackable_rows(vectorized: bool) -> None:
+    """Copy all stored transitions even when no complete frame stack can be sampled."""
+    source = _make_her_buffer(vectorized, 2, stack_num=3, sample_avail=True)
+    _add_her_transition(source, _her_goal_obs(0), _her_goal_obs(1), terminated=True)
+    assert source.sample_indices(0).size == 0
+    original = source._meta[np.array([0, 2] if vectorized else [0])]
+
+    destination = ReplayBuffer(4)
+    updated = destination.update(source)
+
+    assert len(updated) == len(source)
+    assert destination._meta[updated] == original
 
 
 @pytest.mark.parametrize("ignore_obs_next", [False, True])

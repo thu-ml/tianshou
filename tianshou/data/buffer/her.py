@@ -1,9 +1,10 @@
 from collections.abc import Callable
-from typing import Any, Union
+from typing import Any, Union, cast
 
 import numpy as np
 
 from tianshou.data import Batch, ReplayBuffer
+from tianshou.data.batch import IndexType
 from tianshou.data.types import RolloutBatchProtocol
 
 _SAVED_KEY = "achieved_goal_saved"
@@ -123,6 +124,15 @@ class HERReplayBuffer(ReplayBuffer):
         self.compute_reward_fn = compute_reward_fn
         self._original_meta = Batch()
         self._altered_indices = np.array([])
+
+    def _restore_original_data(self, batch: RolloutBatchProtocol, indices: np.ndarray) -> None:
+        if self._altered_indices.size == 0:
+            return
+        _, batch_indices, cache_indices = np.intersect1d(
+            indices, self._altered_indices, return_indices=True
+        )
+        cache_index = cast(IndexType, np.unravel_index(cache_indices, self._altered_indices.shape))
+        batch[batch_indices] = Batch(self._original_meta)[cache_index]
 
     def _restore_cache(self) -> None:
         """Write cached original meta back to `self._meta`.

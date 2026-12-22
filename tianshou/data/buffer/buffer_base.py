@@ -332,23 +332,29 @@ class ReplayBuffer:
         end_flag = self.done[index] | (index == self.last_index[0])
         return (index + (1 - end_flag)) % self._size
 
-    def _restore_cache(self) -> None:
-        """Undo temporary changes to stored transitions made by sampling."""
+    def _get_update_indices(self) -> np.ndarray:
+        """Return stored rows in chronological order without sampling them."""
+        return np.concatenate(
+            [np.arange(self._insertion_idx, self._size), np.arange(self._insertion_idx)]
+        )
+
+    def _restore_original_data(self, batch: RolloutBatchProtocol, indices: np.ndarray) -> None:
+        """Replace copied rows with cached originals without changing the source."""
 
     def update(self, buffer: "ReplayBuffer") -> np.ndarray:
         """Move the data from the given buffer to current buffer.
 
-        Copies original transitions, not temporary HER goals and rewards.
+        Copies original transitions, not temporary HER goals and rewards, without
+        resampling the source or changing its pending training targets.
         Return the updated indices. If update fails, return an empty array.
         """
         if len(buffer) == 0 or self.maxsize == 0:
             return np.array([], int)
-        stack_num, buffer.stack_num = buffer.stack_num, 1
-        from_indices = buffer.sample_indices(0)  # get all available indices
-        buffer.stack_num = stack_num
-        buffer._restore_cache()
+        from_indices = buffer._get_update_indices()
         if len(from_indices) == 0:
             return np.array([], int)
+        source_data = buffer._meta[from_indices]
+        buffer._restore_original_data(source_data, from_indices)
         updated_indices = []
         for _ in range(len(from_indices)):
             updated_indices.append(self._insertion_idx)
@@ -358,7 +364,7 @@ class ReplayBuffer:
         updated_indices = np.array(updated_indices)
         if len(self._meta.get_keys()) == 0:
             self._meta = create_value(buffer._meta, self.maxsize, stack=False)  # type: ignore
-        self._meta[updated_indices] = buffer._meta[from_indices]
+        self._meta[updated_indices] = source_data
         return updated_indices
 
     def _update_state_pre_add(
