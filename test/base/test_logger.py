@@ -137,3 +137,43 @@ class TestWandbLogger:
         restored_logger.load(SummaryWriter(str(tmp_path)))
         assert restored_logger.restore_data() == (3, 1000, 50)
         assert _log_after_restore(restored_logger, tmp_path) == {"training": [1100], "test": [1100]}
+
+    @staticmethod
+    @pytest.mark.parametrize(
+        ("sync_tensorboard", "disabled"), [(True, False), (False, False), (False, True)]
+    )
+    def test_existing_run_leaves_tensorboard_sync_to_caller(
+        sync_tensorboard: bool,
+        disabled: bool,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        request: pytest.FixtureRequest,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        wandb = pytest.importorskip("wandb")
+        from wandb.integration import tensorboard as wandb_tensorboard
+
+        if wandb.patched["tensorboard"]:
+            pytest.skip("TensorBoard is already patched in this process")
+        run = Mock(disabled=disabled)
+        monkeypatch.setattr(wandb, "run", run)
+        monkeypatch.setattr(wandb, "init", Mock())
+        if sync_tensorboard:
+            wandb_tensorboard.patch(save=False)
+        request.addfinalizer(wandb_tensorboard.unpatch)
+
+        loggers = [WandbLogger(), WandbLogger()]
+        hint = "wandb.tensorboard.patch()"
+        assert caplog.text.count(hint) == (0 if sync_tensorboard or disabled else 2)
+        writer = SummaryWriter(str(tmp_path))
+        for logger in loggers:
+            logger.load(writer)
+        writer.add_scalar("x", 1.0, 0)
+        for logger in loggers:
+            logger.finalize()
+
+        wandb.init.assert_not_called()
+        assert bool(wandb.patched["tensorboard"]) is sync_tensorboard
+        assert [call.args[0] for call in run._tensorboard_callback.call_args_list] == (
+            [str(tmp_path)] if sync_tensorboard else []
+        )
