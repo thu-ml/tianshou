@@ -195,22 +195,8 @@ class ReplayBufferManager(ReplayBuffer):
             np.array(ep_idxs),
         )
 
-    def sample_indices(self, batch_size: int | None) -> np.ndarray:
-        # TODO: simplify this code
-        if batch_size is not None and batch_size < 0:
-            # TODO: raise error instead?
-            return np.array([], int)
-        if batch_size is None:  # all available indices, each exactly once, in a random order
-            indices = self._available_indices()
-            self._random_state.shuffle(indices)
-            return indices
-        if self._sample_avail and self.stack_num > 1:
-            all_indices = self._available_indices()
-            if batch_size == 0:
-                return all_indices
-            return self._random_state.choice(all_indices, batch_size)
-        if batch_size == 0:  # get all available indices
-            return self._available_indices()
+    def _sample_unfiltered(self, batch_size: int) -> np.ndarray:
+        """Draw from each child buffer in proportion to its length."""
         buffer_idx = self._random_state.choice(
             self.buffer_num,
             batch_size,

@@ -1,4 +1,5 @@
 from collections.abc import Callable
+from copy import deepcopy
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -92,37 +93,31 @@ def test_update_without_complete_frame_stack_raises_and_leaves_training_untouche
     add_step(buffer, 0, terminated=False)
     add_step(buffer, 1, terminated=True)
 
-    def snapshot() -> tuple[list[torch.Tensor], list[float], list[float], int]:
-        return (
-            [p.detach().clone() for p in dqn.parameters()],
-            [float(state["step"]) for state in optimizer.state.values()],
-            [group["lr"] for group in optimizer.param_groups],
-            lr_scheduler.last_epoch,
-        )
+    def adam_steps() -> set[float]:
+        return {float(state["step"]) for state in optimizer.state.values()}
 
     with policy_within_training_step(dqn.policy):
         dqn.update(buffer, sample_size=None)
-        assert snapshot()[1] == [1.0] * len(optimizer.state)
+        assert adam_steps() == {1.0}
         # a one-step episode overwrites the first row, so no row has a complete stack
         add_step(buffer, 2, terminated=True)
         assert len(buffer) == 2
         assert buffer.sample_indices(0).size == 0
-        before = snapshot()
+        scheduler_epoch = lr_scheduler.last_epoch
+        before = deepcopy(dqn.state_dict())
         for sample_size in (None, 0):
             with pytest.raises(ValueError, match="empty sample"):
                 dqn.update(buffer, sample_size=sample_size)
-        after = snapshot()
-        for before_param, after_param in zip(before[0], after[0], strict=True):
-            assert torch.equal(before_param, after_param)
-        assert after[1:] == before[1:]  # Adam step counts, learning rates, scheduler position
+            # parameters, Adam state and scheduler state are all unchanged
+            torch.testing.assert_close(dqn.state_dict(), before, rtol=0, atol=0)
 
         # a stack that is complete again trains normally
         add_step(buffer, 3, terminated=False)
         add_step(buffer, 4, terminated=False)
         assert buffer.sample_indices(0).size > 0
         dqn.update(buffer, sample_size=None)
-    assert snapshot()[1] == [2.0] * len(optimizer.state)
-    assert snapshot()[3] == before[3] + 1
+    assert adam_steps() == {2.0}
+    assert lr_scheduler.last_epoch == scheduler_epoch + 1
 
 
 class ScheduledOnPolicyWrapper(OnPolicyWrapperAlgorithm):

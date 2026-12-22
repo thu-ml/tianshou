@@ -518,7 +518,7 @@ class ReplayBuffer:
             self._random_state.shuffle(indices)
             return indices
         if (self.stack_num == 1 or not self._sample_avail) and batch_size > 0:  # most often case
-            return self._random_state.choice(self._size, batch_size)
+            return self._sample_unfiltered(batch_size)
         # TODO: raise error on negative batch_size instead?
         if batch_size < 0:
             return np.array([], int)
@@ -526,6 +526,10 @@ class ReplayBuffer:
         if batch_size > 0:
             return self._random_state.choice(all_indices, batch_size)
         return all_indices
+
+    def _sample_unfiltered(self, batch_size: int) -> np.ndarray:
+        """Draw batch_size indices with replacement when every stored index can be sampled."""
+        return self._random_state.choice(self._size, batch_size)
 
     def _available_indices(self) -> np.ndarray:
         """Return a new array with all indices that can be sampled, from oldest to newest."""

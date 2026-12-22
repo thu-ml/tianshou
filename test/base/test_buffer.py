@@ -1981,12 +1981,12 @@ def test_prioritized_sample_avail(
 
     # Only these two rows have a full stack. Their sampling probabilities are 0.2 and 0.8.
     high = size - 1
-    assert sorted(buffer.sample(None)[1]) == [2, high]
     buffer.update_weight(np.array([2, high]), np.array([0.25, 4.0]))
     sampled, indices = buffer.sample(1)
     assert indices.item() == high
     assert sampled.weight.item() == pytest.approx(0.5)
     np.testing.assert_array_equal(buffer.sample_indices(2), [high, 2])
+    assert sorted(buffer.sample(None)[1]) == [2, high]
 
     # Overwriting row 0 leaves row 2 in storage but removes its oldest frame.
     buffer.add(rows[:1], buffer_ids=[0])
