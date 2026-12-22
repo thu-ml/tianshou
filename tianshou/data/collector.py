@@ -563,6 +563,10 @@ class BaseCollector(Generic[TCollectStats], ABC):
         return collect_stats
 
     def _validate_n_step_n_episode(self, n_episode: int | None, n_step: int | None) -> None:
+        if n_step is not None and n_episode is not None:
+            raise ValueError(
+                f"Only one of n_step and n_episode should be set but got {n_step=}, {n_episode=}.",
+            )
         if not n_step and not n_episode:
             raise ValueError(
                 f"Only one of n_step and n_episode should be set to a value larger than zero "

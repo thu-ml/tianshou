@@ -20,8 +20,19 @@ class WandbLogger(BaseLogger):
     Example of usage:
     ::
 
+        from torch.utils.tensorboard import SummaryWriter
+        from tianshou.utils import WandbLogger
+
+        # If your script calls wandb.init(), pass sync_tensorboard=True there.
         logger = WandbLogger()
-        logger.load(SummaryWriter(log_path))
+        logger.load(SummaryWriter())
+        logger.write("setup/step", 0, {"ready": 1})
+
+    Look for a value of 1 under ``setup/ready`` in your W&B run.
+    If the logger starts the run, it enables sync for you.
+
+    Sync also affects writers opened in later runs in this process.
+    With sync enabled, W&B drops ``step`` on direct ``wandb.log`` calls.
 
     :param training_interval: the log interval in log_training_data().
     :param test_interval: the log interval in log_test_data().
@@ -89,6 +100,11 @@ class WandbLogger(BaseLogger):
         assert wandb_run is not None
         self.wandb_run = wandb_run
         self.wandb_run._label(repo="tianshou")
+        if not wandb_run.disabled and not wandb.patched["tensorboard"]:
+            log.warning(
+                "To enable process-wide TensorBoard sync on this run, call "
+                "`wandb.tensorboard.patch()` before creating a new `SummaryWriter`.",
+            )
         self.tensorboard_logger: TensorboardLogger | None = None
         self.writer: SummaryWriter | None = None
 

@@ -59,6 +59,10 @@
 * `Collector` now passes the complete episode to hooks when it exactly fills a replay
   subbuffer, wraps back to its starting slot and remains intact. Previously, the empty slice caused
   `EpisodeRolloutHookMCReturn` to raise an `IndexError`.
+* `Collector.collect()` now raises a `ValueError` when both `n_step` and `n_episode` are given,
+  as documented. Previously collection stopped at whichever was reached first and reset every
+  environment, but kept the observations from before that reset, so the next step-based
+  collection recorded a transition that never happened or raised an `IndexError`.
 * `AsyncCollector` no longer raises an `IndexError` on the first step of random collection or
   with a stateless policy such as `DiscreteQLearningPolicy` with an MLP. Policy and hidden-state
   fields can first appear on later steps, even when only one environment is ready. Action
@@ -77,6 +81,9 @@
 * `TensorboardLogger` and `WandbLogger` now count `training_interval` and `test_interval` from
   the restored env step after `restore_data()`. When resuming with `resume_from_log=True`, they
   used to log the first training collection and the first test regardless of these intervals.
+* If you start your own W&B run, pass `sync_tensorboard=True` to `wandb.init()` before opening
+  the writer. For an active run with sync off, the `WandbLogger` constructor now tells you
+  how to enable it on that run ([#1222](https://github.com/thu-ml/tianshou/issues/1222)).
 * `ReplayBuffer.add` and `ReplayBufferManager.add` now raise `ValueError` listing missing
   fields. Update handlers that caught `AttributeError` or `AssertionError` for these errors.
   Pass both `terminated` and `truncated`. The buffer derives `done` from them
@@ -158,6 +165,13 @@
   and make the optimizer ascend the loss. If you're resuming the same linear schedule from an
   older checkpoint, check its optimizer's parameter groups after loading. Set any negative
   learning rate to zero before the first update.
+
+## Replay and data collection
+
+* `PrioritizedReplayBuffer` now uses its own RNG, including for vector and frame-stack
+  sampling. Pass `random_seed` when creating a buffer to choose its sampling sequence.
+  Training traces may change. Older vector checkpoints retain the manager's saved RNG,
+  which may still be at the default seed (42).
 
 ## Documentation
 
