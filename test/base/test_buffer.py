@@ -1,6 +1,7 @@
 import os
 import pickle
 import tempfile
+import warnings
 from copy import deepcopy
 from pathlib import Path
 from typing import Any, cast
@@ -709,6 +710,9 @@ def test_update_from_her_preserves_pending_returns(
     """Copying storage must not change returns for an already sampled HER batch."""
     source = _filled_her_source(source_kind, future_p=None)
     sampled, indices = source.sample(0)
+    expected = np.array(sampled.rew)
+    expected[::2] += 0.9 * expected[1::2]
+    assert expected.any()
     if serialization == "pickle":
         source = pickle.loads(pickle.dumps(source))
     elif serialization == "hdf5":
@@ -719,18 +723,36 @@ def test_update_from_her_preserves_pending_returns(
     def target_q_fn(buffer: ReplayBuffer, target_indices: np.ndarray) -> torch.Tensor:
         return torch.zeros((len(target_indices), 1))
 
-    expected = Algorithm.compute_nstep_return(
-        sampled, source, indices, target_q_fn, gamma=0.9, n_step=2
-    ).returns.clone()
-    assert torch.any(expected > 0)
-
     destination = ReplayBuffer(len(source))
     updated = destination.update(source)
     np.testing.assert_array_equal(destination[updated].rew, 0)
     actual = Algorithm.compute_nstep_return(
         sampled, source, indices, target_q_fn, gamma=0.9, n_step=2
     ).returns
-    torch.testing.assert_close(actual, expected)
+    np.testing.assert_allclose(actual.flatten().numpy(), expected)
+
+
+@pytest.mark.parametrize("source_kind", ["vector", "manager"])
+@pytest.mark.parametrize("pending", [False, True])
+@pytest.mark.parametrize("legacy", [False, True])
+def test_update_from_her_load_warns_for_legacy_cache(
+    source_kind: str, pending: bool, legacy: bool
+) -> None:
+    source = _filled_her_source(source_kind)
+    assert isinstance(source, ReplayBufferManager)
+    if pending:
+        source.sample(0)
+    if legacy:
+        for child in source.buffers:
+            child._original_meta = dict(child._original_meta.items())
+    with warnings.catch_warnings(record=True) as recorded:
+        warnings.simplefilter("always")
+        restored = pickle.loads(pickle.dumps(source))
+    assert len(recorded) == int(legacy and pending)
+    if recorded:
+        assert recorded[0].category is RuntimeWarning
+        assert "legacy pending HER cache" in str(recorded[0].message)
+    np.testing.assert_array_equal(restored.rew, source.rew)
 
 
 @pytest.mark.parametrize("pickle_round_trip", [False, True])
@@ -866,20 +888,15 @@ def test_update_from_vector_preserves_worker_boundary(terminated: bool, capacity
     np.testing.assert_array_equal(np.asarray(batch.obs), [[1, 2]])
     np.testing.assert_array_equal(destination.next(indices), indices)
 
-    def target_q_fn(buffer: ReplayBuffer, target_indices: np.ndarray) -> torch.Tensor:
-        return torch.zeros((len(target_indices), 1))
-
-    returns = Algorithm.compute_nstep_return(
-        batch, destination, indices, target_q_fn, gamma=0.9, n_step=2
-    ).returns
-    torch.testing.assert_close(returns, torch.ones_like(returns))
-    policy = DiscreteQLearningPolicy(
-        model=Net(state_shape=2, action_shape=2), action_space=gym.spaces.Discrete(2)
-    )
+    model = Net(state_shape=2, action_shape=2)
+    with torch.no_grad():
+        for parameter in model.parameters():
+            parameter.zero_()
+    policy = DiscreteQLearningPolicy(model=model, action_space=gym.spaces.Discrete(2))
     algorithm = DQN(policy=policy, optim=AdamOptimizerFactory(lr=0.001), n_step_return_horizon=2)
     with policy.within_training_step():
         stats = algorithm.update(destination, 1)
-    assert np.isfinite(stats.get_loss_stats_dict()["loss"])
+    assert stats.get_loss_stats_dict()["loss"] == pytest.approx(1.0)
 
 
 def test_update_from_vector_with_no_eligible_frames() -> None:

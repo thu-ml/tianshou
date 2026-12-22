@@ -1309,6 +1309,34 @@ class StepHookAddFieldToBatch(StepHook):
 
 class TestCollectStatsAndHooks:
     @staticmethod
+    @pytest.mark.parametrize("serialization", ["pickle", "hdf5"])
+    def test_cached_buffer_mc_hook_after_load(serialization: str, tmp_path: Path) -> None:
+        source = CachedReplayBuffer(ReplayBuffer(1), 1, 1)
+        for resumed in (False, True):
+            if resumed:
+                if serialization == "pickle":
+                    source = pickle.loads(pickle.dumps(source))
+                else:
+                    path = str(tmp_path / "cached.hdf5")
+                    source.save_hdf5(path)
+                    source = CachedReplayBuffer.load_hdf5(path)
+            with closing(
+                Collector[CollectStats](
+                    MaxActionPolicy(),
+                    DummyVectorEnv([partial(MoveToRightEnv, size=1)]),
+                    source,
+                    on_episode_done_hook=EpisodeRolloutHookMCReturn(),
+                )
+            ) as collector:
+                collector.reset(reset_buffer=False)
+                stats = collector.collect(n_episode=1)
+                assert stats.n_collected_steps == 1
+            stored = source[np.array([0])]
+            np.testing.assert_array_equal(np.asarray(stored.obs), 0)
+            for key in ("rew", "mc_return_to_go", "full_episode_mc_return"):
+                np.testing.assert_array_equal(stored[key], 1)
+
+    @staticmethod
     @pytest.mark.parametrize("serialization", ["none", "pickle", "hdf5"])
     def test_copy_her_with_episode_mc_hook(serialization: str, tmp_path: Path) -> None:
         source = HERVectorReplayBuffer(

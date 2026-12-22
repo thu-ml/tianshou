@@ -332,7 +332,7 @@ class ReplayBuffer:
         end_flag = self.done[index] | (index == self.last_index[0])
         return (index + (1 - end_flag)) % self._size
 
-    def _get_update_indices(self) -> np.ndarray:
+    def _get_chronological_indices(self) -> np.ndarray:
         """Return stored rows in chronological order without sampling them."""
         return np.concatenate(
             [np.arange(self._insertion_idx, self._size), np.arange(self._insertion_idx)]
@@ -340,6 +340,12 @@ class ReplayBuffer:
 
     def _restore_original_data(self, batch: RolloutBatchProtocol, indices: np.ndarray) -> None:
         """Restore original fields in copied rows without changing the source."""
+
+    def _get_update_data(self) -> RolloutBatchProtocol:
+        indices = self._get_chronological_indices()
+        batch = self._meta[indices]
+        self._restore_original_data(batch, indices)
+        return batch
 
     def update(self, buffer: "ReplayBuffer") -> np.ndarray:
         """Move the data from the given buffer to current buffer.
@@ -351,13 +357,11 @@ class ReplayBuffer:
         """
         if len(buffer) == 0 or self.maxsize == 0:
             return np.array([], int)
-        from_indices = buffer._get_update_indices()
-        if len(from_indices) == 0:
+        source_data = buffer._get_update_data()
+        if len(source_data) == 0:
             return np.array([], int)
-        source_data = buffer._meta[from_indices]
-        buffer._restore_original_data(source_data, from_indices)
         updated_indices = []
-        for _ in range(len(from_indices)):
+        for _ in range(len(source_data)):
             updated_indices.append(self._insertion_idx)
             self.last_index[0] = self._insertion_idx
             self._insertion_idx = (self._insertion_idx + 1) % self.maxsize
@@ -531,12 +535,7 @@ class ReplayBuffer:
                 return self._random_state.choice(self._size, batch_size)
             # TODO: is this behavior really desired?
             if batch_size == 0:  # construct current available indices
-                return np.concatenate(
-                    [
-                        np.arange(self._insertion_idx, self._size),
-                        np.arange(self._insertion_idx),
-                    ],
-                )
+                return self._get_chronological_indices()
             return np.array([], int)
         # TODO: raise error on negative batch_size instead?
         if batch_size < 0:
@@ -545,12 +544,7 @@ class ReplayBuffer:
         #  with many returns for handling different stack nums.
         #  It is also not clear whether this is really necessary - frame stacking usually is handled
         #  by environment wrappers (e.g. FrameStack) and not by the replay buffer.
-        all_indices = prev_indices = np.concatenate(
-            [
-                np.arange(self._insertion_idx, self._size),
-                np.arange(self._insertion_idx),
-            ],
-        )
+        all_indices = prev_indices = self._get_chronological_indices()
         for _ in range(self.stack_num - 2):
             prev_indices = self.prev(prev_indices)
         all_indices = all_indices[prev_indices != self.prev(prev_indices)]

@@ -8,7 +8,13 @@
   destination. Copying applies cached originals only to copied rows, leaving the source's
   sampled goals, rewards and random state unchanged. Restoring HER fields preserves extra
   columns such as collector MC returns. Managers retain their per-child frame-stack filter,
-  and rebind child storage after pickle/HDF5 loading without discarding pending HER caches.
+  and rebind HER child storage after pickle/HDF5 loading without discarding pending caches.
+  Loading legacy managers with pending HER caches emits a warning: older versions could
+  detach child storage on resume, so caches may refer to overwritten transitions. Such
+  files cannot always be repaired automatically. Before sampling, copying or resaving,
+  verify the parent rows' rewards and goals against the original collected transitions,
+  then rebuild a fresh buffer using `add()`. Do not assume parent rows are original:
+  a valid pending checkpoint can contain relabeled rewards and goals there.
 * `C51Policy`, and thus `RainbowDQN`, now uses the noise of `NoisyLinear` layers when collecting
   training data. The collector computes actions in eval mode, in which these layers only use their
   mean weights, so noisy networks never explored: with `eps_training=0`, training data was collected

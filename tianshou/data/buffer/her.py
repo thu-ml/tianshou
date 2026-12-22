@@ -132,11 +132,17 @@ class HERReplayBuffer(ReplayBuffer):
             indices, self._altered_indices, return_indices=True
         )
         cache_index = cast(IndexType, np.unravel_index(cache_indices, self._altered_indices.shape))
-        original = Batch(self._original_meta)[cache_index]
-        batch.rew[batch_indices] = original.rew
+        self._assign_original_data(batch, batch_indices, cache_index)
+
+    def _assign_original_data(
+        self, batch: RolloutBatchProtocol, batch_indices: IndexType, cache_indices: IndexType
+    ) -> None:
+        batch.rew[batch_indices] = self._original_meta["rew"][cache_indices]
         keys = ("obs", "obs_next") if self._save_obs_next else ("obs",)
         for key in keys:
-            batch[key]["desired_goal"][batch_indices] = original[key]["desired_goal"]
+            batch[key]["desired_goal"][batch_indices] = self._original_meta[key]["desired_goal"][
+                cache_indices
+            ]
 
     def _restore_cache(self) -> None:
         """Write cached original goals and rewards back to `self._meta`.
@@ -148,11 +154,7 @@ class HERReplayBuffer(ReplayBuffer):
 
         if self._altered_indices.size == 0:
             return
-        original = Batch(self._original_meta)
-        self._meta.rew[self._altered_indices] = original.rew
-        keys = ("obs", "obs_next") if self._save_obs_next else ("obs",)
-        for key in keys:
-            self._meta[key]["desired_goal"][self._altered_indices] = original[key]["desired_goal"]
+        self._assign_original_data(self._meta, self._altered_indices, slice(None))
         # Clean
         self._original_meta = Batch()
         self._altered_indices = np.array([])
@@ -283,7 +285,7 @@ class HERReplayBuffer(ReplayBuffer):
 
         # Cache original meta
         self._altered_indices = ep_indices.copy()
-        self._original_meta = self._meta[self._altered_indices].copy()
+        self._original_meta = cast(Batch, self._meta[self._altered_indices])
 
         # Copy original obs of the episodes. They are read from the storage, without
         # frame stacking, as they are written back there.

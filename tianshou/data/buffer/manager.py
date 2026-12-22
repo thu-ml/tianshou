@@ -1,3 +1,4 @@
+import warnings
 from collections.abc import Sequence
 from typing import Any, Union, cast
 
@@ -56,8 +57,23 @@ class ReplayBufferManager(ReplayBuffer):
     def __setstate__(self, state: dict[str, Any]) -> None:
         super().__setstate__(state)
         if self._meta.get_keys():
+            if any(
+                isinstance(buf, HERReplayBuffer)
+                and buf._altered_indices.size
+                and isinstance(buf._original_meta, dict)
+                for buf in self.buffers
+            ):
+                warnings.warn(
+                    "Loading a replay manager with a legacy pending HER cache. Original "
+                    "transitions cannot be recovered automatically from possibly stale caches. "
+                    "Verify stored rewards and goals against original data, then rebuild a "
+                    "fresh buffer with add() before sampling, copying or resaving it.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
             for offset, buf in zip(self._offset, self.buffers, strict=True):
-                buf._meta = self._meta[offset : offset + buf.maxsize]
+                if isinstance(buf, HERReplayBuffer):
+                    buf._meta = self._meta[offset : offset + buf.maxsize]
 
     @property
     @override
@@ -135,22 +151,16 @@ class ReplayBufferManager(ReplayBuffer):
         """The ReplayBufferManager cannot be updated by any buffer."""
         raise NotImplementedError
 
-    def _get_update_indices(self) -> np.ndarray:
-        return np.concatenate(
-            [
-                ReplayBuffer.sample_indices(buf, 0) + offset
-                for offset, buf in zip(self._offset, self.buffers, strict=True)
-            ]
-        )
-
-    def _restore_original_data(self, batch: RolloutBatchProtocol, indices: np.ndarray) -> None:
+    def _get_update_data(self) -> RolloutBatchProtocol:
+        selected = [ReplayBuffer.sample_indices(buf, 0) for buf in self.buffers]
+        parts = zip(selected, self._offset, strict=True)
+        batch = self._meta[np.concatenate([slots + offset for slots, offset in parts])]
         row_start = 0
-        for offset, buf in zip(self._offset, self.buffers, strict=True):
-            row_end = row_start + len(ReplayBuffer.sample_indices(buf, 0))
-            buf._restore_original_data(
-                batch[row_start:row_end], indices[row_start:row_end] - offset
-            )
+        for buf, slots in zip(self.buffers, selected, strict=True):
+            row_end = row_start + len(slots)
+            buf._restore_original_data(batch[row_start:row_end], slots)
             row_start = row_end
+        return batch
 
     def add(
         self,
