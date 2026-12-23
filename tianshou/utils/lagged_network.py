@@ -6,17 +6,28 @@ import torch
 from torch.nn.modules.batchnorm import _NormBase
 
 
+@torch.no_grad()
 def _copy_normalization_statistics(tgt: torch.nn.Module, src: torch.nn.Module) -> None:
-    """Copies the running statistics of the normalization layers in `src` (BatchNorm, InstanceNorm) to `tgt`.
+    """Copies the running statistics of the normalization layers in `src` (BatchNorm, InstanceNorm)
+    to the layers with the same module path in `tgt`. Statistics missing on either side are skipped.
 
     Target networks normally run in eval mode, so they do not update these statistics themselves.
     Other buffers are left untouched: copying e.g. the vectors of spectral normalization without
     the matching weights can produce invalid outputs.
     """
-    for tgt_module, src_module in zip(tgt.modules(), src.modules(), strict=True):
-        if isinstance(src_module, _NormBase) and src_module.track_running_stats:
-            for name in ("running_mean", "running_var", "num_batches_tracked"):
-                getattr(tgt_module, name).copy_(getattr(src_module, name))
+    if isinstance(tgt, EvalModeModuleWrapper):
+        tgt = tgt.module
+    if isinstance(src, EvalModeModuleWrapper):
+        src = src.module
+    tgt_modules = dict(tgt.named_modules(remove_duplicate=False))
+    for path, src_module in src.named_modules(remove_duplicate=False):
+        tgt_module = tgt_modules.get(path)
+        if not (isinstance(src_module, _NormBase) and isinstance(tgt_module, _NormBase)):
+            continue
+        for name in ("running_mean", "running_var", "num_batches_tracked"):
+            src_stat, tgt_stat = getattr(src_module, name), getattr(tgt_module, name)
+            if src_stat is not None and tgt_stat is not None:
+                tgt_stat.copy_(src_stat)
 
 
 def polyak_parameter_update(tgt: torch.nn.Module, src: torch.nn.Module, tau: float) -> None:

@@ -1,14 +1,13 @@
 import gymnasium as gym
-import numpy as np
 import pytest
 import torch
 from torch import nn
 
+from test.base.test_algorithm import create_replay_buffer
 from tianshou.algorithm import DQN
 from tianshou.algorithm.modelfree.dqn import DiscreteQLearningPolicy
 from tianshou.algorithm.optim import AdamOptimizerFactory
-from tianshou.data import Batch, ReplayBuffer
-from tianshou.utils.lagged_network import LaggedNetworkCollection
+from tianshou.utils.lagged_network import LaggedNetworkCollection, polyak_parameter_update
 from tianshou.utils.net.common import MLP, Net
 from tianshou.utils.torch_utils import policy_within_training_step, torch_train_mode
 
@@ -43,7 +42,7 @@ def test_lagged_network_receives_batch_norm_statistics(tau: float | None) -> Non
 
 @pytest.mark.parametrize("tau", [None, 0.25])
 def test_lagged_network_leaves_other_buffers_untouched(tau: float | None) -> None:
-    source = nn.Linear(2, 2)
+    source = nn.BatchNorm1d(2)
     source.register_buffer("other", torch.zeros(2))
     lagged_networks = LaggedNetworkCollection()
     target = lagged_networks.add_lagged_network(source)
@@ -54,35 +53,81 @@ def test_lagged_network_leaves_other_buffers_untouched(tau: float | None) -> Non
     else:
         lagged_networks.polyak_parameter_update(tau)
 
-    assert torch.equal(next(iter(target.buffers())), torch.zeros(2))
+    assert torch.equal(target.module.get_buffer("other"), torch.zeros(2))
+
+
+def test_polyak_parameter_update_accepts_wrapped_target() -> None:
+    source = nn.BatchNorm1d(1, momentum=1.0)
+    target = LaggedNetworkCollection().add_lagged_network(source)
+    source(torch.tensor([[0.0], [4.0]]))
+
+    polyak_parameter_update(target, source, 1.0)
+
+    assert target.module.get_buffer("running_mean").item() == 2
+
+
+def test_normalization_statistics_are_matched_by_module_path() -> None:
+    def create_network(names: str) -> nn.ModuleDict:
+        return nn.ModuleDict({n: nn.BatchNorm1d(1, affine=False, momentum=1.0) for n in names})
+
+    source, target = create_network("ab"), create_network("bac")
+    source["a"](torch.tensor([[0.0], [2.0]]))
+    source["b"](torch.tensor([[10.0], [12.0]]))
+
+    polyak_parameter_update(target, source, 1.0)
+
+    assert [target[n].get_buffer("running_mean").item() for n in "abc"] == [1, 11, 0]
+
+
+def test_lagged_network_receives_statistics_after_tracking_is_turned_off() -> None:
+    source = nn.BatchNorm1d(1, momentum=1.0)
+    lagged_networks = LaggedNetworkCollection()
+    target = lagged_networks.add_lagged_network(source)
+    x = torch.tensor([[0.0], [4.0]])
+    source(x)
+    source.track_running_stats = False
+
+    lagged_networks.full_parameter_update()
+
+    # The stored statistics remain in use in eval mode.
+    torch.testing.assert_close(target(x), source.eval()(x))
+
+
+def test_lagged_network_update_skips_missing_statistics() -> None:
+    source = nn.BatchNorm1d(1, track_running_stats=False)
+    source.track_running_stats = True
+    lagged_networks = LaggedNetworkCollection()
+    lagged_networks.add_lagged_network(source)
+
+    lagged_networks.full_parameter_update()
 
 
 def test_dqn_target_network_matches_online_network_with_batch_norm() -> None:
-    buffer = ReplayBuffer(32)
-    for i in range(32):
-        obs = np.random.normal(5.0, 3.0, size=4)
-        buffer.add(
-            Batch(
-                obs=obs,
-                act=i % 2,
-                rew=1.0,
-                terminated=False,
-                truncated=False,
-                obs_next=obs,
-                info={},
-            )
-        )
-    net = Net(state_shape=4, action_shape=2, hidden_sizes=[8], norm_layer=nn.BatchNorm1d)
+    buffer = create_replay_buffer()
+    net = Net(
+        state_shape=1,
+        action_shape=2,
+        hidden_sizes=[1],
+        norm_layer=nn.BatchNorm1d,
+        norm_args={"momentum": 1.0},
+    )
+    for param in net.parameters():
+        nn.init.ones_(param)
     policy = DiscreteQLearningPolicy(model=net, action_space=gym.spaces.Discrete(2))
     # With a learning rate of 0, only the statistics of BatchNorm change.
-    algorithm = DQN(policy=policy, optim=AdamOptimizerFactory(lr=0.0), target_update_freq=1)
+    algorithm = DQN(
+        policy=policy,
+        optim=AdamOptimizerFactory(lr=0.0),
+        target_update_freq=1,
+        is_double=False,
+    )
     with policy_within_training_step(policy), torch_train_mode(algorithm):
-        for _ in range(5):
-            algorithm.update(buffer=buffer, sample_size=16)
-    algorithm._update_lagged_network_weights()
+        # The first update learns the statistics, the second one copies them to the target network.
+        for _ in range(2):
+            algorithm.update(buffer=buffer, sample_size=0)
 
     net.eval()
-    test_obs = torch.randn(8, 4) * 3.0 + 5.0
     assert algorithm.model_old is not None
+    obs = buffer[:].obs
     with torch.no_grad():
-        torch.testing.assert_close(algorithm.model_old(test_obs)[0], net(test_obs)[0])
+        torch.testing.assert_close(algorithm.model_old(obs)[0], net(obs)[0])
