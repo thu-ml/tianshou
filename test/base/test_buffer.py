@@ -2113,6 +2113,12 @@ def test_successor_frames(workers: int, compress: bool, as_dict: bool) -> None:
         ([0, 2**53 + 1], [[0.0, 1.0], [7.0, 7.0]]),
         (np.array([0, 65535], dtype="uint16"), np.array([[0, 1], [7, 7]], dtype="float16")),
         ([1e40, 0.0], np.array([[3, 3], [0, 4]], dtype="float32")),
+        ([0, 2**53 + 1], np.array([[0, 7], [7, 7]], dtype="complex128")),
+        ([0], [[0, 1]]),
+        (torch.tensor([0]), torch.tensor([[0, 1]])),
+        ({"x": torch.tensor([[0]])}, {"x": torch.tensor([[[0], [1]]])}),
+        (torch.tensor([0, 1, 2]), torch.tensor([[0, 1], [1, 2], [2, 3]])),
+        ({"x": [[0.0]], "reserved": {}}, {"x": [[[0.0], [1.0]]], "reserved": {}}),
     ],
 )
 def test_recorded_windows(observations: object, windows: object) -> None:
@@ -2128,6 +2134,9 @@ def test_recorded_windows(observations: object, windows: object) -> None:
         assert Batch(obs_next=buffer.sample(-1)[0].obs_next) == expected[:0]
         for i in range(len(rows)):
             assert Batch(obs_next=buffer[i].obs_next) == expected[i]
+            assert Batch(obs_next=buffer[[i]].obs_next) == expected[[i]]
+        reordered = [len(rows) - 1, *range(len(rows) - 1)]
+        assert Batch(obs_next=buffer[reordered].obs_next) == expected[reordered]
 
 
 def test_stacked_obs_next_before_first_full_window() -> None:
@@ -2156,36 +2165,6 @@ def test_stacked_obs_next_keeps_key_order() -> None:
         assert isinstance(got.obs_next, Batch)
         assert list(got.obs_next.get_keys()) == names
         assert got.obs_next == got.obs
-
-
-def test_stacked_obs_next_passes_empty_fields() -> None:
-    frame = {"x": [0.0], "reserved": {}}
-    buffer = ReplayBuffer(4, stack_num=2)
-    row = Batch(
-        obs=frame,
-        obs_next={"x": [1.0], "reserved": {}},
-        act=0,
-        rew=0,
-        terminated=True,
-        truncated=False,
-    )
-    buffer.add(cast(RolloutBatchProtocol, row))
-    window = Batch(x=[[0.0], [1.0]], reserved={})
-    assert buffer[0].obs_next == window
-    assert buffer[[0]].obs_next == Batch.stack([window])
-
-
-@pytest.mark.parametrize("as_tensor", [False, True])
-def test_stacked_obs_next_scalar_and_batched_index_agree(as_tensor: bool) -> None:
-    def frame(value: int) -> object:
-        return {"x": torch.tensor([value])} if as_tensor else value
-
-    buffer = ReplayBuffer(4, stack_num=2)
-    row = Batch(obs=frame(0), obs_next=frame(1), act=0, rew=0, terminated=True, truncated=False)
-    buffer.add(cast(RolloutBatchProtocol, row))
-    expected = Batch(obs_next=Batch.stack([Batch(o=frame(0)), Batch(o=frame(1))], axis=0).o)
-    assert Batch(obs_next=buffer[0].obs_next) == expected
-    assert Batch(obs_next=buffer[[0]].obs_next) == Batch.stack([expected])
 
 
 class _DecodingReplayBuffer(ReplayBuffer):

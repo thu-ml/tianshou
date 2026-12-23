@@ -26,12 +26,16 @@ class MalformedBufferError(RuntimeError):
 def _exact_in(x: np.ndarray, dtype: np.dtype) -> np.ndarray | None:
     """Return elementwise whether the values of ``x`` are represented exactly in ``dtype``.
 
-    Return None if values of these kinds are not compared. Call under ``np.errstate``.
+    A scalar True stands for all elements. Return None if values of these kinds are not
+    compared. Call under ``np.errstate``.
     """
     src = x.dtype
+    if src.kind in "iu" and dtype.kind == "c":
+        # NumPy casts int64 to complex128 "safely", but the real part rounds above 2**53.
+        return _exact_in(x, np.finfo(dtype).dtype)
     int_to_float = src.kind in "iu" and dtype.kind == "f"
     if src == dtype or (np.can_cast(src, dtype, "safe") and not int_to_float):
-        return np.ones(x.shape, dtype=bool)
+        return np.array(True)
     if src.kind not in "biuf" or dtype.kind not in "biuf":
         return None
     if dtype.kind == "b":
@@ -58,9 +62,9 @@ def _append_frame(
 ) -> tuple[Batch | np.ndarray | torch.Tensor, np.ndarray] | None:
     """Drop the first frame of ``obs`` and append ``last``, both along axis ``idx_ndim``.
 
-    ``last`` holds a single frame on that axis. The window takes the keys, dtypes and
-    array types of ``last``. Return the window and per row whether it holds the frames
-    of ``obs`` exactly, or None if the layouts of ``obs`` and ``last`` are incompatible.
+    Scalar reads have a length-one time axis. Add it to batched leaves after decoding.
+    The window retains the key order, dtypes and array types of the recorded successor.
+    Return it with a per-row exactness mask, or None for incompatible layouts.
     """
     if isinstance(obs, Batch) and isinstance(last, Batch):
         keys = last.get_keys()
@@ -75,7 +79,10 @@ def _append_frame(
             window[key], key_exact = merged
             exact = exact & key_exact
         return window, exact
-    history_slice = (slice(None),) * idx_ndim + (slice(1, None),)
+    axes = (slice(None),) * idx_ndim
+    if idx_ndim and not isinstance(last, Batch):
+        last = last[(*axes, None)]
+    history_slice = (*axes, slice(1, None))
     if isinstance(obs, torch.Tensor) and isinstance(last, torch.Tensor):
         if (
             obs.dtype != last.dtype
@@ -701,8 +708,10 @@ class ReplayBuffer:
         """
         if self.stack_num == 1:
             return self.get(index, "obs_next", Batch())
-        # Keep a frame axis of length one, also for an integer index.
-        last = self.get(np.expand_dims(index, -1), "obs_next", Batch(), stack_num=1)
+        # Keep scalar frames as arrays through decoding.
+        last = self.get(np.atleast_1d(index), "obs_next", Batch(), stack_num=1)
+        if not isinstance(last, Batch):
+            last = np.asarray(last)
         idx_ndim = np.ndim(index)
         merged = _append_frame(obs, last, idx_ndim)
         if merged is None:
