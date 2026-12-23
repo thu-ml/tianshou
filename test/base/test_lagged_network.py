@@ -41,18 +41,20 @@ def test_lagged_network_receives_batch_norm_statistics(tau: float | None) -> Non
         assert source_buffer is not target_buffer
 
 
-def test_lagged_network_ignores_non_persistent_buffers() -> None:
-    class CachingModule(nn.Module):
-        def __init__(self) -> None:
-            super().__init__()
-            self.register_buffer("cache", None, persistent=False)
-
-    source = CachingModule()
+@pytest.mark.parametrize("tau", [None, 0.25])
+def test_lagged_network_leaves_other_buffers_untouched(tau: float | None) -> None:
+    source = nn.Linear(2, 2)
+    source.register_buffer("other", torch.zeros(2))
     lagged_networks = LaggedNetworkCollection()
-    lagged_networks.add_lagged_network(source)
-    source.cache = torch.ones(2)
-    lagged_networks.full_parameter_update()
-    lagged_networks.polyak_parameter_update(0.5)
+    target = lagged_networks.add_lagged_network(source)
+    source.other = torch.ones(2)
+
+    if tau is None:
+        lagged_networks.full_parameter_update()
+    else:
+        lagged_networks.polyak_parameter_update(tau)
+
+    assert torch.equal(next(iter(target.buffers())), torch.zeros(2))
 
 
 def test_dqn_target_network_matches_online_network_with_batch_norm() -> None:
