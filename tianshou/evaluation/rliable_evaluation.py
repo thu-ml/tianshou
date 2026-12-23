@@ -160,7 +160,7 @@ class MultiRunExperimentResult:
             if DataScope.TEST not in data or not data[DataScope.TEST]:
                 continue
             restored_test_data = data[DataScope.TEST]
-            restored_train_data = data[DataScope.TRAINING]
+            restored_train_data = data.get(DataScope.TRAINING, {})  # absent in offline runs
 
             assert isinstance(restored_test_data, dict)
             assert isinstance(restored_train_data, dict)
@@ -198,15 +198,17 @@ class MultiRunExperimentResult:
         if not test_data_found and not training_data_found:
             raise RuntimeError(f"No test or train data found in {exp_dir}.")
 
-        min_training_data_len = min([len(arr) for arr in training_episode_returns_RE])
+        min_training_data_len = min((len(arr) for arr in training_episode_returns_RE), default=0)
         if max_env_step is not None:
             min_training_data_len = min(min_training_data_len, max_env_step)
-        min_test_data_len = min([len(arr) for arr in test_episode_returns_RE])
+        min_test_data_len = min((len(arr) for arr in test_episode_returns_RE), default=0)
         if max_env_step is not None:
             min_test_data_len = min(min_test_data_len, max_env_step)
 
-        assert test_env_steps_E is not None
-        assert training_env_steps_E is not None
+        if test_env_steps_E is None:
+            test_env_steps_E = np.array([])
+        if training_env_steps_E is None:
+            training_env_steps_E = np.array([])
 
         test_env_steps_E = test_env_steps_E[:min_test_data_len]
         training_env_steps_E = training_env_steps_E[:min_training_data_len]
@@ -260,6 +262,8 @@ class MultiRunExperimentResult:
         :return: A tuple score_dict (algo_name->returns), env_steps, and score_thresholds.
         """
         env_steps, returns = self._get_env_steps_and_returns(scope=scope)
+        if returns.size == 0:
+            raise ValueError(f"No {scope.value} data found in {self.exp_dir}.")
         if score_thresholds is None:
             score_thresholds = np.linspace(
                 np.min(returns),
