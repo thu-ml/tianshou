@@ -1306,8 +1306,8 @@ class Batch(BatchProtocol):
         for b in self:
             if b.hasnull():
                 continue
-            # needed for cat to work
-            b = b.apply_values_transform(np.atleast_1d)
+            # cat joins along the leading dimension, which indexing a single row removed
+            b = b.apply_values_transform(lambda value: np.expand_dims(value, 0))
             sub_batches.append(b)
         return Batch.cat(sub_batches)
 

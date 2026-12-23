@@ -1822,6 +1822,31 @@ def test_buffer_dropnull() -> None:
     assert not buf.hasnull()
 
 
+def test_buffer_dropnull_keeps_vector_observations() -> None:
+    buf = ReplayBuffer(3)
+    for i in range(3):
+        buf.add(
+            cast(
+                RolloutBatchProtocol,
+                Batch(
+                    obs=np.array([i, i + 0.5]),
+                    act=np.array([0.1, 0.2]),
+                    rew=np.nan if i == 1 else float(i),
+                    terminated=False,
+                    truncated=False,
+                    obs_next=np.array([i + 1, i + 1.5]),
+                    info={},
+                ),
+            ),
+        )
+    buf.dropnull()
+    assert len(buf) == 2
+    np.testing.assert_array_equal(buf.obs, [[0.0, 0.5], [2.0, 2.5]])
+    np.testing.assert_array_equal(buf.act, [[0.1, 0.2], [0.1, 0.2]])
+    np.testing.assert_array_equal(buf.obs_next, [[1.0, 1.5], [3.0, 3.5]])
+    np.testing.assert_array_equal(buf.rew, [0.0, 2.0])
+
+
 @pytest.fixture
 def dummy_rollout_batch() -> RolloutBatchProtocol:
     return cast(
