@@ -1,5 +1,11 @@
 # Unreleased
 
+## Evaluation
+
+* The rliable result loader keeps restored TensorBoard returns up to and
+  including `max_env_step` in each run. It requires matching step labels
+  before combining finite-budget results across runs.
+
 ## Algorithms and training
 
 * `C51Policy`, and thus `RainbowDQN`, now uses the noise of `NoisyLinear` layers when collecting
