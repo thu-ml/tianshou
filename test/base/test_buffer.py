@@ -1,6 +1,7 @@
 import os
 import pickle
 import tempfile
+from itertools import pairwise
 from typing import Any, cast
 
 import h5py
@@ -2147,20 +2148,29 @@ def test_recorded_windows(observations: object, windows: object) -> None:
         assert Batch(obs_next=buffer[reordered].obs_next) == expected[reordered]
 
 
-def test_stacked_obs_next_object_column() -> None:
-    buffer = ReplayBuffer(4, stack_num=2)
-    row = Batch(
-        obs=np.array([0.0], object),
-        obs_next=np.array([1.0], object),
-        act=[0],
-        rew=[0.0],
-        terminated=[True],
-        truncated=[False],
-    )
-    buffer.add(cast(RolloutBatchProtocol, row), buffer_ids=[0])
-    assert torch.equal(
-        torch.as_tensor(buffer[0].obs_next), torch.tensor([0.0, 1.0], dtype=torch.float64)
-    )
+@pytest.mark.parametrize(
+    "i",
+    [
+        pytest.param(
+            0,
+            marks=pytest.mark.xfail(
+                strict=True, reason="boxed columns keep the legacy obs_next read"
+            ),
+        ),
+        2,
+        3,
+    ],
+)
+def test_stacked_obs_next_object_column(i: int) -> None:
+    frames = np.array([0.0, 0.5, 2**53 + 1, 3, np.uint16(4), 5], dtype=object)
+    buffer = ReplayBuffer(len(frames), stack_num=2)
+    row = Batch(act=[0], rew=[0.0], terminated=[False], truncated=[False])
+    for obs, nxt in pairwise(frames[:, None]):
+        buffer.add(cast(RolloutBatchProtocol, Batch(row, obs=obs, obs_next=nxt)), buffer_ids=[0])
+
+    expected = torch.as_tensor(np.array(frames[i : i + 2].tolist()))
+    for window in (buffer[i].obs_next, buffer[i + 1].obs):
+        torch.testing.assert_close(torch.as_tensor(window), expected, rtol=0, atol=0)
 
 
 def test_stacked_obs_next_before_first_full_window() -> None:

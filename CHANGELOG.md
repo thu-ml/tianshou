@@ -179,8 +179,9 @@
 * With compatible stored frames and `stack_num > 1`, `buffer[i].obs_next` shifts the replayed
   `obs` window by one and appends the recorded next frame. After reset a four-frame window is
   `[o0, o0, o0, o1]`, including with `save_only_last_obs=True`. The window keeps the keys and
-  dtype of `obs_next`. Incompatible layouts, rows whose `obs` frames that dtype cannot represent
-  exactly, direct `get()` calls and `info` keep their previous stacking behavior. (#1400)
+  dtype of `obs_next`. Object-dtype (boxed) columns, incompatible layouts, rows whose `obs`
+  frames that dtype cannot represent exactly, direct `get()` calls and `info` keep their
+  previous stacking behavior. (#1400)
 
 ## Documentation
 

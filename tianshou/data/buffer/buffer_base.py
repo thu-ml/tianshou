@@ -29,6 +29,13 @@ def _stack_frames(column: object, frames: list[Any], axis: int) -> Batch | np.nd
     return np.stack(frames, axis=axis)
 
 
+def _has_boxed_leaf(column: object) -> bool:
+    """Return whether ``column`` holds an object-dtype array, possibly nested in a Batch."""
+    if isinstance(column, Batch):
+        return any(_has_boxed_leaf(column[key]) for key in column.get_keys())
+    return isinstance(column, np.ndarray) and column.dtype == object
+
+
 def _exact_in(x: np.ndarray, dtype: np.dtype) -> np.ndarray | None:
     """Return elementwise whether the values of ``x`` are represented exactly in ``dtype``.
 
@@ -700,14 +707,21 @@ class ReplayBuffer:
         "obs_next" of the preceding transitions instead would repeat ``obs_next[t]`` at
         the start of an episode, where :meth:`prev` does not move.
 
-        Both parts are read through :meth:`get`, so subclasses that decode stored frames
-        there see the same values as in "obs". The window takes the keys and dtypes of
-        "obs_next". If the layouts differ (keys, shapes, array types, or dtypes that are
-        not compared), the previous stacking of the stored "obs_next" is returned. The
-        same holds for each row whose "obs" frames the dtype of "obs_next" does not
-        represent exactly.
+        This applies to fixed-width numeric (and bool) arrays and tensors, also nested
+        in a Batch. Both parts are read through :meth:`get`, so subclasses that decode
+        stored frames there see the same values as in "obs". The window takes the keys
+        and dtypes of "obs_next". If the layouts differ (keys, shapes, array types, or
+        dtypes that are not compared), the previous stacking of the stored "obs_next" is
+        returned. The same holds for each row whose "obs" frames the dtype of "obs_next"
+        does not represent exactly.
+
+        If the stored "obs" or "obs_next" contains an object-dtype (boxed) array, the
+        previous stacking is returned as well: a scalar read of such a column unboxes and
+        possibly rounds its cells before they can be compared.
         """
-        if self.stack_num == 1:
+        if self.stack_num == 1 or any(
+            _has_boxed_leaf(self._meta.get(key)) for key in ("obs", "obs_next")
+        ):
             return self.get(index, "obs_next", Batch())
         # Keep scalar frames as arrays through decoding.
         last = self.get(np.atleast_1d(index), "obs_next", Batch(), stack_num=1)
