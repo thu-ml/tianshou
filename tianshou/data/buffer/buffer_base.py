@@ -3,6 +3,7 @@ from typing import Any, ClassVar, Self, TypeVar, cast
 
 import h5py
 import numpy as np
+import torch
 from sensai.util.pickle import setstate
 
 from tianshou.data import Batch
@@ -20,6 +21,97 @@ TBuffer = TypeVar("TBuffer", bound="ReplayBuffer")
 
 class MalformedBufferError(RuntimeError):
     pass
+
+
+def _stack_frames(column: object, frames: list[Any], axis: int) -> Batch | np.ndarray:
+    if isinstance(column, Batch):
+        return Batch.stack(frames, axis=axis)
+    return np.stack(frames, axis=axis)
+
+
+def _has_boxed_leaf(column: object) -> bool:
+    """Return whether ``column`` holds an object-dtype array, possibly nested in a Batch."""
+    if isinstance(column, Batch):
+        return any(_has_boxed_leaf(column[key]) for key in column.get_keys())
+    return isinstance(column, np.ndarray) and column.dtype == object
+
+
+def _exact_in(x: np.ndarray, dtype: np.dtype) -> np.ndarray | None:
+    """Return elementwise whether the values of ``x`` are represented exactly in ``dtype``.
+
+    A scalar True stands for all elements. Return None if values of these kinds are not
+    compared. Call under ``np.errstate``.
+    """
+    src = x.dtype
+    if src.kind in "iu" and dtype.kind == "c":
+        # NumPy casts int64 to complex128 "safely", but the real part rounds above 2**53.
+        return _exact_in(x, np.finfo(dtype).dtype)
+    int_to_float = src.kind in "iu" and dtype.kind == "f"
+    if src == dtype or (np.can_cast(src, dtype, "safe") and not int_to_float):
+        return np.array(True)
+    if src.kind not in "biuf" or dtype.kind not in "biuf":
+        return None
+    if dtype.kind == "b":
+        return x == x.astype(bool)
+    if src.kind in "iu" and dtype.kind in "iu":
+        bounds = np.iinfo(dtype)
+        return (x >= bounds.min) & (x <= bounds.max)
+    y = x.astype(dtype)
+    if src.kind == "f" and dtype.kind == "f":
+        return (y.astype(src) == x) | (np.isnan(x) & np.isnan(y))
+    # One side is an integer array, the other a float array. The exclusive upper bound
+    # catches saturation, the integer comparison catches rounding above 2**53.
+    i, f = (x, y) if int_to_float else (y, x)
+    int_bounds = np.iinfo(i.dtype)
+    r = f.astype(np.result_type(f.dtype, np.float64), copy=False)
+    in_range = (r >= float(int_bounds.min)) & (r < float(int_bounds.max + 1))
+    return in_range & (r.astype(i.dtype) == i) & (f == i)
+
+
+def _append_frame(
+    obs: Batch | np.ndarray | torch.Tensor,
+    last: Batch | np.ndarray | torch.Tensor,
+    idx_ndim: int,
+) -> tuple[Batch | np.ndarray | torch.Tensor, np.ndarray] | None:
+    """Drop the first frame of ``obs`` and append ``last``, both along axis ``idx_ndim``.
+
+    The decoded last frame is a one-frame window.
+    The window retains the key order, dtypes and array types of that one-frame stack.
+    Return it with a per-row exactness mask, or None for incompatible layouts.
+    """
+    if isinstance(obs, Batch) and isinstance(last, Batch):
+        keys = last.get_keys()
+        if obs.get_keys() != keys:
+            return None
+        window = Batch()
+        exact = np.array(True)
+        for key in keys:  # in the order of ``last``
+            merged = _append_frame(obs[key], last[key], idx_ndim)
+            if merged is None:
+                return None
+            window[key], key_exact = merged
+            exact = exact & key_exact
+        return window, exact
+    history_slice = (slice(None),) * idx_ndim + (slice(1, None),)
+    if isinstance(obs, torch.Tensor) and isinstance(last, torch.Tensor):
+        if (
+            obs.dtype != last.dtype
+            or obs.device != last.device
+            or obs.shape[idx_ndim + 1 :] != last.shape[idx_ndim + 1 :]
+        ):
+            return None
+        return torch.cat([obs[history_slice], last], dim=idx_ndim), np.array(True)
+    if not (isinstance(obs, np.ndarray) and isinstance(last, np.ndarray)):
+        return None
+    if obs.ndim != last.ndim or obs.shape[idx_ndim + 1 :] != last.shape[idx_ndim + 1 :]:
+        return None
+    history = obs[history_slice]
+    with np.errstate(all="ignore"):
+        ok = _exact_in(history, last.dtype)
+        if ok is None:
+            return None
+        stacked = np.concatenate([history, last], axis=idx_ndim, dtype=last.dtype, casting="unsafe")
+    return stacked, np.asarray(ok.all(axis=tuple(range(idx_ndim, ok.ndim))))
 
 
 class ReplayBuffer:
@@ -595,14 +687,58 @@ class ReplayBuffer:
                 stack = [val[indices], *stack]
                 indices = self.prev(indices)
             indices = cast(np.ndarray, indices)
-            if isinstance(val, Batch):
-                return Batch.stack(stack, axis=indices.ndim)
-            return np.stack(stack, axis=indices.ndim)
+            return _stack_frames(val, stack, indices.ndim)
 
         except IndexError as exception:
             if not (isinstance(val, Batch) and len(val.keys()) == 0):
                 raise exception  # val != Batch()
             return Batch()
+
+    def _get_stacked_obs_next(
+        self,
+        index: int | list[int] | np.ndarray,
+        obs: Batch | np.ndarray,
+    ) -> Batch | np.ndarray:
+        """Return the stacked "obs_next" of buffer[index], given its stacked "obs".
+
+        The successor state of transition ``t`` consists of the last ``stack_num - 1``
+        frames of the observation stack of ``t``, followed by ``obs_next[t]``. This is the
+        observation stack of the next transition within an episode. Stacking the stored
+        "obs_next" of the preceding transitions instead would repeat ``obs_next[t]`` at
+        the start of an episode, where :meth:`prev` does not move.
+
+        This applies to fixed-width numeric (and bool) arrays and tensors, also nested
+        in a Batch. Both parts are read through :meth:`get`, so subclasses that decode
+        stored frames there see the same values as in "obs". The window takes the keys
+        and dtypes of "obs_next". If the layouts differ (keys, shapes, array types, or
+        dtypes that are not compared), the previous stacking of the stored "obs_next" is
+        returned. The same holds for each row whose "obs" frames the dtype of "obs_next"
+        does not represent exactly.
+
+        If the stored "obs" or "obs_next" contains an object-dtype (boxed) array, the
+        previous stacking is returned as well: a scalar read of such a column unboxes and
+        possibly rounds its cells before they can be compared.
+        """
+        if self.stack_num == 1 or any(
+            _has_boxed_leaf(self._meta.get(key)) for key in ("obs", "obs_next")
+        ):
+            return self.get(index, "obs_next", Batch())
+        # Keep scalar frames as arrays through decoding.
+        last = self.get(np.atleast_1d(index), "obs_next", Batch(), stack_num=1)
+        idx_ndim = np.ndim(index)
+        if not isinstance(last, Batch) or last.get_keys():
+            # On a scalar read, remove the batch axis introduced by atleast_1d.
+            frame = last if idx_ndim else last[0]
+            last = _stack_frames(last, [frame], idx_ndim)
+        merged = _append_frame(obs, last, idx_ndim)
+        if merged is None or not merged[1].any():
+            return self.get(index, "obs_next", Batch())
+        window = cast(Batch | np.ndarray, merged[0])
+        inexact = ~merged[1]
+        if inexact.any():
+            fallback = self.get(index, "obs_next", Batch())
+            window[inexact] = fallback[inexact]
+        return window
 
     def __getitem__(self, index: IndexType) -> RolloutBatchProtocol:
         """Return a data batch: self[index].
@@ -626,7 +762,7 @@ class ReplayBuffer:
         # to support np.array([ReplayBuffer()])
         obs = self.get(indices, "obs")
         if self._save_obs_next:
-            obs_next = self.get(indices, "obs_next", Batch())
+            obs_next = self._get_stacked_obs_next(indices, obs)
         else:
             obs_next_indices = self.next(indices)
             obs_next = self.get(obs_next_indices, "obs", Batch())
