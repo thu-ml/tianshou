@@ -781,7 +781,7 @@ class Algorithm(torch.nn.Module, Generic[TPolicy, TTrainerParams], ABC):
             v_s_ = np.zeros_like(rew)
         else:
             v_s_ = np.where(
-                Algorithm.value_mask(buffer, indices), _to_numba_array(v_s_.flatten()), 0
+                Algorithm.bootstrap_mask(buffer, indices), _to_numba_array(v_s_.flatten()), 0
             )
         v_s = np.roll(v_s_, 1) if v_s is None else _to_numba_array(v_s.flatten())
 
@@ -813,8 +813,8 @@ class Algorithm(torch.nn.Module, Generic[TPolicy, TTrainerParams], ABC):
             G_t = \sum_{j=0}^{k-1} \gamma^j r_{t+j}
                 + \gamma^k (1-d_{t+k-1}) Q_{\mathrm{target}}(s_{t+k})
 
-        Here :math:`d_t` indicates termination. A time limit still permits
-        bootstrapping from the final observation.
+        Here :math:`d_t` indicates termination or an unavailable next observation.
+        A time limit still permits bootstrapping when the final observation is stored.
 
         :param batch: a data batch, which is equal to buffer[indices].
         :param buffer: the data buffer.
@@ -847,7 +847,7 @@ class Algorithm(torch.nn.Module, Generic[TPolicy, TTrainerParams], ABC):
         with torch.no_grad():
             target_q = target_q_fn(buffer, last_indices)
         target_q_IA = _to_numba_array(target_q.reshape(len(indices), -1))
-        bootstrap = Algorithm.value_mask(buffer, last_indices).reshape(-1, 1)
+        bootstrap = Algorithm.bootstrap_mask(buffer, last_indices).reshape(-1, 1)
         end_flag_B = buffer.done.copy()
         end_flag_B[buffer.unfinished_index()] = True
         # Gather first so only the sampled rewards need to be promoted from float16.
