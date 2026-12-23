@@ -5,9 +5,20 @@ from typing import Self
 import torch
 
 
+def _copy_buffers(tgt: torch.nn.Module, src: torch.nn.Module) -> None:
+    """Copies the persistent buffers of `src`, e.g. the running statistics of BatchNorm layers, to `tgt`.
+
+    Target networks normally run in eval mode, so they do not update these statistics themselves.
+    """
+    src_state = src.state_dict()
+    for name, tgt_buffer in tgt.named_buffers():
+        if name in src_state:
+            tgt_buffer.data.copy_(src_state[name])
+
+
 def polyak_parameter_update(tgt: torch.nn.Module, src: torch.nn.Module, tau: float) -> None:
     """Softly updates the parameters of a target network `tgt` with the parameters of a source network `src`
-    using Polyak averaging: `tau * src + (1 - tau) * tgt`.
+    using Polyak averaging: `tau * src + (1 - tau) * tgt`. Buffers are copied without averaging.
 
     :param tgt: the target network that receives the parameter update
     :param src: the source network whose parameters are used for the update
@@ -16,6 +27,7 @@ def polyak_parameter_update(tgt: torch.nn.Module, src: torch.nn.Module, tau: flo
     """
     for tgt_param, src_param in zip(tgt.parameters(), src.parameters(), strict=True):
         tgt_param.data.copy_(tau * src_param.data + (1 - tau) * tgt_param.data)
+    _copy_buffers(tgt, src)
 
 
 class EvalModeModuleWrapper(torch.nn.Module):
@@ -70,7 +82,7 @@ class LaggedNetworkCollection:
 
     def polyak_parameter_update(self, tau: float) -> None:
         """Softly updates the parameters of each target network `tgt` with the parameters of a source network `src`
-        using Polyak averaging: `tau * src + (1 - tau) * tgt`.
+        using Polyak averaging: `tau * src + (1 - tau) * tgt`. Buffers are copied without averaging.
 
         :param tau: the fraction with which to use the source network's parameters, the inverse `1-tau` being
             the fraction with which to retain the target network's parameters.
@@ -79,9 +91,10 @@ class LaggedNetworkCollection:
             polyak_parameter_update(pair.target, pair.source, tau)
 
     def full_parameter_update(self) -> None:
-        """Fully updates the target networks with the source networks' parameters (exact copy)."""
+        """Fully updates the target networks with the source networks' parameters and buffers (exact copy)."""
         for pair in self._lagged_network_pairs:
             for tgt_param, src_param in zip(
                 pair.target.parameters(), pair.source.parameters(), strict=True
             ):
                 tgt_param.data.copy_(src_param.data)
+            _copy_buffers(pair.target, pair.source)
