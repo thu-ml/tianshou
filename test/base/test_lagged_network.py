@@ -80,7 +80,7 @@ def test_dqn_target_network_matches_online_network_with_batch_norm() -> None:
     algorithm._update_lagged_network_weights()
 
     net.eval()
-    obs = torch.randn(8, 4) * 3.0 + 5.0
+    test_obs = torch.randn(8, 4) * 3.0 + 5.0
     assert algorithm.model_old is not None
     with torch.no_grad():
-        torch.testing.assert_close(algorithm.model_old(obs)[0], net(obs)[0])
+        torch.testing.assert_close(algorithm.model_old(test_obs)[0], net(test_obs)[0])
