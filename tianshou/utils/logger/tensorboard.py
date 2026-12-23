@@ -22,7 +22,7 @@ class TensorboardLogger(BaseLogger):
     :param test_interval: the interval size (in env steps) after which log_test_data() will be called.
     :param update_interval: the interval size (in env steps) after which log_update_data() will be called.
     :param info_interval: the interval size (in env steps) after which the method log_info() will be called.
-    :param save_interval: the interval size (in env steps) after which the checkpoint and end of epoch related logs will be saved.
+    :param save_interval: the interval size (in epochs) after which the checkpoint and end of epoch related logs will be saved.
     :param write_flush: whether to flush tensorboard result after each
         add_scalar operation. Default to True.
     """
