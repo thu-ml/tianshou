@@ -176,6 +176,14 @@
   sampling. Pass `random_seed` when creating a buffer to choose its sampling sequence.
   Training traces may change. Older vector checkpoints retain the manager's saved RNG,
   which may still be at the default seed (42).
+* With `stack_num > 1` and stored next observations (`ignore_obs_next=False`), `ReplayBuffer`
+  now returns the stacked `obs_next` of a transition as the observation stack of its successor:
+  the last `stack_num - 1` frames of `obs` followed by the stored `obs_next`. It used to stack the
+  stored `obs_next` of the preceding transitions, which repeats the next observation at the start
+  of an episode. With `stack_num=4`, the first transition of an episode got `[o1, o1, o1, o1]`
+  instead of `[o0, o0, o0, o1]`, so the first three targets of every episode were computed on
+  stacks that never occur as an observation. This also holds with `save_only_last_obs=True`,
+  where the buffer returned other frames than the env's frame stack.
 
 ## Documentation
 

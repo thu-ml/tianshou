@@ -2056,3 +2056,78 @@ def test_add_last_frame_requires_obs_next_only_when_stored() -> None:
     buffer = ReplayBuffer(2, save_only_last_obs=True, ignore_obs_next=True)
     buffer.add(batch, buffer_ids=[0])
     assert buffer[0].obs == 2
+
+
+def _add_counter_episodes(
+    buffer: ReplayBuffer,
+    episode_lens: list[int],
+    stack: int | None = None,
+    dict_obs: bool = False,
+) -> None:
+    """Add episodes whose observation is the step within the episode.
+
+    With ``stack``, the observations are frame stacks as an env-level frame stack
+    returns them: the first observation repeated at the start of an episode.
+    """
+    for episode_len in episode_lens:
+        frames = [0] * (stack or 1)
+        for t in range(episode_len):
+            next_frames = [*frames[1:], t + 1]
+            obs: Any = np.array(frames if stack else frames[-1:], dtype=float)
+            obs_next: Any = np.array(next_frames if stack else next_frames[-1:], dtype=float)
+            if dict_obs:
+                obs, obs_next = Batch(pos=obs), Batch(pos=obs_next)
+            batch = Batch(
+                obs=[obs],
+                act=[0],
+                rew=[0.0],
+                terminated=[t == episode_len - 1],
+                truncated=[False],
+                obs_next=[obs_next],
+            )
+            buffer.add(cast(RolloutBatchProtocol, batch), buffer_ids=[0])
+            frames = next_frames
+
+
+@pytest.mark.parametrize("dict_obs", [False, True], ids=["array", "dict"])
+@pytest.mark.parametrize("bufsize", [20, 7], ids=["no_wrap", "wrap"])
+def test_stacked_obs_next_is_successor_stack(bufsize: int, dict_obs: bool) -> None:
+    stack_num = 4
+    buffer = ReplayBuffer(bufsize, stack_num=stack_num)
+    _add_counter_episodes(buffer, [5, 6], dict_obs=dict_obs)
+    indices = buffer.sample_indices(0)
+    batch = buffer[indices]
+    obs = batch.obs.pos if dict_obs else batch.obs
+    obs_next = batch.obs_next.pos if dict_obs else batch.obs_next
+    for row, index in enumerate(indices):
+        successor = buffer.next(index)
+        if successor != index:
+            # within an episode, s_{t+1} is the observation stack of the next transition
+            np.testing.assert_array_equal(
+                obs_next[row], obs[np.flatnonzero(indices == successor)[0]]
+            )
+        else:
+            # at the end, it is the last frames of s_t followed by the stored obs_next
+            np.testing.assert_array_equal(obs_next[row, :-1], obs[row, 1:])
+            np.testing.assert_array_equal(obs_next[row, -1], obs[row, -1] + 1)
+    # the first transition of an episode has the first observation repeated
+    first_rows = np.flatnonzero(obs[:, -1, 0] == 0)
+    assert len(first_rows) > 0
+    for row in first_rows:
+        np.testing.assert_array_equal(obs_next[row, :, 0], [0, 0, 0, 1])
+
+
+def test_stacked_obs_next_matches_env_frame_stack_with_last_obs_only() -> None:
+    stack_num = 4
+    stacked = ReplayBuffer(20)
+    _add_counter_episodes(stacked, [3, 5], stack=stack_num)
+    last_only = ReplayBuffer(20, stack_num=stack_num, save_only_last_obs=True)
+    _add_counter_episodes(last_only, [3, 5], stack=stack_num)
+    vector = VectorReplayBuffer(40, 2, stack_num=stack_num, save_only_last_obs=True)
+    _add_counter_episodes(vector, [3, 5], stack=stack_num)
+    indices = np.arange(len(stacked))
+    np.testing.assert_array_equal(last_only[indices].obs, stacked[indices].obs)
+    np.testing.assert_array_equal(last_only[indices].obs_next, stacked[indices].obs_next)
+    np.testing.assert_array_equal(vector[indices].obs_next, stacked[indices].obs_next)
+    # also for a single integer index
+    np.testing.assert_array_equal(last_only[3].obs_next, stacked[3].obs_next)

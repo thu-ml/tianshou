@@ -604,6 +604,27 @@ class ReplayBuffer:
                 raise exception  # val != Batch()
             return Batch()
 
+    def _get_stacked_obs_next(self, index: int | list[int] | np.ndarray) -> Batch | np.ndarray:
+        """Return the stacked stored "obs_next" of buffer[index].
+
+        The successor state of transition ``t`` consists of the last ``stack_num - 1``
+        frames of the observation stack of ``t``, followed by ``obs_next[t]``. This is the
+        observation stack of the next transition within an episode. Stacking the stored
+        "obs_next" of the preceding transitions instead would repeat ``obs_next[t]`` at
+        the start of an episode, where :meth:`prev` does not move.
+        """
+        if self.stack_num == 1 or "obs_next" not in self._meta.get_keys():
+            return self.get(index, "obs_next", Batch())
+        obs, obs_next = self._meta.obs, self._meta.obs_next
+        indices = np.array(index) if isinstance(index, list) else index
+        stack: list[Any] = [obs_next[indices]]
+        for _ in range(self.stack_num - 1):
+            stack = [obs[indices], *stack]
+            indices = self.prev(indices)
+        if isinstance(obs_next, Batch):
+            return Batch.stack(stack, axis=np.ndim(indices))
+        return np.stack(stack, axis=np.ndim(indices))
+
     def __getitem__(self, index: IndexType) -> RolloutBatchProtocol:
         """Return a data batch: self[index].
 
@@ -626,7 +647,7 @@ class ReplayBuffer:
         # to support np.array([ReplayBuffer()])
         obs = self.get(indices, "obs")
         if self._save_obs_next:
-            obs_next = self.get(indices, "obs_next", Batch())
+            obs_next = self._get_stacked_obs_next(indices)
         else:
             obs_next_indices = self.next(indices)
             obs_next = self.get(obs_next_indices, "obs", Batch())
