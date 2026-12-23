@@ -10,6 +10,10 @@
   coefficient in `binary` and `exp` modes. Previously, every action received the batch's
   mean weight, so even actions with negative advantage affected the binary policy update.
   The actor loss no longer backpropagates through the exponential weights.
+* `TD3` and `TD3BC` now clip the target action to the range of valid actions after adding the
+  smoothing noise, as in Appendix D of the TD3 paper (arXiv:1802.09477). Previously, only the
+  noise was clipped, so with the default settings the critic target could be computed for
+  actions of up to 1.5 when the range is [-1, 1]. Training results change.
 * `Algorithm.state_dict()` now includes the state of the learning rate schedulers, and
   `Algorithm.load_state_dict()` restores it. Resuming from a checkpoint used to restart the
   schedule: with `LRSchedulerFactoryLinear` over 10 updates, a run resumed after 3 updates

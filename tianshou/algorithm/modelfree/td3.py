@@ -4,6 +4,7 @@ from dataclasses import dataclass
 from typing import Any
 
 import torch
+from gymnasium.spaces import Box
 
 from tianshou.algorithm.algorithm_base import (
     TPolicy,
@@ -15,7 +16,7 @@ from tianshou.algorithm.modelfree.ddpg import (
     TActBatchProtocol,
 )
 from tianshou.algorithm.optim import OptimizerFactory
-from tianshou.data import Batch
+from tianshou.data import Batch, to_torch_as
 from tianshou.data.types import (
     ActStateBatchProtocol,
     RolloutBatchProtocol,
@@ -191,6 +192,20 @@ class TD3(
         if self.noise_clip > 0.0:
             noise = noise.clamp(-self.noise_clip, self.noise_clip)
         act_ += noise
+
+        # clip to the range of valid actions (arXiv:1802.09477, Appendix D);
+        # with the bounding method "tanh", all raw actions are valid
+        if self.policy.action_bound_method != "tanh":
+            space = self.policy.action_space
+            if self.policy.action_scaling:
+                act_ = act_.clamp(-1.0, 1.0)
+            elif isinstance(space, Box):
+                # the actor output is flat, even if the action space is multi-dimensional
+                low, high = (
+                    to_torch_as(bound, act_).reshape(act_.shape[1:])
+                    for bound in (space.low, space.high)
+                )
+                act_ = act_.clamp(low, high)
 
         act_batch.act = act_
         return act_batch
