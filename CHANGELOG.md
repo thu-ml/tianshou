@@ -3,7 +3,8 @@
 ## Algorithms and training
 
 * `MultiRunExperimentResult.load_from_disk` now loads runs without training data, such as offline
-  training runs, instead of raising `KeyError`. Evaluating their training scope raises `ValueError`.
+  training runs, instead of raising `KeyError`. Evaluating their training scope raises `ValueError`,
+  as does evaluating test returns without env step labels, or offline runs tested at different steps.
 * `C51Policy`, and thus `RainbowDQN`, now uses the noise of `NoisyLinear` layers when collecting
   training data. The collector computes actions in eval mode, in which these layers only use their
   mean weights, so noisy networks never explored: with `eps_training=0`, training data was collected
