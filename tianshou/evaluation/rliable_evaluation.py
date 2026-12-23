@@ -122,22 +122,15 @@ class MultiRunExperimentResult:
         :param max_env_step: The maximum number of environment steps to consider. If None, all data is considered.
             Note: if the experiments have different numbers of steps, the minimum number is used.
         """
-        test_episode_returns_RE = []
-        training_episode_returns_RE = []
-        test_env_steps_E = None
-        """The number of steps of the test run,
-        will try extracting it either from the loaded stats or from loaded arrays."""
-        training_env_steps_E = None
-        """The number of steps of the training run,
-        will try extracting it from the loaded stats or from loaded arrays."""
+        # one (env_steps, returns) pair per run that logged returns in the respective scope
+        test_runs: list[tuple[np.ndarray | None, np.ndarray]] = []
+        training_runs: list[tuple[np.ndarray | None, np.ndarray]] = []
 
         if exp_name is None:
             exp_name = os.path.basename(os.path.normpath(exp_dir))
 
         from tianshou.highlevel.experiment import Experiment
 
-        # TODO: test_env_steps_E should not be defined in a loop and overwritten at each iteration
-        #  just for retrieving them. We might need a cleaner directory structure.
         for entry in os.scandir(exp_dir):
             if entry.name.startswith(".") or not entry.is_dir():
                 continue
@@ -162,69 +155,48 @@ class MultiRunExperimentResult:
             restored_test_data = data[DataScope.TEST]
             restored_train_data = data.get(DataScope.TRAINING, {})  # absent in offline runs
 
-            assert isinstance(restored_test_data, dict)
-            assert isinstance(restored_train_data, dict)
-
-            for restored_data, scope in zip(
-                [restored_test_data, restored_train_data],
-                [DataScope.TEST, DataScope.TRAINING],
-                strict=True,
+            for restored_data, scope, runs in (
+                (restored_test_data, DataScope.TEST, test_runs),
+                (restored_train_data, DataScope.TRAINING, training_runs),
             ):
                 if not isinstance(restored_data, dict):
                     raise RuntimeError(
                         f"Expected entry with key {scope} data to be a dictionary, "
                         f"but got {restored_data=}.",
                     )
-            test_data = LoggedCollectStats.from_data_dict(restored_test_data)
-            training_data = LoggedCollectStats.from_data_dict(restored_train_data)
+                stats = LoggedCollectStats.from_data_dict(restored_data)
+                if stats.returns_stat is not None:
+                    runs.append((stats.env_step, stats.returns_stat.mean))
 
-            if test_data.returns_stat is not None:
-                test_episode_returns_RE.append(test_data.returns_stat.mean)
-                test_env_steps_E = test_data.env_step
-
-            if training_data.returns_stat is not None:
-                training_episode_returns_RE.append(training_data.returns_stat.mean)
-                training_env_steps_E = training_data.env_step
-
-        test_data_found = True
-        training_data_found = True
-        if not test_episode_returns_RE or test_env_steps_E is None:
+        # the env steps of the last run are used for all runs
+        test_data_found = bool(test_runs) and test_runs[-1][0] is not None
+        training_data_found = bool(training_runs) and training_runs[-1][0] is not None
+        if not test_data_found:
             log.warning(f"No test experiment data found in {exp_dir}.")
-            test_data_found = False
-        if not training_episode_returns_RE or training_env_steps_E is None:
+        if not training_data_found:
             log.warning(f"No train experiment data found in {exp_dir}.")
-            training_data_found = False
-
         if not test_data_found and not training_data_found:
             raise RuntimeError(f"No test or train data found in {exp_dir}.")
 
-        min_training_data_len = min((len(arr) for arr in training_episode_returns_RE), default=0)
-        if max_env_step is not None:
-            min_training_data_len = min(min_training_data_len, max_env_step)
-        min_test_data_len = min((len(arr) for arr in test_episode_returns_RE), default=0)
-        if max_env_step is not None:
-            min_test_data_len = min(min_test_data_len, max_env_step)
+        def trim_to_common_length(
+            runs: list[tuple[np.ndarray | None, np.ndarray]],
+        ) -> tuple[np.ndarray, np.ndarray]:
+            env_steps = runs[-1][0] if runs else None
+            if env_steps is None:
+                env_steps = np.array([])
+            num_points = min((len(returns) for _, returns in runs), default=0)
+            if max_env_step is not None:
+                num_points = min(num_points, max_env_step)
+            env_steps = env_steps[:num_points]
+            if max_env_step:
+                # find the index at which the maximum env step is reached with searchsorted
+                num_points = int(np.searchsorted(env_steps, max_env_step))
+                env_steps = env_steps[:num_points]
+            returns_RE = np.array([returns[:num_points] for _, returns in runs])
+            return env_steps, returns_RE.reshape(len(runs), num_points)
 
-        if test_env_steps_E is None:
-            test_env_steps_E = np.array([])
-        if training_env_steps_E is None:
-            training_env_steps_E = np.array([])
-
-        test_env_steps_E = test_env_steps_E[:min_test_data_len]
-        training_env_steps_E = training_env_steps_E[:min_training_data_len]
-        if max_env_step:
-            # find the index at which the maximum env step is reached with searchsorted
-            min_test_data_len = int(np.searchsorted(test_env_steps_E, max_env_step))
-            min_training_data_len = int(np.searchsorted(training_env_steps_E, max_env_step))
-            test_env_steps_E = test_env_steps_E[:min_test_data_len]
-            training_env_steps_E = training_env_steps_E[:min_training_data_len]
-
-        test_episode_returns_RE = np.array(
-            [arr[:min_test_data_len] for arr in test_episode_returns_RE]
-        )
-        training_episode_returns_RE = np.array(
-            [arr[:min_training_data_len] for arr in training_episode_returns_RE]
-        )
+        test_env_steps_E, test_episode_returns_RE = trim_to_common_length(test_runs)
+        training_env_steps_E, training_episode_returns_RE = trim_to_common_length(training_runs)
 
         return cls(
             test_episode_returns_RE=test_episode_returns_RE,
@@ -240,11 +212,19 @@ class MultiRunExperimentResult:
         scope: DataScope = DataScope.TEST,
     ) -> tuple[np.ndarray, np.ndarray]:
         if scope == DataScope.TEST:
-            return self.test_env_steps_E, self.test_episode_returns_RE
+            env_steps, returns = self.test_env_steps_E, self.test_episode_returns_RE
         elif scope == DataScope.TRAINING:
-            return self.training_env_steps_E, self.training_episode_returns_RE
+            env_steps, returns = self.training_env_steps_E, self.training_episode_returns_RE
         else:
             raise ValueError(f"Invalid scope {scope}, should be either 'TEST' or 'TRAINING'.")
+        if returns.size == 0:
+            raise ValueError(f"No {scope.value} data found in {self.exp_dir}.")
+        if len(env_steps) != returns.shape[1]:
+            raise ValueError(
+                f"Expected one env step per {scope.value} return in {self.exp_dir}, "
+                f"got {len(env_steps)} env steps for {returns.shape[1]} returns.",
+            )
+        return env_steps, returns
 
     def _get_data_in_rliable_format(
         self,
@@ -262,8 +242,6 @@ class MultiRunExperimentResult:
         :return: A tuple score_dict (algo_name->returns), env_steps, and score_thresholds.
         """
         env_steps, returns = self._get_env_steps_and_returns(scope=scope)
-        if returns.size == 0:
-            raise ValueError(f"No {scope.value} data found in {self.exp_dir}.")
         if score_thresholds is None:
             score_thresholds = np.linspace(
                 np.min(returns),
@@ -467,6 +445,9 @@ def load_and_eval_experiment(
     scopes = [scope]
     if scope == "both":
         scopes = [DataScope.TEST, DataScope.TRAINING]
+    # check all requested scopes up front, so that nothing is written if one of them is unusable
+    for scope in scopes:
+        rliable_result._get_env_steps_and_returns(cast(DataScope, scope))
     for scope in scopes:
         scope = cast(DataScope, scope)
         rliable_result.eval_results(
