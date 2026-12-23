@@ -1706,7 +1706,8 @@ def test_from_data() -> None:
         terminated = f.create_dataset("terminated", data=np.zeros(10, dtype="bool"))
         truncated = f.create_dataset("truncated", data=np.zeros(10, dtype="bool"))
         done = f.create_dataset("done", data=np.zeros(10, dtype="bool"))
-        obs_next = f.create_dataset("obs_next", data=obs_next_data)
+        swapped = np.dtype("float32").newbyteorder("S")
+        obs_next = f.create_dataset("obs_next", data=obs_next_data, dtype=swapped)
         buf = ReplayBuffer.from_data(obs, act, rew, terminated, truncated, done, obs_next)
     assert len(buf) == 10
     batch = buf[3]
@@ -1720,6 +1721,9 @@ def test_from_data() -> None:
     assert isinstance(next_obs, np.ndarray)
     assert np.array_equal(next_obs, 4 * np.ones((3, 3), dtype="uint8"))
     os.remove(path)
+
+    buf.stack_num = 2
+    assert torch.equal(torch.as_tensor(buf[3].obs_next), torch.as_tensor(buf[4].obs))
 
 
 def test_custom_key() -> None:
@@ -2119,6 +2123,10 @@ def test_successor_frames(workers: int, compress: bool, as_dict: bool) -> None:
         ({"x": torch.tensor([[0]])}, {"x": torch.tensor([[[0], [1]]])}),
         (torch.tensor([0, 1, 2]), torch.tensor([[0, 1], [1, 2], [2, 3]])),
         ({"x": [[0.0]], "reserved": {}}, {"x": [[[0.0], [1.0]]], "reserved": {}}),
+        (
+            {"x": [0.5, 0.0, 0.0], "y": [0.0, 0.5, 0.0]},
+            {"x": [[1, 1], [2, 2], [0, 3]], "y": [[4, 4], [5, 5], [0, 6]]},
+        ),
     ],
 )
 def test_recorded_windows(observations: object, windows: object) -> None:
@@ -2137,6 +2145,22 @@ def test_recorded_windows(observations: object, windows: object) -> None:
             assert Batch(obs_next=buffer[[i]].obs_next) == expected[[i]]
         reordered = [len(rows) - 1, *range(len(rows) - 1)]
         assert Batch(obs_next=buffer[reordered].obs_next) == expected[reordered]
+
+
+def test_stacked_obs_next_object_column() -> None:
+    buffer = ReplayBuffer(4, stack_num=2)
+    row = Batch(
+        obs=np.array([0.0], object),
+        obs_next=np.array([1.0], object),
+        act=[0],
+        rew=[0.0],
+        terminated=[True],
+        truncated=[False],
+    )
+    buffer.add(cast(RolloutBatchProtocol, row), buffer_ids=[0])
+    assert torch.equal(
+        torch.as_tensor(buffer[0].obs_next), torch.tensor([0.0, 1.0], dtype=torch.float64)
+    )
 
 
 def test_stacked_obs_next_before_first_full_window() -> None:

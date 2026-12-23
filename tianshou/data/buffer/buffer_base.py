@@ -23,6 +23,12 @@ class MalformedBufferError(RuntimeError):
     pass
 
 
+def _stack_frames(column: object, frames: list[Any], axis: int) -> Batch | np.ndarray:
+    if isinstance(column, Batch):
+        return Batch.stack(frames, axis=axis)
+    return np.stack(frames, axis=axis)
+
+
 def _exact_in(x: np.ndarray, dtype: np.dtype) -> np.ndarray | None:
     """Return elementwise whether the values of ``x`` are represented exactly in ``dtype``.
 
@@ -62,8 +68,8 @@ def _append_frame(
 ) -> tuple[Batch | np.ndarray | torch.Tensor, np.ndarray] | None:
     """Drop the first frame of ``obs`` and append ``last``, both along axis ``idx_ndim``.
 
-    Scalar reads have a length-one time axis. Add it to batched leaves after decoding.
-    The window retains the key order, dtypes and array types of the recorded successor.
+    The decoded last frame is a one-frame window.
+    The window retains the key order, dtypes and array types of that one-frame stack.
     Return it with a per-row exactness mask, or None for incompatible layouts.
     """
     if isinstance(obs, Batch) and isinstance(last, Batch):
@@ -79,10 +85,7 @@ def _append_frame(
             window[key], key_exact = merged
             exact = exact & key_exact
         return window, exact
-    axes = (slice(None),) * idx_ndim
-    if idx_ndim and not isinstance(last, Batch):
-        last = last[(*axes, None)]
-    history_slice = (*axes, slice(1, None))
+    history_slice = (slice(None),) * idx_ndim + (slice(1, None),)
     if isinstance(obs, torch.Tensor) and isinstance(last, torch.Tensor):
         if (
             obs.dtype != last.dtype
@@ -677,9 +680,7 @@ class ReplayBuffer:
                 stack = [val[indices], *stack]
                 indices = self.prev(indices)
             indices = cast(np.ndarray, indices)
-            if isinstance(val, Batch):
-                return Batch.stack(stack, axis=indices.ndim)
-            return np.stack(stack, axis=indices.ndim)
+            return _stack_frames(val, stack, indices.ndim)
 
         except IndexError as exception:
             if not (isinstance(val, Batch) and len(val.keys()) == 0):
@@ -710,21 +711,19 @@ class ReplayBuffer:
             return self.get(index, "obs_next", Batch())
         # Keep scalar frames as arrays through decoding.
         last = self.get(np.atleast_1d(index), "obs_next", Batch(), stack_num=1)
-        if not isinstance(last, Batch):
-            last = np.asarray(last)
         idx_ndim = np.ndim(index)
+        if not isinstance(last, Batch) or last.get_keys():
+            # On a scalar read, remove the batch axis introduced by atleast_1d.
+            frame = last if idx_ndim else last[0]
+            last = _stack_frames(last, [frame], idx_ndim)
         merged = _append_frame(obs, last, idx_ndim)
-        if merged is None:
+        if merged is None or not merged[1].any():
             return self.get(index, "obs_next", Batch())
         window = cast(Batch | np.ndarray, merged[0])
-        exact = merged[1]
-        if np.all(exact):
-            return window
-        fallback = self.get(index, "obs_next", Batch())
-        if idx_ndim == 0:
-            return fallback
-        inexact = ~np.broadcast_to(exact, np.shape(index))
-        window[inexact] = fallback[inexact]
+        inexact = ~merged[1]
+        if inexact.any():
+            fallback = self.get(index, "obs_next", Batch())
+            window[inexact] = fallback[inexact]
         return window
 
     def __getitem__(self, index: IndexType) -> RolloutBatchProtocol:
