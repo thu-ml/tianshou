@@ -8,6 +8,7 @@ import numpy as np
 import numpy.typing as npt
 import pytest
 import torch
+from gymnasium.wrappers import TimeLimit
 
 from test.base.env import MoveToRightEnv, MyGoalEnv
 from tianshou.data import (
@@ -23,6 +24,7 @@ from tianshou.data import (
 )
 from tianshou.data.types import RolloutBatchProtocol
 from tianshou.data.utils.converter import to_hdf5
+from tianshou.env.atari.atari_wrapper import FrameStack
 
 
 def test_replaybuffer(size: int = 10, bufsize: int = 20) -> None:
@@ -265,7 +267,7 @@ def test_stack(size: int = 5, bufsize: int = 9, stack_num: int = 4, cached_num: 
                     rew=rew,
                     terminated=terminated,
                     truncated=truncated,
-                    obs_next=[obs, obs],
+                    obs_next=[obs, obs_next],
                     info=info,
                 ),
             ),
@@ -289,7 +291,11 @@ def test_stack(size: int = 5, bufsize: int = 9, stack_num: int = 4, cached_num: 
         ],
     )
     assert np.allclose(buf.get(indices, "obs"), buf3.get(indices, "obs"))
-    assert np.allclose(buf.get(indices, "obs"), buf3.get(indices, "obs_next"))
+    frames = buf.get(indices, "obs")
+    assert isinstance(frames, np.ndarray)
+    assert np.allclose(frames + 1, buf3.get(indices, "obs_next"))
+    # Only 4 -> 5 survives from this episode.
+    np.testing.assert_equal(buf3[7].obs_next, [[4], [4], [4], [5]])
     _, indices = buf2.sample(0)
     assert indices.tolist() == [2, 6]
     _, indices = buf2.sample(1)
@@ -2058,76 +2064,92 @@ def test_add_last_frame_requires_obs_next_only_when_stored() -> None:
     assert buffer[0].obs == 2
 
 
-def _add_counter_episodes(
-    buffer: ReplayBuffer,
-    episode_lens: list[int],
-    stack: int | None = None,
-    dict_obs: bool = False,
-) -> None:
-    """Add episodes whose observation is the step within the episode.
+@pytest.mark.parametrize("workers", [1, 2])
+@pytest.mark.parametrize("compress", [False, True])
+@pytest.mark.parametrize("as_dict", [False, True])
+def test_successor_frames(workers: int, compress: bool, as_dict: bool) -> None:
+    buffer = (
+        ReplayBuffer(4, stack_num=3, save_only_last_obs=compress)
+        if workers == 1
+        else VectorReplayBuffer(4 * workers, workers, stack_num=3, save_only_last_obs=compress)
+    )
+    slots: list[int] = []
+    expected: list[Batch] = []
+    for w in range(workers):
+        offset = 20 * w
+        env = FrameStack(TimeLimit(MoveToRightEnv(offset + 10), 5), 3)
+        for start in (offset + 8, offset):  # True terminal, then time limit across the wrap.
+            obs, _ = env.reset(options={"state": start})
+            while True:
+                nxt, rew, term, trunc, _ = env.step(1)
+                full = Batch(
+                    obs={"pos": obs} if as_dict else obs, obs_next={"pos": nxt} if as_dict else nxt
+                )
+                row = Batch(
+                    full if compress else full[-1], act=1, rew=rew, terminated=term, truncated=trunc
+                )
+                batch = cast(RolloutBatchProtocol, Batch.stack([row]))
+                [slot] = buffer.add(batch, buffer_ids=[w])[0]
+                slots.append(int(slot))
+                expected.append(full)
 
-    With ``stack``, the observations are frame stacks as an env-level frame stack
-    returns them: the first observation repeated at the start of an episode.
-    """
-    for episode_len in episode_lens:
-        frames = [0] * (stack or 1)
-        for t in range(episode_len):
-            next_frames = [*frames[1:], t + 1]
-            obs: Any = np.array(frames if stack else frames[-1:], dtype=float)
-            obs_next: Any = np.array(next_frames if stack else next_frames[-1:], dtype=float)
-            if dict_obs:
-                obs, obs_next = Batch(pos=obs), Batch(pos=obs_next)
-            batch = Batch(
-                obs=[obs],
-                act=[0],
-                rew=[0.0],
-                terminated=[t == episode_len - 1],
-                truncated=[False],
-                obs_next=[obs_next],
-            )
-            buffer.add(cast(RolloutBatchProtocol, batch), buffer_ids=[0])
-            frames = next_frames
-
-
-@pytest.mark.parametrize("dict_obs", [False, True], ids=["array", "dict"])
-@pytest.mark.parametrize("bufsize", [20, 7], ids=["no_wrap", "wrap"])
-def test_stacked_obs_next_is_successor_stack(bufsize: int, dict_obs: bool) -> None:
-    stack_num = 4
-    buffer = ReplayBuffer(bufsize, stack_num=stack_num)
-    _add_counter_episodes(buffer, [5, 6], dict_obs=dict_obs)
-    indices = buffer.sample_indices(0)
-    batch = buffer[indices]
-    obs = batch.obs.pos if dict_obs else batch.obs
-    obs_next = batch.obs_next.pos if dict_obs else batch.obs_next
-    for row, index in enumerate(indices):
-        successor = buffer.next(index)
-        if successor != index:
-            # within an episode, s_{t+1} is the observation stack of the next transition
-            np.testing.assert_array_equal(
-                obs_next[row], obs[np.flatnonzero(indices == successor)[0]]
-            )
-        else:
-            # at the end, it is the last frames of s_t followed by the stored obs_next
-            np.testing.assert_array_equal(obs_next[row, :-1], obs[row, 1:])
-            np.testing.assert_array_equal(obs_next[row, -1], obs[row, -1] + 1)
-    # the first transition of an episode has the first observation repeated
-    first_rows = np.flatnonzero(obs[:, -1, 0] == 0)
-    assert len(first_rows) > 0
-    for row in first_rows:
-        np.testing.assert_array_equal(obs_next[row, :, 0], [0, 0, 0, 1])
+                # Read the newest slot and reread the previous one now that it has a successor.
+                got = buffer[int(slot)]
+                assert Batch(obs=got.obs, obs_next=got.obs_next) == full
+                got = buffer[slots[-2:]]
+                assert Batch(obs=got.obs, obs_next=got.obs_next) == Batch.stack(expected[-2:])
+                if term or trunc:
+                    break
+                obs = nxt
 
 
-def test_stacked_obs_next_matches_env_frame_stack_with_last_obs_only() -> None:
-    stack_num = 4
-    stacked = ReplayBuffer(20)
-    _add_counter_episodes(stacked, [3, 5], stack=stack_num)
-    last_only = ReplayBuffer(20, stack_num=stack_num, save_only_last_obs=True)
-    _add_counter_episodes(last_only, [3, 5], stack=stack_num)
-    vector = VectorReplayBuffer(40, 2, stack_num=stack_num, save_only_last_obs=True)
-    _add_counter_episodes(vector, [3, 5], stack=stack_num)
-    indices = np.arange(len(stacked))
-    np.testing.assert_array_equal(last_only[indices].obs, stacked[indices].obs)
-    np.testing.assert_array_equal(last_only[indices].obs_next, stacked[indices].obs_next)
-    np.testing.assert_array_equal(vector[indices].obs_next, stacked[indices].obs_next)
-    # also for a single integer index
-    np.testing.assert_array_equal(last_only[3].obs_next, stacked[3].obs_next)
+@pytest.mark.parametrize(
+    ("obs", "nxt"),
+    [
+        ([1, 2], [3]),
+        (0, np.uint64(2**53 + 1)),
+        ({"obs": 0, "mask": [0, 1]}, {"obs": 1}),
+    ],
+)
+def test_keeps_recorded_frame(obs: object, nxt: object) -> None:
+    b = ReplayBuffer(4, stack_num=2)
+    row = Batch(obs=obs, obs_next=nxt, act=0, rew=1, terminated=True, truncated=False)
+    b.add(cast(RolloutBatchProtocol, row))
+    got = Batch(frame=b.sample(0)[0].obs_next)
+    assert got[0, -1] == Batch(frame=nxt)
+
+
+def test_stacked_obs_next_keeps_empty_obs_next() -> None:
+    buffer = ReplayBuffer(4, stack_num=2)
+    row = Batch(obs=0, obs_next=Batch(), act=0, rew=1, terminated=False, truncated=False)
+    buffer.add(cast(RolloutBatchProtocol, row))
+    buffer.add(cast(RolloutBatchProtocol, row))
+    assert buffer[1].obs_next == Batch()
+    assert buffer.sample(0)[0].obs_next == Batch()
+
+
+class _DecodingReplayBuffer(ReplayBuffer):
+    """Stores frames scaled by 10 and decodes them in ``get``."""
+
+    def get(
+        self,
+        index: int | list[int] | np.ndarray,
+        key: str,
+        default_value: Any = None,
+        stack_num: int | None = None,
+    ) -> Batch | np.ndarray:
+        val = super().get(index, key, default_value, stack_num)
+        if key in ("obs", "obs_next") and isinstance(val, np.ndarray):
+            return val / 10
+        return val
+
+
+def test_stacked_obs_next_reads_through_get() -> None:
+    buffer = _DecodingReplayBuffer(8, stack_num=2)
+    for t, frame in enumerate([10, 20, 30]):
+        row = Batch(
+            obs=frame, obs_next=frame + 10, act=0, rew=0, terminated=t == 2, truncated=False
+        )
+        buffer.add(cast(RolloutBatchProtocol, row))
+    np.testing.assert_array_equal(buffer[1].obs_next, buffer[2].obs)
+    np.testing.assert_array_equal(buffer[np.arange(3)].obs_next, [[1, 2], [2, 3], [3, 4]])

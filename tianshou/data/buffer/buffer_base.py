@@ -22,6 +22,65 @@ class MalformedBufferError(RuntimeError):
     pass
 
 
+def _lossless_rows(history: np.ndarray, dtype: np.dtype, idx_ndim: int) -> np.ndarray | None:
+    """Return per row whether ``history`` survives a cast to ``dtype`` unchanged.
+
+    Return None if the cast is not supported for any row.
+    """
+    if history.dtype == dtype or np.can_cast(history.dtype, dtype, "safe"):
+        return np.ones(history.shape[:idx_ndim], dtype=bool)
+    if history.dtype.kind in "iu" and dtype.kind in "iu":
+        info = np.iinfo(dtype)
+        ok = (history >= info.min) & (history <= info.max)
+    elif history.dtype.kind in "biuf" and dtype.kind in "biuf":
+        with np.errstate(all="ignore"):
+            restored = history.astype(dtype).astype(history.dtype)
+        ok = restored == history
+        if history.dtype.kind == "f":
+            ok |= np.isnan(history) & np.isnan(restored)
+    else:
+        return None
+    return np.asarray(np.asarray(ok).reshape(*history.shape[:idx_ndim], -1).all(axis=-1))
+
+
+def _append_frame(
+    obs: Batch | np.ndarray,
+    last: Batch | np.ndarray,
+    idx_ndim: int,
+) -> tuple[Batch | np.ndarray, np.ndarray] | None:
+    """Shift the stacked ``obs`` by one frame and append the frame ``last``.
+
+    The frame axis of ``obs`` is ``idx_ndim``. The window takes the dtype of ``last``.
+    Return the window and whether each row of the history was represented losslessly,
+    or None if the layouts of ``obs`` and ``last`` are incompatible.
+    """
+    if isinstance(obs, Batch) and isinstance(last, Batch):
+        keys = set(last.get_keys())
+        if not keys or set(obs.get_keys()) != keys:
+            return None
+        batch_window = Batch()
+        lossless = np.array(True)
+        for key in keys:
+            merged = _append_frame(obs[key], last[key], idx_ndim)
+            if merged is None:
+                return None
+            batch_window[key], key_lossless = merged
+            lossless = lossless & key_lossless
+        return batch_window, lossless
+    if not (isinstance(obs, np.ndarray) and isinstance(last, np.ndarray)):
+        return None
+    if obs.ndim != last.ndim + 1 or obs.shape[idx_ndim + 1 :] != last.shape[idx_ndim:]:
+        return None
+    history = obs[(slice(None),) * idx_ndim + (slice(1, None),)]
+    rows = _lossless_rows(history, last.dtype, idx_ndim)
+    if rows is None:
+        return None
+    window = np.empty(obs.shape, dtype=last.dtype)
+    window[(slice(None),) * idx_ndim + (slice(None, -1),)] = history
+    window[(slice(None),) * idx_ndim + (-1,)] = last
+    return window, rows
+
+
 class ReplayBuffer:
     """:class:`~tianshou.data.ReplayBuffer` stores data generated from interaction between the policy and environment.
 
@@ -604,26 +663,39 @@ class ReplayBuffer:
                 raise exception  # val != Batch()
             return Batch()
 
-    def _get_stacked_obs_next(self, index: int | list[int] | np.ndarray) -> Batch | np.ndarray:
-        """Return the stacked stored "obs_next" of buffer[index].
+    def _get_stacked_obs_next(
+        self,
+        index: int | list[int] | np.ndarray,
+        obs: Batch | np.ndarray,
+    ) -> Batch | np.ndarray:
+        """Return the stacked "obs_next" of buffer[index], given its stacked "obs".
 
         The successor state of transition ``t`` consists of the last ``stack_num - 1``
         frames of the observation stack of ``t``, followed by ``obs_next[t]``. This is the
         observation stack of the next transition within an episode. Stacking the stored
         "obs_next" of the preceding transitions instead would repeat ``obs_next[t]`` at
         the start of an episode, where :meth:`prev` does not move.
+
+        Both parts are read through :meth:`get`, so subclasses that decode stored frames
+        there see the same values as in "obs". Where the frames of "obs" cannot be put
+        into the window of the stored "obs_next" losslessly (different keys, shapes or
+        types, or values out of range for the dtype of "obs_next"), the previous
+        stacking of the stored "obs_next" is returned for those rows.
         """
-        if self.stack_num == 1 or "obs_next" not in self._meta.get_keys():
+        if self.stack_num == 1:
             return self.get(index, "obs_next", Batch())
-        obs, obs_next = self._meta.obs, self._meta.obs_next
-        indices = np.array(index) if isinstance(index, list) else index
-        stack: list[Any] = [obs_next[indices]]
-        for _ in range(self.stack_num - 1):
-            stack = [obs[indices], *stack]
-            indices = self.prev(indices)
-        if isinstance(obs_next, Batch):
-            return Batch.stack(stack, axis=np.ndim(indices))
-        return np.stack(stack, axis=np.ndim(indices))
+        last = self.get(index, "obs_next", Batch(), stack_num=1)
+        idx_ndim = np.ndim(index)
+        merged = _append_frame(obs, last, idx_ndim)
+        if merged is None:
+            return self.get(index, "obs_next", Batch())
+        window, lossless = merged
+        if not np.all(lossless):
+            fallback = self.get(index, "obs_next", Batch())
+            if idx_ndim == 0:
+                return fallback
+            window[~lossless] = fallback[~lossless]
+        return window
 
     def __getitem__(self, index: IndexType) -> RolloutBatchProtocol:
         """Return a data batch: self[index].
@@ -647,7 +719,7 @@ class ReplayBuffer:
         # to support np.array([ReplayBuffer()])
         obs = self.get(indices, "obs")
         if self._save_obs_next:
-            obs_next = self._get_stacked_obs_next(indices)
+            obs_next = self._get_stacked_obs_next(indices, obs)
         else:
             obs_next_indices = self.next(indices)
             obs_next = self.get(obs_next_indices, "obs", Batch())
