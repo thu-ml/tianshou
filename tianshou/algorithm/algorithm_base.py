@@ -556,19 +556,23 @@ class Algorithm(torch.nn.Module, Generic[TPolicy, TTrainerParams], ABC):
             assert lr_scheduler_key not in d
             d[lr_scheduler_key] = [s.state_dict() for s in self.lr_schedulers]
 
-        # add the running statistics of the returns (omitted without return normalization for the
-        # same reason), as Python numbers, which `torch.load` accepts with `weights_only=True`
+        return d
+
+    def _save_to_state_dict(
+        self, destination: dict[str, Any], prefix: str, keep_vars: bool
+    ) -> None:
+        super()._save_to_state_dict(destination, prefix, keep_vars)
+
+        # add the running statistics of the returns (omitted without return normalization, so that
+        # such state dicts remain loadable by older versions), as Python numbers, which
+        # `torch.load` accepts with `weights_only=True`
         return_rms = self._get_return_rms()
         if return_rms is not None:
-            return_rms_key = prefix + self._STATE_DICT_KEY_RETURN_STATISTICS
-            assert return_rms_key not in d
-            d[return_rms_key] = {
+            destination[prefix + self._STATE_DICT_KEY_RETURN_STATISTICS] = {
                 "mean": float(return_rms.mean),
                 "var": float(return_rms.var),
                 "count": return_rms.count,
             }
-
-        return d
 
     def _load_from_state_dict(
         self,

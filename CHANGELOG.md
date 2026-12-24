@@ -32,9 +32,10 @@
   restored critic still predicted returns in units of the previous standard deviation. This gave
   advantages and critic targets on the wrong scale
   ([#846](https://github.com/thu-ml/tianshou/issues/846)).
-  State dicts without these statistics still load, but a run resumed from such an older checkpoint
-  starts with mean 0 and variance 1 as before. The new `_return_statistics` key is only written if
-  returns are normalized; older Tianshou versions reject it unless `strict=False` is passed.
+  State dicts without these statistics, as in older checkpoints, still load. A missing key leaves
+  the current mean, variance and count untouched, so a new instance keeps mean 0 and variance 1.
+  The new `_return_statistics` key is only written if returns are normalized; older Tianshou
+  versions reject it unless `strict=False` is passed.
 * `BDQN` now sets the prioritized replay priority of a transition to the sum of its absolute
   per-branch TD errors, as in eq. 8 of the BDQ paper (arXiv:1711.08946). It used to take the
   absolute value of the signed sum, so errors of opposite sign in different branches cancelled:

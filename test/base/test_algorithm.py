@@ -319,14 +319,12 @@ def test_resume_matches_uninterrupted_training(on_policy: bool, tmp_path: Path) 
 def test_resume_with_normalized_returns_matches_uninterrupted_training(
     make_algorithm: Callable[[], OnPolicyAlgorithm], tmp_path: Path
 ) -> None:
-    buffer = create_replay_buffer(rew=10.0)
-
-    def update(algorithm: OnPolicyAlgorithm) -> None:
+    def update(algorithm: OnPolicyAlgorithm, rew: float = 1.0) -> None:
         with policy_within_training_step(algorithm.policy):
-            algorithm.update(buffer, batch_size=None, repeat=1)
+            algorithm.update(create_replay_buffer(rew), batch_size=None, repeat=1)
 
     reference = make_algorithm()
-    update(reference)
+    update(reference, rew=10.0)
     checkpoint = tmp_path / "checkpoint.pt"
     torch.save(reference.state_dict(), checkpoint)
     resumed = make_algorithm()
