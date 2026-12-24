@@ -106,13 +106,11 @@
 * `HERReplayBuffer` and `HERVectorReplayBuffer` now aim to relabel `future_k` episodes for
   every unaltered one, a target fraction of `1 - 1/(1 + future_k)` as in the reference
   implementation of the HER authors (OpenAI baselines) and in stable-baselines3. It used
-  to be `1 - 1/future_k`, so `future_k=1` disabled hindsight relabeling. The number of
-  relabeled episodes is rounded down for each worker's buffer, while baselines draws the
-  probability for each transition. Training results change, also with the default
-  `future_k=8`, whose target fraction goes from 0.875 to about 0.889. For new buffers,
-  `future_k=7` gives the old default fraction and `future_k=0` turns relabeling off, as
-  `future_k=1` used to. Buffers saved before this change keep their stored fraction when
-  loaded.
+  to be `1 - 1/future_k`, so `future_k=1` disabled relabeling. Each worker rounds
+  down the number of episodes it selects. OpenAI Baselines draws per transition.
+  At the default (`8`), the target rises from `7/8` to `8/9`. To keep your old fraction
+  in a new buffer, subtract one from your previous `future_k` (`8 → 7` for the default,
+  `1 → 0` to leave relabeling off). Saved buffers keep their stored fraction.
 * `HERReplayBuffer` and `HERVectorReplayBuffer` created with `ignore_obs_next=True` now
   compute relabeled rewards for the new goal. They used the original goal, so the rewards
   of relabeled transitions never reflected the goals they were relabeled with.
