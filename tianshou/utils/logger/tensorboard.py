@@ -154,11 +154,13 @@ class TensorboardLogger(BaseLogger):
         form a nested structure, where the hierarchy is represented by the slashes
         in the tensorboard key-strings.
 
-        Tensorboard stores values as float32. The step counters that tianshou logs at their own
-        value, e.g. `test/env_step`, are restored from the integer event steps instead, which
-        preserves them up to 2**53. If any value of such a counter does not match its event step,
-        it was logged over another step and all its values are kept as logged. A mismatch that
-        float32 cannot represent is not detected.
+        Tensorboard stores values as float32. The step counters `train/env_step`,
+        `training/env_step`, `test/env_step`, `update/update_step`, `save/env_step` and
+        `save/gradient_step` are restored from the integer event steps instead, which preserves them
+        up to 2**53. If any retained value of such a counter does not match its event step, it was
+        logged over another step and all its values are kept as logged. Tensorboard's reader retains
+        at most 10,000 values per key by default. A mismatch that float32 cannot represent is not
+        detected.
         """
         ea = event_accumulator.EventAccumulator(log_path)
         ea.Reload()
