@@ -69,7 +69,9 @@ class ReplayBufferManager(ReplayBuffer):
                     "Verify stored rewards and goals against original data, then rebuild a "
                     "fresh buffer with add(), passing verified original transitions in "
                     "per-worker order and including original obs_next when supplied, "
-                    "before sampling, copying or resaving it.",
+                    "before sampling, copying or resaving it. Restore extra columns on retained "
+                    "rows at the new indices returned by add(); for episode hook outputs such "
+                    "as MC returns, use set_array_at_key.",
                     RuntimeWarning,
                     stacklevel=2,
                 )

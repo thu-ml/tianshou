@@ -14,8 +14,9 @@
   files cannot always be repaired automatically. If loading warns, rebuild before sampling,
   copying or resaving: give `add()` independently verified original transitions in each
   worker's chronological order, with the original `obs_next` whenever it was provided.
-  This also applies with `ignore_obs_next=True`. For retained rows, restore any collector
-  MC return columns separately with `set_array_at_key` at the new indices returned by `add()`.
+  This also applies with `ignore_obs_next=True`. Restore extra columns on retained rows at
+  the new indices returned by `add()`. For episode hook outputs such as MC returns, use
+  `set_array_at_key`.
   Reading the old buffer by index can give relabeled values or a reconstructed `obs_next`.
   `old[:]` samples the buffer. Some files cannot be recovered without the original transitions.
 * `C51Policy`, and thus `RainbowDQN`, now uses the noise of `NoisyLinear` layers when collecting

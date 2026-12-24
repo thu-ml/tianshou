@@ -753,6 +753,8 @@ def test_update_from_her_load_warns_for_legacy_cache(
     if recorded:
         assert recorded[0].category is RuntimeWarning
         assert "legacy pending HER cache" in str(recorded[0].message)
+        assert "Restore extra columns on retained rows" in str(recorded[0].message)
+        assert "set_array_at_key" in str(recorded[0].message)
     np.testing.assert_array_equal(restored.rew, source.rew)
 
 
@@ -906,27 +908,20 @@ def test_update_avoids_recursive_batch_length(source_kind: str, depth: int) -> N
     nested_info: Any = np.array([1])
     for _ in range(depth):
         nested_info = {"nested": nested_info}
-    row = Batch(
-        obs=[42],
-        obs_next=[43],
-        act=[0],
-        rew=[1.0],
-        terminated=[True],
-        truncated=[False],
-        info=nested_info,
-    )
-    expected = Batch(deepcopy(row), done=[True], policy=Batch())
+    step = dict(obs=42, obs_next=43, act=1, rew=1.0, terminated=True, truncated=False)
+    row = Batch([step], info=nested_info, policy={"hidden_state": [7]})
+    expected = Batch(row, copy=True, done=[True])
     source: ReplayBuffer = ReplayBuffer(1)
     if source_kind == "vector":
         source = VectorReplayBuffer(2, 2)
         source.add(row, buffer_ids=[0])
     elif source_kind == "single":
         source.add(row[0])
-    destination = (
-        CachedReplayBuffer(ReplayBuffer(1), 1, 1) if source_kind == "cached" else ReplayBuffer(1)
-    )
+    destination = ReplayBuffer(1)
     if source_kind == "cached":
+        destination = CachedReplayBuffer(destination, 1, 1)
         destination.add(Batch(Batch.empty(row), truncated=[True]))
+        assert destination.main_buffer[:].truncated.tolist() == [True]
 
     with patch.object(Batch, "__len__", return_value=1) as length:
         if source_kind == "cached":
