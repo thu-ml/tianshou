@@ -23,7 +23,7 @@ from tianshou.utils.net.common import Net
         (True, "tanh", [-math.inf, -math.inf], [math.inf, math.inf]),
         (False, "clip", [-1, -0.75], [0.75, 1]),
         (False, None, [-1.25, -0.75], [0.75, 1.125]),
-        (False, "tanh", [-math.inf, math.atanh(-0.75)], [math.atanh(0.75), math.inf]),
+        (False, "tanh", [-math.inf, -math.inf], [math.inf, math.inf]),
     ],
 )
 def test_smoothed_target_action_is_clipped_to_valid_raw_actions(
@@ -65,23 +65,3 @@ def test_smoothed_target_action_is_clipped_to_valid_raw_actions(
     torch.testing.assert_close(actual, expected)
     # smoothing must not modify the tensor returned by the actor
     torch.testing.assert_close(batch.info.action, actions)
-
-
-@pytest.mark.parametrize("algorithm_class", [TD3, TD3BC])
-def test_target_action_is_finite_for_action_space_outside_of_tanh_range(
-    algorithm_class: type[TD3],
-) -> None:
-    algorithm = algorithm_class(
-        policy=ContinuousDeterministicPolicy(
-            actor=_InfoActor(preprocess_net=Net(state_shape=(1,)), action_shape=(2,)),
-            action_space=gym.spaces.Box(np.array([1.0, -3.0]), np.array([3.0, -1.0])),
-            action_scaling=False,
-            action_bound_method="tanh",
-        ),
-        policy_optim=AdamOptimizerFactory(lr=1e-3),
-        critic=torch.nn.Linear(1, 1),
-        critic_optim=AdamOptimizerFactory(lr=1e-3),
-    )
-    batch = Batch(obs=torch.zeros(1, 1), info={"action": torch.zeros(1, 2)})
-    actual = algorithm._target_q_compute_action(batch).act
-    assert torch.as_tensor(actual).isfinite().all()

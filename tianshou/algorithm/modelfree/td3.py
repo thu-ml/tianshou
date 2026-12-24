@@ -196,23 +196,19 @@ class TD3(
         act_ += noise
 
         # clip to the range of valid actions (arXiv:1802.09477, Appendix D), i.e. the limits of
-        # the action space before the bounding and scaling of `map_action`
+        # the action space before the bounding and scaling of `map_action`;
+        # with "tanh" and no scaling, noise can still lead out of a space smaller than [-1, 1]
         space = self.policy.action_space
-        if isinstance(space, Box):
+        method = self.policy.action_bound_method
+        if isinstance(space, Box) and method != "tanh":
             if self.policy.action_scaling:
-                low, high = act_.new_tensor((-1.0, 1.0))
+                act_.clamp_(-1.0, 1.0)
             else:
+                limits = act_.new_tensor(np.asarray((space.low, space.high), dtype=float))
+                if method == "clip":
+                    limits.clamp_(-1.0, 1.0)
                 # the actor output is flat, even if the action space is multi-dimensional
-                low, high = act_.new_tensor(
-                    np.asarray((space.low, space.high), dtype=float)
-                ).reshape(2, *act_.shape[1:])
-            if self.policy.action_bound_method is not None:
-                low, high = low.clamp(-1.0, 1.0), high.clamp(-1.0, 1.0)
-            if self.policy.action_bound_method == "tanh":
-                # keep the target finite if the action space lies outside of (-1, 1)
-                eps = torch.finfo(act_.dtype).eps
-                low, high = low.clamp(max=1 - eps).atanh(), high.clamp(min=eps - 1).atanh()
-            act_ = act_.clamp(low, high)
+                act_.clamp_(*limits.reshape(2, *act_.shape[1:]))
         act_batch.act = act_
         return act_batch
 

@@ -13,8 +13,10 @@
 * `TD3` and `TD3BC` now clip the target action passed to both critics to the valid raw actions
   after adding the smoothing noise, as in Appendix D of the TD3 paper (arXiv:1802.09477). With
   the default scaled `clip` policy, this is `[-1, 1]`; previously, the critics could be queried
-  with values of up to 1.5 for actor outputs in this interval. Replay still stores raw actions. Training results can change even
-  with zero smoothing noise if the actor outputs actions outside this interval. The noise also
+  with values of up to 1.5 for actor outputs in this interval. Replay still stores raw actions.
+  Training results can change even with zero smoothing noise if the actor outputs actions outside
+  this interval. With the bounding method `tanh`, the target action is not clipped: without
+  scaling, nonzero noise can still lead out of an action space smaller than `[-1, 1]`. The noise
   no longer modifies the tensor returned by the target actor in place.
 * `Algorithm.state_dict()` now includes the state of the learning rate schedulers, and
   `Algorithm.load_state_dict()` restores it. Resuming from a checkpoint used to restart the
