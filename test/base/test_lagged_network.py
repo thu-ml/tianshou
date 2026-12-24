@@ -56,16 +56,6 @@ def test_lagged_network_leaves_other_buffers_untouched(tau: float | None) -> Non
     assert torch.equal(target.module.get_buffer("other"), torch.zeros(2))
 
 
-def test_polyak_parameter_update_accepts_wrapped_target() -> None:
-    source = nn.BatchNorm1d(1, momentum=1.0)
-    target = LaggedNetworkCollection().add_lagged_network(source)
-    source(torch.tensor([[0.0], [4.0]]))
-
-    polyak_parameter_update(target, source, 1.0)
-
-    assert target.module.get_buffer("running_mean").item() == 2
-
-
 def test_normalization_statistics_are_matched_by_module_path() -> None:
     def create_network(names: str) -> nn.ModuleDict:
         return nn.ModuleDict({n: nn.BatchNorm1d(1, affine=False, momentum=1.0) for n in names})
@@ -104,8 +94,10 @@ def test_normalization_layers_of_different_size_are_skipped(
 
 
 def test_polyak_parameter_update_accepts_nested_wrappers() -> None:
-    source = nn.BatchNorm1d(1, momentum=1.0)
-    first_target = LaggedNetworkCollection().add_lagged_network(source)
+    first_target = LaggedNetworkCollection().add_lagged_network(nn.BatchNorm1d(1))
+    # Loading a checkpoint into a lazy layer sets its statistics but leaves `num_features` at 0.
+    source = nn.LazyBatchNorm1d(momentum=1.0)
+    source.load_state_dict(first_target.module.state_dict())
     second_target = LaggedNetworkCollection().add_lagged_network(first_target)
     source(torch.tensor([[0.0], [4.0]]))
 

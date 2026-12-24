@@ -27,12 +27,14 @@ def _copy_normalization_statistics(tgt: torch.nn.Module, src: torch.nn.Module) -
         tgt_module = tgt_modules.get(path)
         if not (isinstance(src_module, _NormBase) and isinstance(tgt_module, _NormBase)):
             continue
-        if src_module.num_features != tgt_module.num_features:
-            continue
         for name in ("running_mean", "running_var", "num_batches_tracked"):
             src_stat, tgt_stat = getattr(src_module, name), getattr(tgt_module, name)
-            if src_stat is not None and tgt_stat is not None:
-                tgt_stat.copy_(src_stat)
+            if src_stat is None or tgt_stat is None:
+                continue
+            # `num_features` can't be used here: it stays 0 when a lazy layer is loaded from a checkpoint.
+            if src_stat.size() != tgt_stat.size():
+                break
+            tgt_stat.copy_(src_stat)
 
 
 def polyak_parameter_update(tgt: torch.nn.Module, src: torch.nn.Module, tau: float) -> None:
