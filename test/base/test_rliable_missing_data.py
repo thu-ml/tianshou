@@ -1,7 +1,6 @@
 import json
 from pathlib import Path
 
-import numpy as np
 import pytest
 from torch.utils.tensorboard import SummaryWriter
 
@@ -46,9 +45,13 @@ def _write_run(
     writer.close()
 
 
-def _read_rows(exp_dir: Path, scope: str = "test") -> list[tuple[int, float]]:
+def _read_rows(
+    exp_dir: Path,
+    scope: str = "test",
+    stat: str = "rew",
+) -> list[tuple[int, float]]:
     rows = json.loads((exp_dir / f"rliable_evaluation_{scope}.json").read_bytes())
-    return [(row["env_step"], row["rew"]) for row in rows]
+    return [(row["env_step"], row[stat]) for row in rows]
 
 
 def _exported_files(exp_dir: Path) -> dict[str, bytes]:
@@ -187,16 +190,51 @@ def test_runs_with_only_returns_or_only_steps_are_rejected(tmp_path: Path) -> No
         load_and_eval_experiment(str(tmp_path / "steps"), show_plots=False)
 
 
-def test_numpy_types_of_other_loggers_are_exported(tmp_path: Path) -> None:
-    result = MultiRunExperimentResult(
-        exp_dir=str(tmp_path),
-        exp_name="exp",
-        test_env_steps_E=np.array([10, 20], dtype=np.int64),
-        test_episode_returns_RE=np.array([[1, 2], [3, 4]], dtype=np.float32),
-        training_env_steps_E=np.array([]),
-        training_episode_returns_RE=np.empty((0, 0)),
-    )
+@pytest.mark.parametrize("dtype", ["float16", "float32"])
+def test_numpy_types_of_other_loggers_are_exported(tmp_path: Path, dtype: str) -> None:
+    for offset in (0, 600):
+        _write_run(tmp_path / str(offset), test_steps=(0, 1), offset=offset)
+    result = MultiRunExperimentResult.load_from_disk(str(tmp_path))
+    result.test_env_steps_E = result.test_env_steps_E.astype("int64")
+    result.test_episode_returns_RE = result.test_episode_returns_RE.astype(dtype)
 
     result.eval_results(show_plots=False, save_plots=False)
 
-    assert _read_rows(tmp_path) == [(10, 2), (20, 3)]
+    assert _read_rows(tmp_path) == [(0, 300), (1, 301)]
+    assert _read_rows(tmp_path, stat="rew_std") == [(0, 300), (1, 300)]
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf")])
+@pytest.mark.parametrize("bad_scope", ["test", "training"])
+def test_non_finite_returns_leave_files_intact(
+    tmp_path: Path,
+    value: float,
+    bad_scope: str,
+) -> None:
+    _write_run(tmp_path / "seed_0", training_steps=(10, 20, 30))
+    writer = SummaryWriter(tmp_path / "seed_0")
+    writer.add_scalar(f"{bad_scope}/env_step", 40, 40)
+    for stat in STATS:
+        writer.add_scalar(f"{bad_scope}/returns_stat/{stat}", value, 40)
+    writer.close()
+
+    with pytest.raises(ValueError, match=f"{bad_scope} returns .* not finite"):
+        load_and_eval_experiment(str(tmp_path), show_plots=False, scope="both")
+    assert not _exported_files(tmp_path)
+
+    load_and_eval_experiment(str(tmp_path), show_plots=False, scope="both", max_env_step=35)
+
+    assert _read_rows(tmp_path) == [(10, 10), (20, 20), (30, 30)]
+
+
+def test_overflowing_statistics_keep_the_previous_json(tmp_path: Path) -> None:
+    for seed in range(2):
+        _write_run(tmp_path / f"seed_{seed}", offset=seed)
+    result = MultiRunExperimentResult.load_from_disk(str(tmp_path))
+    result.test_episode_returns_RE *= 1e200
+    (tmp_path / "rliable_evaluation_test.json").write_text("previous export")
+
+    with pytest.raises(ValueError, match="not JSON compliant"):
+        result.eval_results(show_plots=False, save_plots=False)
+
+    assert _exported_files(tmp_path) == {"rliable_evaluation_test.json": b"previous export"}

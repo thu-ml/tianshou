@@ -108,7 +108,9 @@ def _trim_to_common_length(
             or len(env_steps) < len(returns)
             or (scope == DataScope.TEST and len(env_steps) != len(returns))
         ):
-            log.warning(f"A run in {exp_dir} lacks env steps for its {scope.value} returns.")
+            log.warning(
+                f"The env steps of a run in {exp_dir} do not match its {scope.value} returns."
+            )
             return np.array([]), returns_RE
         env_steps = env_steps[:num_points]
         if max_env_step:
@@ -171,7 +173,8 @@ class MultiRunExperimentResult:
         If any run lacks training logs, as offline runs do, the training scope is not available and
         the test scope requires matching env steps across runs. Otherwise, runs that were tested at
         different env steps are averaged in the order of the tests. A scope is also not available if
-        a run logged fewer env steps than returns. Evaluating such a scope raises a `ValueError`.
+        a run logged fewer env steps than returns (for tests, also more), or if any considered return
+        is not finite. Evaluating such a scope raises a `ValueError`.
 
         :param exp_dir: The directory from where the experiment results are restored.
         :param exp_name: The name of the experiment. If not passed, will be inferred from the experiment directory name.
@@ -274,7 +277,10 @@ class MultiRunExperimentResult:
                     " matching test steps across runs."
                 )
             raise ValueError(message)
-        return env_steps, returns
+        if not np.isfinite(returns).all():
+            raise ValueError(f"Some {scope.value} returns in {self.exp_dir} are not finite.")
+        # low-precision returns of other loggers could overflow in the statistics
+        return env_steps, returns.astype(float, copy=False)
 
     def _get_data_in_rliable_format(
         self,
@@ -437,7 +443,7 @@ class MultiRunExperimentResult:
                 asdict(eval_entry) for eval_entry in self.to_evaluation_sequence(scope=scope)
             ]
             # encode before opening the file, so that an error does not truncate a previous export
-            eval_results_json = json.dumps(eval_results_dict_sequence, indent=4)
+            eval_results_json = json.dumps(eval_results_dict_sequence, indent=4, allow_nan=False)
             with open(json_path, "w", encoding="utf-8") as f:
                 f.write(eval_results_json)
 
