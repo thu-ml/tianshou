@@ -1,6 +1,8 @@
+import pickle
 from collections.abc import Callable, Sequence
 from contextlib import closing
 from functools import partial
+from pathlib import Path
 from typing import Any, cast
 from unittest.mock import Mock, patch
 
@@ -11,7 +13,7 @@ import torch
 import tqdm
 
 import tianshou.data.collector as collector_module
-from test.base.env import MoveToRightEnv, NXEnv
+from test.base.env import MoveToRightEnv, MyGoalEnv, NXEnv
 from tianshou.algorithm.algorithm_base import Policy, episode_mc_return_to_go
 from tianshou.data import (
     AsyncCollector,
@@ -19,6 +21,7 @@ from tianshou.data import (
     CachedReplayBuffer,
     Collector,
     CollectStats,
+    HERVectorReplayBuffer,
     PrioritizedReplayBuffer,
     ReplayBuffer,
     ReplayBufferManager,
@@ -88,6 +91,10 @@ class MaxActionPolicy(Policy):
             return Batch(act=np.ones(action_shape), state=state)
         action_shape = self.action_shape if self.action_shape else len(batch.obs)
         return Batch(act=np.ones(action_shape), state=state)
+
+
+def _her_mc_reward(achieved_goal: np.ndarray, desired_goal: np.ndarray) -> np.ndarray:
+    return (achieved_goal == desired_goal).all(axis=-1).astype(float)
 
 
 @pytest.fixture()
@@ -1349,6 +1356,75 @@ class StepHookAddFieldToBatch(StepHook):
 
 
 class TestCollectStatsAndHooks:
+    @staticmethod
+    @pytest.mark.parametrize("serialization", ["pickle", "hdf5"])
+    def test_cached_buffer_mc_hook_after_load(serialization: str, tmp_path: Path) -> None:
+        source = CachedReplayBuffer(ReplayBuffer(1), 1, 1)
+        for resumed in (False, True):
+            if resumed:
+                if serialization == "pickle":
+                    source = pickle.loads(pickle.dumps(source))
+                else:
+                    path = str(tmp_path / "cached.hdf5")
+                    source.save_hdf5(path)
+                    source = CachedReplayBuffer.load_hdf5(path)
+            with closing(
+                Collector[CollectStats](
+                    MaxActionPolicy(),
+                    DummyVectorEnv([partial(MoveToRightEnv, size=1)]),
+                    source,
+                    on_episode_done_hook=EpisodeRolloutHookMCReturn(),
+                )
+            ) as collector:
+                collector.reset(reset_buffer=False)
+                stats = collector.collect(n_episode=1)
+                assert stats.n_collected_steps == 1
+            stored = source[np.array([0])]
+            np.testing.assert_array_equal(np.asarray(stored.obs), 0)
+            for key in ("rew", "mc_return_to_go", "full_episode_mc_return"):
+                np.testing.assert_array_equal(stored[key], 1)
+
+    @staticmethod
+    @pytest.mark.parametrize("serialization", ["none", "pickle", "hdf5"])
+    def test_copy_her_with_episode_mc_hook(serialization: str, tmp_path: Path) -> None:
+        source = HERVectorReplayBuffer(
+            2, 2, compute_reward_fn=_her_mc_reward, horizon=1, future_k=float("inf")
+        )
+        for goal in (1, 100):
+            if goal == 100:
+                if serialization == "pickle":
+                    source = pickle.loads(pickle.dumps(source))
+                elif serialization == "hdf5":
+                    path = str(tmp_path / "collector.hdf5")
+                    source.save_hdf5(path)
+                    source = HERVectorReplayBuffer.load_hdf5(path)
+            env = DummyVectorEnv([partial(MyGoalEnv, size=goal)] * 2)
+            with closing(
+                Collector[CollectStats](
+                    MaxActionPolicy(),
+                    env,
+                    source,
+                    on_episode_done_hook=EpisodeRolloutHookMCReturn(),
+                )
+            ) as collector:
+                collector.reset(
+                    reset_buffer=False, gym_reset_kwargs={"options": {"state": goal - 1}}
+                )
+                stats = collector.collect(n_episode=2)
+                assert stats.n_collected_steps == 2
+        original = source[np.arange(2)]
+        assert isinstance(original.obs, Batch)
+        np.testing.assert_array_equal(original.obs.observation, 99)
+        np.testing.assert_array_equal(original.rew, 1)
+        np.testing.assert_array_equal(original.mc_return_to_go, 1)
+        np.testing.assert_array_equal(original.full_episode_mc_return, 1)
+        destination = ReplayBuffer(2)
+        for copied in (source.sample(0)[0], destination[destination.update(source)]):
+            assert copied.obs == original.obs
+            assert copied.obs_next == original.obs_next
+            for key in ("rew", "mc_return_to_go", "full_episode_mc_return"):
+                np.testing.assert_array_equal(copied[key], original[key])
+
     @staticmethod
     def test_on_step_hook(collector_with_single_env: Collector) -> None:
         collector_with_single_env.set_on_step_hook(StepHookAddFieldToBatch())

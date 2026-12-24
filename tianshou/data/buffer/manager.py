@@ -1,5 +1,6 @@
+import warnings
 from collections.abc import Sequence
-from typing import Union, cast
+from typing import Any, Union, cast
 
 import numpy as np
 from numba import njit
@@ -52,6 +53,31 @@ class ReplayBufferManager(ReplayBuffer):
         self.last_index = np.array(last_index)
         self._compile()
         self._meta: RolloutBatchProtocol
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        super().__setstate__(state)
+        if self._meta.get_keys():
+            if any(
+                isinstance(buf, HERReplayBuffer)
+                and buf._altered_indices.size
+                and isinstance(buf._original_meta, dict)
+                for buf in self.buffers
+            ):
+                warnings.warn(
+                    "Loading a replay manager with a legacy pending HER cache. Original "
+                    "transitions cannot be recovered automatically from possibly stale caches. "
+                    "Verify stored rewards and goals against original data, then rebuild a "
+                    "fresh buffer with add(), passing verified original transitions in "
+                    "per-worker order and including original obs_next when supplied, "
+                    "before sampling, copying or resaving it. Restore extra columns on retained "
+                    "rows at the new indices returned by add(); for episode hook outputs such "
+                    "as MC returns, use set_array_at_key.",
+                    RuntimeWarning,
+                    stacklevel=2,
+                )
+            for offset, buf in zip(self._offset, self.buffers, strict=True):
+                if isinstance(buf, HERReplayBuffer):
+                    buf._meta = self._meta[offset : offset + buf.maxsize]
 
     @property
     @override
@@ -128,6 +154,17 @@ class ReplayBufferManager(ReplayBuffer):
     def update(self, buffer: ReplayBuffer) -> np.ndarray:
         """The ReplayBufferManager cannot be updated by any buffer."""
         raise NotImplementedError
+
+    def _get_update_data(self) -> tuple[RolloutBatchProtocol, int]:
+        selected = [ReplayBuffer.sample_indices(buf, 0) for buf in self.buffers]
+        parts = zip(selected, self._offset, strict=True)
+        batch = self._meta[np.concatenate([slots + offset for slots, offset in parts])]
+        row_start = 0
+        for buf, slots in zip(self.buffers, selected, strict=True):
+            row_end = row_start + len(slots)
+            buf._restore_original_data(batch[row_start:row_end], slots)
+            row_start = row_end
+        return batch, row_start
 
     def add(
         self,

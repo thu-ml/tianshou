@@ -1,9 +1,10 @@
 from collections.abc import Callable
-from typing import Any, Union
+from typing import Any, Union, cast
 
 import numpy as np
 
 from tianshou.data import Batch, ReplayBuffer
+from tianshou.data.batch import IndexType
 from tianshou.data.types import RolloutBatchProtocol
 
 _SAVED_KEY = "achieved_goal_saved"
@@ -124,8 +125,27 @@ class HERReplayBuffer(ReplayBuffer):
         self._original_meta = Batch()
         self._altered_indices = np.array([])
 
+    def _restore_original_data(self, batch: RolloutBatchProtocol, indices: np.ndarray) -> None:
+        if self._altered_indices.size == 0:
+            return
+        _, batch_indices, cache_indices = np.intersect1d(
+            indices, self._altered_indices, return_indices=True
+        )
+        cache_index = cast(IndexType, np.unravel_index(cache_indices, self._altered_indices.shape))
+        self._assign_original_data(batch, batch_indices, cache_index)
+
+    def _assign_original_data(
+        self, batch: RolloutBatchProtocol, batch_indices: IndexType, cache_indices: IndexType
+    ) -> None:
+        batch.rew[batch_indices] = self._original_meta["rew"][cache_indices]
+        keys = ("obs", "obs_next") if self._save_obs_next else ("obs",)
+        for key in keys:
+            batch[key]["desired_goal"][batch_indices] = self._original_meta[key]["desired_goal"][
+                cache_indices
+            ]
+
     def _restore_cache(self) -> None:
-        """Write cached original meta back to `self._meta`.
+        """Write cached original goals and rewards back to `self._meta`.
 
         It's called everytime before 'writing', 'sampling' or 'saving' the buffer.
         """
@@ -134,7 +154,7 @@ class HERReplayBuffer(ReplayBuffer):
 
         if self._altered_indices.size == 0:
             return
-        self._meta[self._altered_indices] = self._original_meta
+        self._assign_original_data(self._meta, self._altered_indices, slice(None))
         # Clean
         self._original_meta = Batch()
         self._altered_indices = np.array([])
@@ -175,6 +195,12 @@ class HERReplayBuffer(ReplayBuffer):
         result = super().add(batch, buffer_ids)
         store_next_achieved_goal(self, next_goal, result[0])
         return result
+
+    def _update_state_pre_add(
+        self, rew: float | np.ndarray, done: bool
+    ) -> tuple[int, float, int, int]:
+        self._restore_cache()
+        return super()._update_state_pre_add(rew, done)
 
     def sample_indices(self, batch_size: int | None) -> np.ndarray:
         """Get a random sample of index with size = batch_size.
@@ -259,7 +285,7 @@ class HERReplayBuffer(ReplayBuffer):
 
         # Cache original meta
         self._altered_indices = ep_indices.copy()
-        self._original_meta = self._meta[self._altered_indices].copy()
+        self._original_meta = cast(Batch, self._meta[self._altered_indices])
 
         # Copy original obs of the episodes. They are read from the storage, without
         # frame stacking, as they are written back there.

@@ -2,6 +2,23 @@
 
 ## Algorithms and training
 
+* `ReplayBuffer.update()` now copies original goals and rewards from `HERReplayBuffer`
+  and managers containing HER buffers. Enumerating a HER source's indices could relabel its
+  episodes, and those temporary training targets were then permanently stored in the
+  destination. Copying applies cached originals only to copied rows, leaving the source's
+  sampled goals, rewards and random state unchanged. Restoring HER fields preserves extra
+  columns such as collector MC returns. Managers retain their per-child frame-stack filter,
+  and rebind HER child storage after pickle/HDF5 loading without discarding pending caches.
+  Loading legacy managers with pending HER caches emits a warning: older versions could
+  detach child storage on resume, so caches may refer to overwritten transitions. Such
+  files cannot always be repaired automatically. If loading warns, rebuild before sampling,
+  copying or resaving: give `add()` independently verified original transitions in each
+  worker's chronological order, with the original `obs_next` whenever it was provided.
+  This also applies with `ignore_obs_next=True`. Restore extra columns on retained rows at
+  the new indices returned by `add()`. For episode hook outputs such as MC returns, use
+  `set_array_at_key`.
+  Reading the old buffer by index can give relabeled values or a reconstructed `obs_next`.
+  `old[:]` samples the buffer. Some files cannot be recovered without the original transitions.
 * `C51Policy`, and thus `RainbowDQN`, now uses the noise of `NoisyLinear` layers when collecting
   training data. The collector computes actions in eval mode, in which these layers only use their
   mean weights, so noisy networks never explored: with `eps_training=0`, training data was collected

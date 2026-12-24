@@ -332,20 +332,36 @@ class ReplayBuffer:
         end_flag = self.done[index] | (index == self.last_index[0])
         return (index + (1 - end_flag)) % self._size
 
+    def _get_chronological_indices(self) -> np.ndarray:
+        """Return stored rows in chronological order without sampling them."""
+        return np.concatenate(
+            [np.arange(self._insertion_idx, self._size), np.arange(self._insertion_idx)]
+        )
+
+    def _restore_original_data(self, batch: RolloutBatchProtocol, indices: np.ndarray) -> None:
+        """Restore original fields in copied rows without changing the source."""
+
+    def _get_update_data(self) -> tuple[RolloutBatchProtocol, int]:
+        indices = self._get_chronological_indices()
+        batch = self._meta[indices]
+        self._restore_original_data(batch, indices)
+        return batch, len(indices)
+
     def update(self, buffer: "ReplayBuffer") -> np.ndarray:
         """Move the data from the given buffer to current buffer.
 
+        Copies original transitions, not temporary HER goals and rewards, without
+        resampling the source or changing its pending training targets.
+        For managers, each child's existing frame-stack availability filter is kept.
         Return the updated indices. If update fails, return an empty array.
         """
         if len(buffer) == 0 or self.maxsize == 0:
             return np.array([], int)
-        stack_num, buffer.stack_num = buffer.stack_num, 1
-        from_indices = buffer.sample_indices(0)  # get all available indices
-        buffer.stack_num = stack_num
-        if len(from_indices) == 0:
+        source_data, row_count = buffer._get_update_data()
+        if row_count == 0:
             return np.array([], int)
         updated_indices = []
-        for _ in range(len(from_indices)):
+        for _ in range(row_count):
             updated_indices.append(self._insertion_idx)
             self.last_index[0] = self._insertion_idx
             self._insertion_idx = (self._insertion_idx + 1) % self.maxsize
@@ -353,7 +369,7 @@ class ReplayBuffer:
         updated_indices = np.array(updated_indices)
         if len(self._meta.get_keys()) == 0:
             self._meta = create_value(buffer._meta, self.maxsize, stack=False)  # type: ignore
-        self._meta[updated_indices] = buffer._meta[from_indices]
+        self._meta[updated_indices] = source_data
         return updated_indices
 
     def _update_state_pre_add(
@@ -519,12 +535,7 @@ class ReplayBuffer:
                 return self._random_state.choice(self._size, batch_size)
             # TODO: is this behavior really desired?
             if batch_size == 0:  # construct current available indices
-                return np.concatenate(
-                    [
-                        np.arange(self._insertion_idx, self._size),
-                        np.arange(self._insertion_idx),
-                    ],
-                )
+                return self._get_chronological_indices()
             return np.array([], int)
         # TODO: raise error on negative batch_size instead?
         if batch_size < 0:
@@ -533,12 +544,7 @@ class ReplayBuffer:
         #  with many returns for handling different stack nums.
         #  It is also not clear whether this is really necessary - frame stacking usually is handled
         #  by environment wrappers (e.g. FrameStack) and not by the replay buffer.
-        all_indices = prev_indices = np.concatenate(
-            [
-                np.arange(self._insertion_idx, self._size),
-                np.arange(self._insertion_idx),
-            ],
-        )
+        all_indices = prev_indices = self._get_chronological_indices()
         for _ in range(self.stack_num - 2):
             prev_indices = self.prev(prev_indices)
         all_indices = all_indices[prev_indices != self.prev(prev_indices)]
