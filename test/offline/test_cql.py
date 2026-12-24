@@ -3,6 +3,7 @@ import datetime
 import math
 import os
 import pickle
+from pathlib import Path
 
 import gymnasium as gym
 import numpy as np
@@ -23,9 +24,10 @@ from tianshou.utils import TensorboardLogger
 from tianshou.utils.net.common import Net
 from tianshou.utils.net.continuous import ContinuousActorProbabilistic, ContinuousCritic
 from tianshou.utils.space_info import SpaceInfo
+from tianshou.utils.torch_utils import policy_within_training_step
 
 
-def make_cql(device: str = "cpu") -> CQL:
+def make_cql(device: str = "cpu", with_lagrange: bool = True) -> CQL:
     actor = ContinuousActorProbabilistic(preprocess_net=Net(state_shape=1), action_shape=1)
     critic = ContinuousCritic(preprocess_net=Net(state_shape=1, action_shape=1, concat=True))
     optim = AdamOptimizerFactory()
@@ -35,6 +37,7 @@ def make_cql(device: str = "cpu") -> CQL:
         critic=critic.to(device),
         critic_optim=optim,
         gamma=0.5,
+        with_lagrange=with_lagrange,
     )
 
 
@@ -122,6 +125,44 @@ def test_cql_lagrange_multiplier_is_optimized_on_policy_device(device: str) -> N
     (optimized,) = algorithm.cql_alpha_optim.param_groups[0]["params"]
     assert algorithm.cql_log_alpha is optimized
     assert optimized.device.type == device
+
+
+def test_cql_resume_matches_uninterrupted_training(tmp_path: Path) -> None:
+    buffer = ReplayBuffer(4)
+    for i in range(4):
+        buffer.add(
+            Batch(obs=[i], act=[0.5], rew=i, terminated=i == 3, truncated=False, obs_next=[i + 1])
+        )
+
+    def update(algorithm: CQL) -> tuple[dict, dict]:
+        torch.manual_seed(0)  # both runs sample the same actions
+        with policy_within_training_step(algorithm.policy):
+            stats = algorithm.update(buffer, sample_size=0)
+        return stats.get_loss_stats_dict(), algorithm.cql_alpha_optim.state_dict()
+
+    reference = make_cql()
+    reference.process_buffer(buffer)
+    for _ in range(3):
+        update(reference)
+    checkpoint = tmp_path / "checkpoint.pt"
+    torch.save(reference.state_dict(), checkpoint)
+    resumed = make_cql()
+    resumed.cql_alpha_optim.param_groups[0]["lr"] = 1.0  # replaced by the saved one
+    resumed.load_state_dict(torch.load(checkpoint, weights_only=True))
+
+    torch.testing.assert_close(update(resumed), update(reference))
+    torch.testing.assert_close(resumed.state_dict(), reference.state_dict())
+
+
+def test_cql_state_dict_without_lagrange_omits_multiplier() -> None:
+    # keeps these state dicts loadable by older versions
+    state = make_cql(with_lagrange=False).state_dict()
+    assert CQL._STATE_DICT_KEY_LAGRANGE_MULTIPLIER not in state
+    # state dicts without the key, as in older checkpoints, still load with a multiplier
+    cql = make_cql()
+    cql.load_state_dict(state, strict=True)
+    # and the multiplier can be turned off when loading a state dict with the key
+    make_cql(with_lagrange=False).load_state_dict(cql.state_dict(), strict=True)
 
 
 def get_args() -> argparse.Namespace:
