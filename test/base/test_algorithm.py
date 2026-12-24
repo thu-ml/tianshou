@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 import torch
 
-from tianshou.algorithm import DQN, PPO, ICMOnPolicyWrapper
+from tianshou.algorithm import DQN, PPO, ICMOnPolicyWrapper, Reinforce
 from tianshou.algorithm.algorithm_base import (
     Algorithm,
     OffPolicyAlgorithm,
@@ -37,7 +37,7 @@ def scheduled_adam() -> AdamOptimizerFactory:
     )
 
 
-def make_ppo() -> PPO:
+def make_ppo(return_scaling: bool = False) -> PPO:
     net = Net(state_shape=1, hidden_sizes=[4])
     policy = ProbabilisticActorPolicy(
         actor=DiscreteActor(preprocess_net=net, action_shape=2),
@@ -45,7 +45,16 @@ def make_ppo() -> PPO:
         action_space=gym.spaces.Discrete(2),
         action_scaling=False,
     )
-    return PPO(policy=policy, critic=DiscreteCritic(preprocess_net=net), optim=scheduled_adam())
+    return PPO(
+        policy=policy,
+        critic=DiscreteCritic(preprocess_net=net),
+        optim=scheduled_adam(),
+        return_scaling=return_scaling,
+    )
+
+
+def make_reinforce() -> Reinforce:
+    return Reinforce(policy=make_ppo().policy, optim=scheduled_adam(), return_standardization=True)
 
 
 def make_dqn(optim: AdamOptimizerFactory | None = None) -> DQN:
@@ -55,11 +64,11 @@ def make_dqn(optim: AdamOptimizerFactory | None = None) -> DQN:
     return DQN(policy=policy, optim=optim or scheduled_adam())
 
 
-def create_replay_buffer() -> ReplayBuffer:
+def create_replay_buffer(rew: float = 1.0) -> ReplayBuffer:
     buffer = ReplayBuffer(size=4)
     for i in range(4):
         buffer.add(
-            Batch(obs=[i], obs_next=[i + 1], act=i % 2, rew=1.0, terminated=i == 3, truncated=False)
+            Batch(obs=[i], obs_next=[i + 1], act=i % 2, rew=rew, terminated=i == 3, truncated=False)
         )
     return buffer
 
@@ -296,6 +305,48 @@ def test_resume_matches_uninterrupted_training(on_policy: bool, tmp_path: Path) 
     update_agents(reference, agents)
     update_agents(resumed, agents)
     torch.testing.assert_close(resumed.state_dict(), reference.state_dict())
+
+
+@pytest.mark.parametrize(
+    "make_algorithm",
+    [
+        lambda: make_ppo(return_scaling=True),
+        lambda: ScheduledOnPolicyWrapper(make_ppo(return_scaling=True)),
+        make_reinforce,
+    ],
+    ids=["ppo", "wrapped_ppo", "reinforce"],
+)
+def test_resume_with_normalized_returns_matches_uninterrupted_training(
+    make_algorithm: Callable[[], OnPolicyAlgorithm], tmp_path: Path
+) -> None:
+    buffer = create_replay_buffer(rew=10.0)
+
+    def update(algorithm: OnPolicyAlgorithm) -> None:
+        with policy_within_training_step(algorithm.policy):
+            algorithm.update(buffer, batch_size=None, repeat=1)
+
+    reference = make_algorithm()
+    update(reference)
+    checkpoint = tmp_path / "checkpoint.pt"
+    torch.save(reference.state_dict(), checkpoint)
+    resumed = make_algorithm()
+    resumed.load_state_dict(torch.load(checkpoint, weights_only=True))
+
+    # the optimizer states hold the gradients, which depend on the scale of the returns
+    update(reference)
+    update(resumed)
+    torch.testing.assert_close(resumed.state_dict(), reference.state_dict())
+
+
+def test_state_dict_without_return_normalization_omits_statistics() -> None:
+    # keeps these state dicts loadable by older versions
+    state = make_ppo().state_dict()
+    assert PPO._STATE_DICT_KEY_RETURN_STATISTICS not in state
+    # state dicts without the key, as in older checkpoints, still load with return scaling
+    ppo = make_ppo(return_scaling=True)
+    ppo.load_state_dict(state, strict=True)
+    # and return scaling can be turned off when loading a state dict with the key
+    make_ppo().load_state_dict(ppo.state_dict(), strict=True)
 
 
 def test_load_state_dict_reports_missing_optimizer_states_of_nested_algorithms() -> None:

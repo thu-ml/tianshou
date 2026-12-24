@@ -7,6 +7,7 @@ from typing import Literal, TypeVar, cast
 import gymnasium as gym
 import numpy as np
 import torch
+from overrides import override
 
 from tianshou.algorithm import Algorithm
 from tianshou.algorithm.algorithm_base import (
@@ -345,6 +346,11 @@ class Reinforce(OnPolicyAlgorithm[ProbabilisticActorPolicy]):
             return_standardization=return_standardization,
         )
         self.optim = self._create_optimizer(self.policy, optim)
+
+    @override
+    def _get_return_rms(self) -> RunningMeanStd | None:
+        computation = self.discounted_return_computation
+        return computation.ret_rms if computation.return_standardization else None
 
     def _preprocess_batch(
         self,

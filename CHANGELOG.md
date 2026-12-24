@@ -25,6 +25,16 @@
   non-strict loading silently skipped them. A missing optimizer is reported as a missing key,
   and its scheduler is left untouched. Older checkpoints can still omit scheduler state.
   Loading leaves the checkpoint keys intact so the same dictionary can be reused.
+* `Algorithm.state_dict()` now includes the running mean and variance of the returns for
+  algorithms that normalize returns, and `Algorithm.load_state_dict()` restores them. This applies
+  to `A2C`, `PPO`, `GAIL`, `NPG` and `TRPO` with `return_scaling=True` and to `Reinforce` with
+  `return_standardization=True`. A resumed run used to start with mean 0 and variance 1, while the
+  restored critic still predicted returns in units of the previous standard deviation. This gave
+  advantages and critic targets on the wrong scale
+  ([#846](https://github.com/thu-ml/tianshou/issues/846)).
+  State dicts without these statistics still load, but a run resumed from such an older checkpoint
+  starts with mean 0 and variance 1 as before. The new `_return_statistics` key is only written if
+  returns are normalized; older Tianshou versions reject it unless `strict=False` is passed.
 * `BDQN` now sets the prioritized replay priority of a transition to the sum of its absolute
   per-branch TD errors, as in eq. 8 of the BDQ paper (arXiv:1711.08946). It used to take the
   absolute value of the signed sum, so errors of opposite sign in different branches cancelled:
