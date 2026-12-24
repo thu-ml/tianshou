@@ -134,10 +134,11 @@ def test_cql_resume_matches_uninterrupted_training(tmp_path: Path) -> None:
             Batch(obs=[i], act=[0.5], rew=i, terminated=i == 3, truncated=False, obs_next=[i + 1])
         )
 
-    def update(algorithm: CQL) -> None:
+    def update(algorithm: CQL) -> tuple[dict, dict]:
         torch.manual_seed(0)  # both runs sample the same actions
         with policy_within_training_step(algorithm.policy):
-            algorithm.update(buffer, sample_size=0)
+            stats = algorithm.update(buffer, sample_size=0)
+        return stats.get_loss_stats_dict(), algorithm.cql_alpha_optim.state_dict()
 
     reference = make_cql()
     reference.process_buffer(buffer)
@@ -146,11 +147,10 @@ def test_cql_resume_matches_uninterrupted_training(tmp_path: Path) -> None:
     checkpoint = tmp_path / "checkpoint.pt"
     torch.save(reference.state_dict(), checkpoint)
     resumed = make_cql()
+    resumed.cql_alpha_optim.param_groups[0]["lr"] = 1.0  # replaced by the saved one
     resumed.load_state_dict(torch.load(checkpoint, weights_only=True))
 
-    update(reference)
-    update(resumed)
-    torch.testing.assert_close(resumed.cql_log_alpha, reference.cql_log_alpha)
+    torch.testing.assert_close(update(resumed), update(reference))
     torch.testing.assert_close(resumed.state_dict(), reference.state_dict())
 
 

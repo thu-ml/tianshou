@@ -220,18 +220,18 @@ class CQL(OfflineAlgorithm[SACPolicy], LaggedNetworkPolyakUpdateAlgorithmMixin):
         self.calibrated = calibrated
 
     @override
-    def state_dict(self, *args, prefix="", **kwargs):  # type: ignore
-        d = super().state_dict(*args, prefix=prefix, **kwargs)
+    def _save_to_state_dict(
+        self, destination: dict[str, Any], prefix: str, keep_vars: bool
+    ) -> None:
+        super()._save_to_state_dict(destination, prefix, keep_vars)
 
         # add the Lagrange multiplier and its optimizer state (omitted if unused, so that such
         # state dicts remain loadable by older versions)
         if self.with_lagrange:
-            d[prefix + self._STATE_DICT_KEY_LAGRANGE_MULTIPLIER] = {
-                "log_alpha": self.cql_log_alpha.detach(),
+            destination[prefix + self._STATE_DICT_KEY_LAGRANGE_MULTIPLIER] = {
+                "log_alpha": self.cql_log_alpha if keep_vars else self.cql_log_alpha.detach(),
                 "optimizer": self.cql_alpha_optim.state_dict(),
             }
-
-        return d
 
     @override
     def _load_from_state_dict(
