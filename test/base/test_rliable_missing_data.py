@@ -70,13 +70,21 @@ def test_offline_runs_export_the_test_scope_only(
     assert sorted(result.test_episode_returns_RE.tolist()) == [[10, 20, 30], [11, 21, 31]]
 
 
-def test_offline_runs_of_different_length_are_cut_to_the_common_steps(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("max_env_step", "expected_rows"),
+    [(None, [(10, 10.5), (20, 20.5)]), (15, [(10, 10.5)])],
+)
+def test_offline_runs_of_different_length_are_cut_to_the_common_steps(
+    tmp_path: Path,
+    max_env_step: int | None,
+    expected_rows: list[tuple[int, float]],
+) -> None:
     _write_run(tmp_path / "seed_0")
     _write_run(tmp_path / "seed_1", test_steps=(10, 20), offset=1)
 
-    load_and_eval_experiment(str(tmp_path), show_plots=False)
+    load_and_eval_experiment(str(tmp_path), show_plots=False, max_env_step=max_env_step)
 
-    assert _read_rows(tmp_path) == [(10, 10.5), (20, 20.5)]
+    assert _read_rows(tmp_path) == expected_rows
 
 
 @pytest.mark.parametrize("max_env_step", [None, 25, 100])
@@ -117,6 +125,20 @@ def test_missing_step_labels_leave_files_intact(
             max_env_step=max_env_step,
             scope="both" if bad_scope == "training" else DataScope.TEST,
         )
+
+    assert not _exported_files(tmp_path)
+
+
+def test_test_steps_without_a_return_are_rejected(tmp_path: Path) -> None:
+    """It is unknown which of the steps lacks its return, so the others would be mislabelled."""
+    for seed in range(2):
+        writer = SummaryWriter(tmp_path / f"seed_{seed}")
+        writer.add_scalar("test/env_step", 0, 0)
+        writer.close()
+        _write_run(tmp_path / f"seed_{seed}")
+
+    with pytest.raises(ValueError, match="one env step per test return"):
+        load_and_eval_experiment(str(tmp_path), show_plots=False)
 
     assert not _exported_files(tmp_path)
 
