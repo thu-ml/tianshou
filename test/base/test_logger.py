@@ -1,5 +1,5 @@
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 from unittest.mock import Mock
 
 import numpy as np
@@ -114,6 +114,42 @@ class TestTensorBoardLogger:
         )
         assert restored_logger.restore_data() == (3, 1000, 50)
         assert _log_after_restore(restored_logger, tmp_path) == {"training": [1100], "test": [1100]}
+
+    @staticmethod
+    def test_restore_logged_data_keeps_large_steps_exact(tmp_path: Path) -> None:
+        """TensorBoard stores scalars as float32, which cannot represent these steps."""
+        steps = [2**24 + 1, 100_000_002, 100_000_003]
+        logger = TensorboardLogger(
+            SummaryWriter(str(tmp_path)), training_interval=1, update_interval=1, save_interval=1
+        )
+        for epoch, step in enumerate(steps):
+            logger.log_training_data({}, step)
+            logger.log_test_data({}, step)
+            logger.log_update_data({}, step)
+            logger.save_data(epoch, step, step, lambda *_: "checkpoint.pth")
+        logger.finalize()
+
+        data: dict[str, Any] = TensorboardLogger.restore_logged_data(str(tmp_path))
+
+        assert data["training"]["env_step"].tolist() == steps
+        assert data["test"]["env_step"].tolist() == steps
+        assert data["update"]["update_step"].tolist() == steps
+        assert set(data["save"]["env_step"]) == set(steps)
+        assert set(data["save"]["gradient_step"]) == set(steps)
+
+    @staticmethod
+    def test_restore_logged_data_keeps_values_that_differ_from_the_event_step(
+        tmp_path: Path,
+    ) -> None:
+        writer = SummaryWriter(str(tmp_path))
+        writer.add_scalar("test/env_step", 1024, global_step=1)
+        writer.add_scalar("test/reward", 2**24, global_step=2**24 + 1)
+        writer.close()
+
+        data: dict[str, Any] = TensorboardLogger.restore_logged_data(str(tmp_path))
+
+        assert data["test"]["env_step"].tolist() == [1024]
+        assert data["test"]["reward"].tolist() == [2**24]
 
 
 class TestWandbLogger:
