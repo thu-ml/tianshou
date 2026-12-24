@@ -247,7 +247,9 @@ def test_attr_unwrapped() -> None:
 
 
 @pytest.mark.parametrize("venv_class", [DummyVectorEnv, SubprocVectorEnv])
-def test_action_space_of_wrapped_env(venv_class: type[BaseVectorEnv]) -> None:
+def test_action_space_of_wrapped_env(
+    venv_class: type[DummyVectorEnv] | type[SubprocVectorEnv],
+) -> None:
     venv = venv_class(
         [lambda: MultiDiscreteToDiscrete(ContinuousToDiscrete(gym.make("Pendulum-v1"), 11))],
     )
