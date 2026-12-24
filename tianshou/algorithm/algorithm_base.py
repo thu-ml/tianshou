@@ -37,6 +37,7 @@ from tianshou.utils.lagged_network import (
 )
 from tianshou.utils.net.common import RandomActor
 from tianshou.utils.print import DataclassPPrintMixin
+from tianshou.utils.statistics import RunningMeanStd
 from tianshou.utils.torch_utils import torch_train_mode
 
 if TYPE_CHECKING:
@@ -450,6 +451,7 @@ class Algorithm(torch.nn.Module, Generic[TPolicy, TTrainerParams], ABC):
 
     _STATE_DICT_KEY_OPTIMIZERS = "_optimizers"
     _STATE_DICT_KEY_LR_SCHEDULERS = "_lr_schedulers"
+    _STATE_DICT_KEY_RETURN_STATISTICS = "_return_statistics"
 
     def __init__(
         self,
@@ -529,6 +531,16 @@ class Algorithm(torch.nn.Module, Generic[TPolicy, TTrainerParams], ABC):
         self._optimizers.append(optim)
         return optim
 
+    def _get_return_rms(self) -> RunningMeanStd | None:
+        """Returns the running statistics with which the algorithm normalizes returns.
+
+        They are part of the algorithm's state, because the outputs of a critic that is trained
+        with normalized returns can only be interpreted with the matching statistics.
+
+        :return: the statistics or None if the algorithm does not normalize returns
+        """
+        return None
+
     def state_dict(self, *args, destination=None, prefix="", keep_vars=False):  # type: ignore
         d = super().state_dict(*args, destination=destination, prefix=prefix, keep_vars=keep_vars)
 
@@ -546,6 +558,22 @@ class Algorithm(torch.nn.Module, Generic[TPolicy, TTrainerParams], ABC):
 
         return d
 
+    def _save_to_state_dict(
+        self, destination: dict[str, Any], prefix: str, keep_vars: bool
+    ) -> None:
+        super()._save_to_state_dict(destination, prefix, keep_vars)
+
+        # add the running statistics of the returns (omitted without return normalization, so that
+        # such state dicts remain loadable by older versions), as Python numbers, which
+        # `torch.load` accepts with `weights_only=True`
+        return_rms = self._get_return_rms()
+        if return_rms is not None:
+            destination[prefix + self._STATE_DICT_KEY_RETURN_STATISTICS] = {
+                "mean": float(return_rms.mean),
+                "var": float(return_rms.var),
+                "count": return_rms.count,
+            }
+
     def _load_from_state_dict(
         self,
         state_dict: dict[str, Any],
@@ -561,6 +589,8 @@ class Algorithm(torch.nn.Module, Generic[TPolicy, TTrainerParams], ABC):
         sched_key = prefix + self._STATE_DICT_KEY_LR_SCHEDULERS
         optimizer_states = state_dict.pop(opt_key, None)
         scheduler_states = state_dict.pop(sched_key, None)  # absent in older checkpoints
+        return_rms_key = prefix + self._STATE_DICT_KEY_RETURN_STATISTICS
+        return_rms_state = state_dict.pop(return_rms_key, None)  # absent in older checkpoints
         if optimizer_states is None:
             if strict:
                 missing_keys.append(opt_key)
@@ -584,6 +614,12 @@ class Algorithm(torch.nn.Module, Generic[TPolicy, TTrainerParams], ABC):
             elif scheduler_states:
                 for scheduler, state in zip(self.lr_schedulers, scheduler_states, strict=True):
                     scheduler.load_state_dict(state)
+
+        return_rms = self._get_return_rms()
+        if return_rms_state is not None and return_rms is not None:
+            return_rms.mean = return_rms_state["mean"]
+            return_rms.var = return_rms_state["var"]
+            return_rms.count = return_rms_state["count"]
         super()._load_from_state_dict(
             state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
         )

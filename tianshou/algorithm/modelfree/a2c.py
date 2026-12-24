@@ -5,6 +5,7 @@ from typing import cast
 import numpy as np
 import torch
 import torch.nn.functional as F
+from overrides import override
 
 from tianshou.algorithm.algorithm_base import (
     OnPolicyAlgorithm,
@@ -111,6 +112,10 @@ class ActorCriticOnPolicyAlgorithm(OnPolicyAlgorithm[ProbabilisticActorPolicy], 
         self.return_scaling = return_scaling
         self.ret_rms = RunningMeanStd()
         self._eps = 1e-8
+
+    @override
+    def _get_return_rms(self) -> RunningMeanStd | None:
+        return self.ret_rms if self.return_scaling else None
 
     def _add_returns_and_advantages(
         self,

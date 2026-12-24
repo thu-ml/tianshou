@@ -34,7 +34,7 @@ An Algorithm implements the details of an {ref}`update step <structuring-the-pro
 
 The Algorithm orchestrates the {ref}`update step <structuring-the-process>` through its 
 {meth}`~tianshou.algorithm.algorithm_base.Algorithm.update` method, which ensures these three phases execute in proper sequence. 
-It also manages optimizer state and learning rate schedulers, making them available for state persistence through
+It also manages optimizer state, learning rate schedulers and the running statistics used to normalize returns, making them available for state persistence through
 {meth}`~tianshou.algorithm.algorithm_base.Algorithm.state_dict` and
 {meth}`~tianshou.algorithm.algorithm_base.Algorithm.load_state_dict` methods.
 
