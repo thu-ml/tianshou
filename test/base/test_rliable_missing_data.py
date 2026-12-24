@@ -23,7 +23,7 @@ def _write_run(
     training_steps: tuple[int, ...] = (),
     training_steps_without_return: tuple[int, ...] = (),
     test_interval: int = 1,
-    offset: int = 0,
+    offset: float = 0,
     unlabelled_scope: str | None = None,
 ) -> None:
     """Log a run with the stock logger, each return being its env step plus `offset`.
@@ -190,7 +190,7 @@ def test_runs_with_only_returns_or_only_steps_are_rejected(tmp_path: Path) -> No
         load_and_eval_experiment(str(tmp_path / "steps"), show_plots=False)
 
 
-@pytest.mark.parametrize("dtype", ["float16", "float32"])
+@pytest.mark.parametrize("dtype", ["float16", "float32", "object"])
 def test_numpy_types_of_other_loggers_are_exported(tmp_path: Path, dtype: str) -> None:
     for offset in (0, 600):
         _write_run(tmp_path / str(offset), test_steps=(0, 1), offset=offset)
@@ -212,19 +212,17 @@ def test_non_finite_returns_leave_files_intact(
     bad_scope: str,
 ) -> None:
     _write_run(tmp_path / "seed_0", training_steps=(10, 20, 30))
-    writer = SummaryWriter(tmp_path / "seed_0")
-    writer.add_scalar(f"{bad_scope}/env_step", 40, 40)
-    for stat in STATS:
-        writer.add_scalar(f"{bad_scope}/returns_stat/{stat}", value, 40)
-    writer.close()
+    test_steps, training_steps = ((40,), ()) if bad_scope == "test" else ((), (40,))
+    _write_run(tmp_path / "seed_0", test_steps, training_steps, offset=value)
+
+    load_and_eval_experiment(str(tmp_path), show_plots=False, scope="both", max_env_step=25)
+    assert _read_rows(tmp_path) == _read_rows(tmp_path, "training") == [(10, 10), (20, 20)]
+    previous_export = _exported_files(tmp_path)
 
     with pytest.raises(ValueError, match=f"{bad_scope} returns .* not finite"):
         load_and_eval_experiment(str(tmp_path), show_plots=False, scope="both")
-    assert not _exported_files(tmp_path)
 
-    load_and_eval_experiment(str(tmp_path), show_plots=False, scope="both", max_env_step=35)
-
-    assert _read_rows(tmp_path) == [(10, 10), (20, 20), (30, 30)]
+    assert _exported_files(tmp_path) == previous_export
 
 
 def test_overflowing_statistics_keep_the_previous_json(tmp_path: Path) -> None:

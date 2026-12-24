@@ -277,10 +277,11 @@ class MultiRunExperimentResult:
                     " matching test steps across runs."
                 )
             raise ValueError(message)
+        # other loggers may restore object arrays, or a low precision that overflows in the statistics
+        returns = returns.astype(float, copy=False)
         if not np.isfinite(returns).all():
             raise ValueError(f"Some {scope.value} returns in {self.exp_dir} are not finite.")
-        # low-precision returns of other loggers could overflow in the statistics
-        return env_steps, returns.astype(float, copy=False)
+        return env_steps, returns
 
     def _get_data_in_rliable_format(
         self,
@@ -489,7 +490,8 @@ def load_and_eval_experiment(
 ) -> MultiRunExperimentResult:
     """Evaluate the experiments in the given log directory using the rliable API and return the loaded results object.
     By default, will persist the evaluation results as plots and JSON files in the experiment directory.
-    If a requested scope cannot be evaluated, a `ValueError` is raised before anything is written, see
+    If the data of a requested scope is missing, has mismatched env steps or contains returns that are not
+    finite, a `ValueError` is raised before anything is written, see
     :meth:`MultiRunExperimentResult.load_from_disk`.
 
     :param log_dir: The directory containing the experiment results.
@@ -503,7 +505,7 @@ def load_and_eval_experiment(
     """
     rliable_result = MultiRunExperimentResult.load_from_disk(log_dir, max_env_step=max_env_step)
     scopes = [DataScope.TEST, DataScope.TRAINING] if scope == "both" else [scope]
-    # check all requested scopes up front, so that nothing is written if one of them is unusable
+    # check the data of all requested scopes up front, so that nothing is written if one is unusable
     for requested in scopes:
         rliable_result._get_env_steps_and_returns(requested)
     for requested in scopes:
