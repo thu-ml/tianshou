@@ -119,7 +119,7 @@ class HERReplayBuffer(ReplayBuffer):
     ) -> None:
         super().__init__(size, **kwargs)
         self.horizon = horizon
-        self.future_p = 1 - 1 / future_k
+        self.future_p = 1 - 1 / (1 + future_k)
         self.compute_reward_fn = compute_reward_fn
         self._original_meta = Batch()
         self._altered_indices = np.array([])
