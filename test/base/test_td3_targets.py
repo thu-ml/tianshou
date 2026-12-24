@@ -37,7 +37,7 @@ def test_smoothed_target_action_is_clipped_to_valid_raw_actions(
     action_space = gym.spaces.Box(
         np.array([[-1.25], [-0.75]], dtype=">f4"),
         np.array([[0.75], [1.125]], dtype=">f4"),
-        dtype=np.dtype(">f4"),
+        dtype=np.dtype(">f4"),  # type: ignore[arg-type]
     )
     algorithm = algorithm_class(
         policy=ContinuousDeterministicPolicy(
