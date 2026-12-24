@@ -490,9 +490,8 @@ def load_and_eval_experiment(
 ) -> MultiRunExperimentResult:
     """Evaluate the experiments in the given log directory using the rliable API and return the loaded results object.
     By default, will persist the evaluation results as plots and JSON files in the experiment directory.
-    If the data of a requested scope is missing, has mismatched env steps or contains returns that are not
-    finite, a `ValueError` is raised before anything is written, see
-    :meth:`MultiRunExperimentResult.load_from_disk`.
+    All requested scopes are validated before any plots or JSON are written. See
+    :meth:`MultiRunExperimentResult.load_from_disk` for the step-alignment rules.
 
     :param log_dir: The directory containing the experiment results.
     :param show_plots: whether to display plots.
