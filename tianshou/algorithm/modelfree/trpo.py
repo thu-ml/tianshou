@@ -66,7 +66,8 @@ class TRPO(NPG):
             the parameter space, making this step size more robust to different parameterizations.
             Typically set between 0.1 and 1.0 for most reinforcement learning tasks.
         :param advantage_normalization: whether to do per mini-batch advantage
-            normalization.
+            normalization. A single advantage is left unchanged because its sample
+            standard deviation is undefined.
         :param gae_lambda: the lambda parameter in [0, 1] for generalized advantage estimation (GAE).
             Controls the bias-variance tradeoff in advantage estimates, acting as a
             weighting factor for combining different n-step advantage estimators. Higher values
@@ -150,13 +151,15 @@ class TRPO(NPG):
                 search_direction = -self._conjugate_gradients(flat_grads, flat_kl_grad, nsteps=10)
 
                 # stepsize: calculate max stepsize constrained by kl bound
-                step_size = torch.sqrt(
-                    2
-                    * self.max_kl
-                    / (search_direction * self._MVP(search_direction, flat_kl_grad)).sum(
-                        0,
-                        keepdim=True,
-                    ),
+                curvature = (search_direction * self._MVP(search_direction, flat_kl_grad)).sum(
+                    0,
+                    keepdim=True,
+                )
+                # the curvature is 0 only if there is no policy gradient and thus no direction
+                step_size = torch.where(
+                    curvature > 0,
+                    torch.sqrt(2 * self.max_kl / curvature),
+                    torch.zeros_like(curvature),
                 )
 
                 # stepsize: linesearch stepsize

@@ -43,6 +43,10 @@
   promotes half-precision TD errors before exponentiation to avoid overflow.
 * `PPO` and `GAIL` skip advantage normalization for one-sample policy minibatches.
   Keeping the raw advantage prevents a NaN actor loss and preserves the policy gradient.
+* `NPG` and `TRPO` no longer turn the actor's parameters into NaN when all advantages in a batch
+  are equal, e.g. zero rewards with a critic that predicts zero, or when the batch has a single
+  transition. A single advantage is not normalized, as in `PPO`, and a batch without a policy
+  gradient leaves the actor unchanged.
 * `BranchingNet` passes flattened observations to its heads when `common_hidden_sizes`
   is omitted or empty. It defaults to one branch and rejects nonpositive values of
   `num_branches` and `action_per_branch` at construction.

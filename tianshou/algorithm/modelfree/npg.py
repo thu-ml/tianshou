@@ -66,7 +66,8 @@ class NPG(ActorCriticOnPolicyAlgorithm):
             the parameter space, making this step size more robust to different parameterizations.
             Typically set between 0.1 and 1.0 for most reinforcement learning tasks.
         :param advantage_normalization: whether to do per mini-batch advantage
-            normalization.
+            normalization. A single advantage is left unchanged because its sample
+            standard deviation is undefined.
         :param gae_lambda: the lambda parameter in [0, 1] for generalized advantage estimation (GAE).
             Controls the bias-variance tradeoff in advantage estimates, acting as a
             weighting factor for combining different n-step advantage estimators. Higher values
@@ -133,8 +134,8 @@ class NPG(ActorCriticOnPolicyAlgorithm):
             for minibatch in batch.split(self.max_batchsize, shuffle=False, merge_last=True):
                 old_log_prob.append(self.policy(minibatch).dist.log_prob(minibatch.act))
         batch.logp_old = torch.cat(old_log_prob, dim=0)
-        if self.advantage_normalization:
-            batch.adv = (batch.adv - batch.adv.mean()) / batch.adv.std()
+        if self.advantage_normalization and batch.adv.numel() > 1:
+            batch.adv = (batch.adv - batch.adv.mean()) / (batch.adv.std() + self._eps)
         return batch
 
     def _update_with_batch(  # type: ignore[override]
@@ -211,6 +212,8 @@ class NPG(ActorCriticOnPolicyAlgorithm):
         # Note: should be 'r, p = minibatch - MVP(x)', but for x=0, MVP(x)=0.
         # Change if doing warm start.
         rdotr = r.dot(r)
+        if rdotr == 0:  # x = 0 is the solution, and the step size below would be 0 / 0
+            return x
         for _ in range(nsteps):
             z = self._MVP(p, flat_kl_grad)
             alpha = rdotr / p.dot(z)
