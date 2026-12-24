@@ -309,7 +309,7 @@ class SAC(
         td2, critic2_loss = self._minimize_critic_squared_loss(
             batch, self.critic2, self.critic2_optim
         )
-        batch.weight = (td1 + td2) / 2.0  # prio-buffer
+        batch.weight = (td1.abs() + td2.abs()) / 2.0  # prio-buffer
 
         # actor
         obs_result = self.policy(batch)
