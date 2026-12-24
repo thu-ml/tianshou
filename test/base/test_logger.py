@@ -123,6 +123,7 @@ class TestTensorBoardLogger:
             SummaryWriter(str(tmp_path)), training_interval=1, update_interval=1, save_interval=1
         )
         for epoch, step in enumerate(steps):
+            logger.write("train/env_step", step, {"train/eps": 0.1})
             logger.log_training_data({}, step)
             logger.log_test_data({}, step)
             logger.log_update_data({}, step)
@@ -131,6 +132,7 @@ class TestTensorBoardLogger:
 
         data: dict[str, Any] = TensorboardLogger.restore_logged_data(str(tmp_path))
 
+        assert data["train"]["env_step"].tolist() == steps
         assert data["training"]["env_step"].tolist() == steps
         assert data["test"]["env_step"].tolist() == steps
         assert data["update"]["update_step"].tolist() == steps
@@ -144,12 +146,14 @@ class TestTensorBoardLogger:
         writer = SummaryWriter(str(tmp_path))
         writer.add_scalar("test/env_step", 1024, global_step=1)
         writer.add_scalar("test/reward", 2**24, global_step=2**24 + 1)
+        writer.add_scalar("training/update_step", 2**24, global_step=2**24 + 1)
         writer.close()
 
         data: dict[str, Any] = TensorboardLogger.restore_logged_data(str(tmp_path))
 
         assert data["test"]["env_step"].tolist() == [1024]
         assert data["test"]["reward"].tolist() == [2**24]
+        assert data["training"]["update_step"].tolist() == [2**24]
 
 
 class TestWandbLogger:

@@ -154,8 +154,8 @@ class TensorboardLogger(BaseLogger):
         form a nested structure, where the hierarchy is represented by the slashes
         in the tensorboard key-strings.
 
-        Step counters logged at their own value, e.g. `test/env_step`, are restored exactly. All
-        other values have the float32 precision with which tensorboard stores them.
+        The step counters that tianshou logs at their own value, e.g. `test/env_step`, are restored
+        exactly. All other values have the float32 precision with which tensorboard stores them.
         """
         ea = event_accumulator.EventAccumulator(log_path)
         ea.Reload()
@@ -192,12 +192,20 @@ class TensorboardLogger(BaseLogger):
             cur_nested_dict[keys[-1]] = value
 
         restored_data: dict[str, np.ndarray | dict] = {}
+        counters_logged_at_own_value = (
+            "train/env_step",  # written by the epsilon schedules
+            "training/env_step",
+            "test/env_step",
+            "update/update_step",
+            "save/env_step",
+            "save/gradient_step",
+        )
         for key_string in ea.scalars.Keys():
             events = ea.scalars.Items(key_string)
             values = np.array([event.value for event in events])
-            if key_string.split("/")[-1] in ("env_step", "update_step", "gradient_step"):
-                # Scalars are stored as float32, which rounds integers above 2**24. If a counter was
-                # logged at its own value, the event's integer step still holds the exact value.
+            if key_string in counters_logged_at_own_value:
+                # Scalars are stored as float32, which rounds integers above 2**24, but the event's
+                # integer step is exact.
                 steps = np.array([event.step for event in events])
                 np.copyto(values, steps, where=values == steps.astype(np.float32))
             add_value_to_innermost_nested_dict(restored_data, key_string, values)
