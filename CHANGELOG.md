@@ -41,6 +41,12 @@
   now accept `float16` inputs. These are promoted to `float32` before calling Numba.
   N-step targets retain the model output's dtype and device. Prioritized replay also
   promotes half-precision TD errors before exponentiation to avoid overflow.
+* An update over the whole prioritized replay buffer (`sample_size=None` or `0`) now trains
+  with unit loss weights. These sizes do not sample by priority, so there is no priority bias
+  to correct, but the importance weights still scaled each loss: with Q at 0 and two
+  transitions of rewards +1 and -1, `sample_size=0` moved the network toward the one with the
+  lower priority. Priorities are still updated, and `sample(0)` and `sample(None)` still
+  return the weights.
 * `PPO` and `GAIL` skip advantage normalization for one-sample policy minibatches.
   Keeping the raw advantage prevents a NaN actor loss and preserves the policy gradient.
 * `BranchingNet` passes flattened observations to its heads when `common_hidden_sizes`

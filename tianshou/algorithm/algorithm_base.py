@@ -666,6 +666,14 @@ class Algorithm(torch.nn.Module, Generic[TPolicy, TTrainerParams], ABC):
         start_time = time.time()
         batch, indices = buffer.sample(sample_size)
         TraceLogger.log(logger, lambda: f"Updating with batch: indices={pickle_hash(indices)}")
+        if (
+            sample_size in (None, 0)
+            and hasattr(buffer, "update_weight")
+            and hasattr(batch, "weight")
+        ):
+            # A full-buffer update does not sample by priority, so there is no priority bias
+            # for importance weights to correct. The priorities are still updated afterwards.
+            batch.weight = np.ones_like(batch.weight)
         batch = self._preprocess_batch(batch, buffer, indices)
         with torch_train_mode(self):
             training_stat = update_with_batch_fn(batch)
