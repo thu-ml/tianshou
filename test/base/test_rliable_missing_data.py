@@ -5,32 +5,40 @@ import pytest
 from torch.utils.tensorboard import SummaryWriter
 
 from tianshou.utils import TensorboardLogger
+from tianshou.utils.logger.logger_base import DataScope
 
 pytest.importorskip("rliable")
 
-from tianshou.evaluation.rliable_evaluation import (
-    MultiRunExperimentResult,
-    load_and_eval_experiment,
-)
+from tianshou.evaluation.rliable_evaluation import load_and_eval_experiment
+
+STATS = ("mean", "std", "max", "min")
 
 
 def _write_run(
     run_dir: Path,
     test_steps: tuple[int, ...] = (10, 20, 30),
     training_steps: tuple[int, ...] = (),
+    training_steps_without_return: tuple[int, ...] = (),
     test_interval: int = 1,
     offset: int = 0,
+    unlabelled_scope: str | None = None,
 ) -> None:
-    """Log a run with the stock logger, each return being its env step plus `offset`."""
+    """Log a run with the stock logger, each return being its env step plus `offset`.
+
+    :param training_steps_without_return: the training steps at which no episode was finished.
+    :param unlabelled_scope: the scope that starts with an additional return without an env step.
+    """
     writer = SummaryWriter(run_dir)
     logger = TensorboardLogger(writer, training_interval=1, test_interval=test_interval)
-    for steps, log_returns in (
-        (test_steps, logger.log_test_data),
-        (training_steps, logger.log_training_data),
-    ):
-        for step in steps:
-            value = float(step + offset)
-            log_returns({"returns_stat": dict.fromkeys(("mean", "std", "max", "min"), value)}, step)
+    if unlabelled_scope:
+        for stat in STATS:
+            writer.add_scalar(f"{unlabelled_scope}/returns_stat/{stat}", 0.0, 0)
+    for step in test_steps:
+        logger.log_test_data({"returns_stat": dict.fromkeys(STATS, float(step + offset))}, step)
+    for step in training_steps:
+        stats = dict.fromkeys(STATS, float(step + offset))
+        finished = step not in training_steps_without_return
+        logger.log_training_data({"returns_stat": stats if finished else None}, step)
     writer.close()
 
 
@@ -43,19 +51,14 @@ def _exported_files(exp_dir: Path) -> dict[str, bytes]:
     return {path.name: path.read_bytes() for path in exp_dir.iterdir() if path.is_file()}
 
 
-@pytest.mark.parametrize("unlabelled_training_returns", [False, True])
+@pytest.mark.parametrize("unlabelled_scope", [None, "training"])
 def test_offline_runs_export_the_test_scope_only(
     tmp_path: Path,
-    unlabelled_training_returns: bool,
+    unlabelled_scope: str | None,
 ) -> None:
     for seed in range(2):
-        _write_run(tmp_path / f"seed_{seed}", offset=seed)
-        if unlabelled_training_returns:
-            writer = SummaryWriter(tmp_path / f"seed_{seed}")
-            for stat in ("mean", "std", "max", "min"):
-                writer.add_scalar(f"training/returns_stat/{stat}", 1.0, 10)
-            writer.close()
-    error = "one env step per training return" if unlabelled_training_returns else "No training"
+        _write_run(tmp_path / f"seed_{seed}", offset=seed, unlabelled_scope=unlabelled_scope)
+    error = "one env step per training return" if unlabelled_scope else "No training data"
 
     with pytest.raises(ValueError, match=error):
         load_and_eval_experiment(str(tmp_path), show_plots=False, scope="both")
@@ -85,63 +88,55 @@ def test_offline_runs_tested_at_different_steps_are_not_averaged(
     _write_run(tmp_path / "seed_1", test_interval=20)  # only logs step 20
     (tmp_path / "rliable_evaluation_test.json").write_text("previous export")
 
-    with pytest.raises(ValueError, match="one env step per test return"):
+    with pytest.raises(ValueError, match="matching test steps"):
         load_and_eval_experiment(str(tmp_path), show_plots=False, max_env_step=max_env_step)
 
     assert _exported_files(tmp_path) == {"rliable_evaluation_test.json": b"previous export"}
 
 
-@pytest.mark.parametrize("max_env_step", [None, 100])
-def test_test_returns_without_a_step_label_are_rejected(
-    tmp_path: Path,
-    max_env_step: int | None,
-) -> None:
-    for seed in range(2):
-        _write_run(tmp_path / f"seed_{seed}", test_steps=(10,), training_steps=(10,))
-        writer = SummaryWriter(tmp_path / f"seed_{seed}")
-        for stat in ("mean", "std", "max", "min"):
-            writer.add_scalar(f"test/returns_stat/{stat}", 20.0, 20)
-        writer.close()
-
-    with pytest.raises(ValueError, match="one env step per test return"):
-        load_and_eval_experiment(str(tmp_path), show_plots=False, max_env_step=max_env_step)
-
-    assert not _exported_files(tmp_path)
-
-
+@pytest.mark.parametrize("bad_scope", ["test", "training"])
+@pytest.mark.parametrize("bad_seed", [0, 1])
 @pytest.mark.parametrize("max_env_step", [None, 15, 100])
-def test_training_returns_without_a_step_label_are_rejected(
+def test_missing_step_labels_leave_files_intact(
     tmp_path: Path,
+    bad_scope: str,
+    bad_seed: int,
     max_env_step: int | None,
 ) -> None:
     for seed in range(2):
-        _write_run(tmp_path / f"seed_{seed}", training_steps=(10,))
-        writer = SummaryWriter(tmp_path / f"seed_{seed}")
-        for stat in ("mean", "std", "max", "min"):
-            writer.add_scalar(f"training/returns_stat/{stat}", 20.0, 20)
-        writer.close()
+        _write_run(
+            tmp_path / f"seed_{seed}",
+            training_steps=(10, 20),
+            unlabelled_scope=bad_scope if seed == bad_seed else None,
+        )
 
-    with pytest.raises(ValueError, match="one env step per training return"):
+    with pytest.raises(ValueError, match=f"one env step per {bad_scope} return"):
         load_and_eval_experiment(
             str(tmp_path),
             show_plots=False,
-            scope="both",
             max_env_step=max_env_step,
+            scope="both" if bad_scope == "training" else DataScope.TEST,
         )
 
     assert not _exported_files(tmp_path)
 
 
-def test_online_runs_tested_at_slightly_different_steps_are_still_evaluated(tmp_path: Path) -> None:
-    """Collecting whole episodes makes the env steps of the tests differ between seeds."""
-    _write_run(tmp_path / "seed_0", test_steps=(100, 205), training_steps=(100, 205))
-    _write_run(tmp_path / "seed_1", test_steps=(103, 201), training_steps=(103, 201))
+def test_online_runs_may_differ_in_test_steps_and_finished_episodes(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Both happen in valid runs, e.g. when collecting whole episodes or only a few steps."""
+    _write_run(tmp_path / "seed_0", (100, 205), training_steps=(100, 205))
+    _write_run(tmp_path / "seed_1", (103, 201), (50, 103, 201), training_steps_without_return=(50,))
+    _write_run(tmp_path / "seed_2", (100, 203), (100,), training_steps_without_return=(100,))
 
-    result = MultiRunExperimentResult.load_from_disk(str(tmp_path))
+    result = load_and_eval_experiment(str(tmp_path), show_plots=False, scope="both")
 
-    assert result.test_episode_returns_RE.shape == (2, 2)
-    assert result.training_episode_returns_RE.shape == (2, 2)
-    assert len(result.test_env_steps_E) == 2
+    assert caplog.text.count("tested at different env steps") == 1
+    assert sorted(result.test_episode_returns_RE.tolist()) == [[100, 203], [100, 205], [103, 201]]
+    assert sorted(result.training_episode_returns_RE.tolist()) == [[100, 205], [103, 201]]
+    assert [rew for _, rew in _read_rows(tmp_path)] == [101, 203]
+    assert [rew for _, rew in _read_rows(tmp_path, "training")] == [101.5, 203]
 
 
 def test_training_scope_needs_training_data_from_every_run(tmp_path: Path) -> None:
