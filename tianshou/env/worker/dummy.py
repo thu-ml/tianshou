@@ -15,7 +15,11 @@ class DummyEnvWorker(EnvWorker):
         super().__init__(env_fn)
 
     def get_env_attr(self, key: str) -> Any:
-        return getattr(self.env.unwrapped, key)
+        # Wrappers no longer forward attribute access since gymnasium v1, so look the attribute up
+        # from the outermost wrapper inwards. PettingZooEnv and gymnasium 0.28 do not have this
+        # method.
+        get_wrapper_attr = getattr(self.env, "get_wrapper_attr", None)
+        return getattr(self.env, key) if get_wrapper_attr is None else get_wrapper_attr(key)
 
     def set_env_attr(self, key: str, value: Any) -> None:
         setattr(self.env.unwrapped, key, value)

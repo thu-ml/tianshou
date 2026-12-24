@@ -246,6 +246,18 @@ def test_attr_unwrapped() -> None:
     assert hasattr(training_envs.workers[0].env.unwrapped, "test_attribute")  # type: ignore
 
 
+@pytest.mark.parametrize("venv_class", [DummyVectorEnv, SubprocVectorEnv])
+def test_action_space_of_wrapped_env(venv_class: type[BaseVectorEnv]) -> None:
+    venv = venv_class(
+        [lambda: MultiDiscreteToDiscrete(ContinuousToDiscrete(gym.make("Pendulum-v1"), 11))],
+    )
+    try:
+        # the space of the outermost wrapper, not that of the unwrapped environment
+        assert venv.action_space == [Discrete(11)]
+    finally:
+        venv.close()
+
+
 def test_env_obs_dtype() -> None:
     def create_env(i: int, t: str) -> Callable[[], NXEnv]:
         return lambda: NXEnv(i, t)
