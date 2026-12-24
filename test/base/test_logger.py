@@ -118,42 +118,41 @@ class TestTensorBoardLogger:
     @staticmethod
     def test_restore_logged_data_keeps_large_steps_exact(tmp_path: Path) -> None:
         """TensorBoard stores scalars as float32, which cannot represent these steps."""
-        steps = [2**24 + 1, 100_000_002, 100_000_003]
+        env_steps, update_steps = [100_000_001, 100_000_002], [2**24 + 1, 2**24 + 3]
+        other_value = 100_000_000  # the float32 value of both env steps
         logger = TensorboardLogger(
             SummaryWriter(str(tmp_path)), training_interval=1, update_interval=1, save_interval=1
         )
-        for epoch, step in enumerate(steps):
-            logger.write("train/env_step", step, {"train/eps": 0.1})
-            logger.log_training_data({}, step)
-            logger.log_test_data({}, step)
-            logger.log_update_data({}, step)
-            logger.save_data(epoch, step, step, lambda *_: "checkpoint.pth")
+        for epoch, (env_step, update_step) in enumerate(zip(env_steps, update_steps, strict=True)):
+            logger.write("train/env_step", env_step, {"eps": 0.1})
+            logger.log_training_data({"update_step": other_value}, env_step)
+            logger.log_test_data({"reward": other_value}, env_step)
+            logger.log_update_data({}, update_step)
+            logger.save_data(epoch, env_step, update_step, lambda *_: "checkpoint.pth")
         logger.finalize()
 
         data: dict[str, Any] = TensorboardLogger.restore_logged_data(str(tmp_path))
 
-        assert data["train"]["env_step"].tolist() == steps
-        assert data["training"]["env_step"].tolist() == steps
-        assert data["test"]["env_step"].tolist() == steps
-        assert data["update"]["update_step"].tolist() == steps
-        assert set(data["save"]["env_step"]) == set(steps)
-        assert set(data["save"]["gradient_step"]) == set(steps)
+        for scope in "train", "training", "test", "save":
+            np.testing.assert_array_equal(
+                data[scope]["env_step"], np.array(env_steps, float), strict=True
+            )
+        for restored in data["update"]["update_step"], data["save"]["gradient_step"]:
+            np.testing.assert_array_equal(restored, np.array(update_steps, float), strict=True)
+        for restored in data["training"]["update_step"], data["test"]["reward"]:
+            assert restored.tolist() == [other_value] * 2
 
     @staticmethod
-    def test_restore_logged_data_keeps_values_that_differ_from_the_event_step(
-        tmp_path: Path,
-    ) -> None:
-        writer = SummaryWriter(str(tmp_path))
-        writer.add_scalar("test/env_step", 1024, global_step=1)
-        writer.add_scalar("test/reward", 2**24, global_step=2**24 + 1)
-        writer.add_scalar("training/update_step", 2**24, global_step=2**24 + 1)
-        writer.close()
+    def test_restore_logged_data_keeps_env_steps_logged_over_another_step(tmp_path: Path) -> None:
+        logger = TensorboardLogger(SummaryWriter(str(tmp_path)))
+        # the second env step has the same float32 value as its update step
+        for update_step, env_step in (1, 1024), (99_999_998, 100_000_000):
+            logger.write("test/update_step", update_step, {"env_step": env_step})
+        logger.finalize()
 
         data: dict[str, Any] = TensorboardLogger.restore_logged_data(str(tmp_path))
 
-        assert data["test"]["env_step"].tolist() == [1024]
-        assert data["test"]["reward"].tolist() == [2**24]
-        assert data["training"]["update_step"].tolist() == [2**24]
+        assert data["test"]["env_step"].tolist() == [1024, 100_000_000]
 
 
 class TestWandbLogger:
