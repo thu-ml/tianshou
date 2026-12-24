@@ -130,6 +130,11 @@
   row and apply that one perturbation to every candidate.
 * `CQL` now tunes its Lagrange multiplier when constructed with a policy already on the GPU
   (`with_lagrange=True`, the default). Previously `cql_alpha` stayed at 1.0.
+* `CQL.state_dict()` now includes the Lagrange multiplier and its optimizer state, and
+  `CQL.load_state_dict()` restores them. A resumed run used to restart the multiplier at 1.0.
+  State dicts without them still load, but a run resumed from such an older checkpoint restarts
+  the multiplier as before. The new `_lagrange_multiplier` key is only written if
+  `with_lagrange=True`; older Tianshou versions reject it unless `strict=False` is passed.
 * `BCQ`, `CQL` and `DiscreteCRR` now bootstrap critic targets through truncated transitions
   and stop only at `terminated`, like the n-step targets of the online algorithms. They used
   `done` and treated time limits as terminal states, e.g. at every episode end of Pendulum
