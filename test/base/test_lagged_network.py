@@ -89,12 +89,14 @@ def test_normalization_layers_of_different_size_are_skipped(
 
     polyak_parameter_update(target, source, 0.25)
 
-    assert torch.equal(target[3].get_parameter("weight"), torch.ones(1, 2))
-    assert torch.equal(target[1].get_buffer("running_mean"), torch.zeros(target_channels))
+    expected = create_network(target_channels, weight=1.0)
+    torch.testing.assert_close(target.state_dict(), expected.state_dict(), rtol=0, atol=0)
 
 
 def test_polyak_parameter_update_accepts_nested_wrappers() -> None:
-    first_target = LaggedNetworkCollection().add_lagged_network(nn.BatchNorm1d(1))
+    # Statistics created in inference mode can only be updated in inference mode.
+    with torch.inference_mode():
+        first_target = LaggedNetworkCollection().add_lagged_network(nn.BatchNorm1d(1))
     # Loading a checkpoint into a lazy layer sets its statistics but leaves `num_features` at 0.
     source = nn.LazyBatchNorm1d(momentum=1.0)
     source.load_state_dict(first_target.module.state_dict())

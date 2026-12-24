@@ -6,7 +6,7 @@ import torch
 from torch.nn.modules.batchnorm import _NormBase
 
 
-@torch.no_grad()
+@torch.inference_mode()
 def _copy_normalization_statistics(tgt: torch.nn.Module, src: torch.nn.Module) -> None:
     """Copies the running statistics of the normalization layers in `src` (BatchNorm, InstanceNorm)
     to the layers with the same module path in `tgt`. Layers with a different number of features and
