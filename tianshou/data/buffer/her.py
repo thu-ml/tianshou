@@ -100,9 +100,11 @@ class HERReplayBuffer(ReplayBuffer):
         The two arguments are of shape (batch_size, ...original_shape) and the returned
         rewards must be of shape (batch_size,).
     :param horizon: the maximum number of steps in an episode.
-    :param future_k: the 'k' parameter introduced in the paper. In short, there
-        will be at most k episodes that are re-written for every 1 unaltered episode
-        during the sampling.
+    :param future_k: Target number of relabeled episodes per unaltered episode.
+        Each buffer selects a fraction ``1 - 1 / (1 + future_k)`` of the distinct
+        sampled episodes, rounding the count down. :class:`~.HERVectorReplayBuffer`
+        does this per worker. If a required next ``achieved_goal`` is unknown,
+        the episode keeps its original goal and rewards.
 
     .. seealso::
 
@@ -119,7 +121,7 @@ class HERReplayBuffer(ReplayBuffer):
     ) -> None:
         super().__init__(size, **kwargs)
         self.horizon = horizon
-        self.future_p = 1 - 1 / future_k
+        self.future_p = 1 - 1 / (1 + future_k)
         self.compute_reward_fn = compute_reward_fn
         self._original_meta = Batch()
         self._altered_indices = np.array([])

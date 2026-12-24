@@ -103,6 +103,14 @@
 * `PSRL(add_done_loop=True)` adds the terminal self-loop only when an episode terminates.
   Truncated episodes used to get it too, which added a self-transition and a zero reward
   for every action at the state where the episode was cut off.
+* `HERReplayBuffer` and `HERVectorReplayBuffer` now aim to relabel `future_k` episodes for
+  every unaltered one, a target fraction of `1 - 1/(1 + future_k)` as in the reference
+  implementation of the HER authors (OpenAI baselines) and in stable-baselines3. It used
+  to be `1 - 1/future_k`, so `future_k=1` disabled relabeling. Each worker rounds
+  down the number of episodes it selects. OpenAI Baselines draws per transition.
+  At the default (`8`), the target rises from `7/8` to `8/9`. To keep your old fraction
+  in a new buffer, subtract one from your previous `future_k` (`8 → 7` for the default,
+  `1 → 0` to leave relabeling off). Saved buffers keep their stored fraction.
 * `HERReplayBuffer` and `HERVectorReplayBuffer` created with `ignore_obs_next=True` now
   compute relabeled rewards for the new goal. They used the original goal, so the rewards
   of relabeled transitions never reflected the goals they were relabeled with.

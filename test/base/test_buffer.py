@@ -775,7 +775,7 @@ def test_herreplaybuffer_no_relabeled_episode(ignore_obs_next: bool, vectorized:
     def compute_reward_fn(ag: np.ndarray, g: np.ndarray) -> np.ndarray:
         pytest.fail("No episode was selected for relabeling")
 
-    # one episode and the default future_k=8: int(1 * 0.875) selects none
+    # one episode and the default future_k=8: int(1 * 0.889) selects none
     buf = _make_her_buffer(
         vectorized,
         4,
@@ -791,6 +791,24 @@ def test_herreplaybuffer_no_relabeled_episode(ignore_obs_next: bool, vectorized:
     assert isinstance(sampled.obs, Batch)
     assert np.array_equal(sampled.obs.desired_goal.ravel(), [100.0] * 2 * n_episodes)
     assert np.array_equal(sampled.rew, [5.0, 6.0] * n_episodes)
+
+
+@pytest.mark.parametrize(
+    ("future_k", "relabeled"),
+    [(0, 0), (1, 4), (4, 7), (8, 8), (float("inf"), 9)],
+)
+def test_herreplaybuffer_relabels_future_k_episodes_per_unaltered_one(
+    future_k: float, relabeled: int
+) -> None:
+    n_episodes = 9
+    buf = _make_her_buffer(False, n_episodes, future_p=None, future_k=future_k)
+    for _ in range(n_episodes):
+        _add_her_transition(buf, _her_goal_obs(0), _her_goal_obs(1), terminated=True)
+
+    sampled, _ = buf.sample(0)
+
+    # only a relabeled episode has its goal at the reached position, so a nonzero reward
+    assert np.count_nonzero(sampled.rew) == relabeled
 
 
 def test_update() -> None:
