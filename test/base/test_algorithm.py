@@ -1,4 +1,5 @@
 from collections.abc import Callable
+from copy import deepcopy
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -48,9 +49,9 @@ def make_ppo() -> PPO:
     return PPO(policy=policy, critic=DiscreteCritic(preprocess_net=net), optim=scheduled_adam())
 
 
-def make_dqn(optim: AdamOptimizerFactory | None = None) -> DQN:
+def make_dqn(optim: AdamOptimizerFactory | None = None, state_shape: int = 1) -> DQN:
     policy = DiscreteQLearningPolicy(
-        model=Net(state_shape=1, action_shape=2), action_space=gym.spaces.Discrete(2)
+        model=Net(state_shape=state_shape, action_shape=2), action_space=gym.spaces.Discrete(2)
     )
     return DQN(policy=policy, optim=optim or scheduled_adam())
 
@@ -75,6 +76,48 @@ def test_linear_lr_scheduler_stays_at_zero_after_the_last_update() -> None:
         for expected in (4e-4, 3e-4, 2e-4, 1e-4, 0, 0, 0):
             assert group["lr"] == pytest.approx(expected)
             dqn.update(buffer, sample_size=0)
+
+
+def add_step(buffer: ReplayBuffer, obs: int, terminated: bool) -> None:
+    buffer.add(
+        Batch(obs=obs, obs_next=obs + 1, act=0, rew=1.0, terminated=terminated, truncated=False)
+    )
+
+
+def test_update_without_complete_frame_stack_raises_and_leaves_training_untouched() -> None:
+    dqn = make_dqn(state_shape=2)  # the model reads two stacked frames
+    optimizer = dqn.optim._optim
+    lr_scheduler = dqn.lr_schedulers[0]
+    # only the second row of a two-step episode has a complete stack
+    buffer = ReplayBuffer(2, stack_num=2, sample_avail=True)
+    add_step(buffer, 0, terminated=False)
+    add_step(buffer, 1, terminated=True)
+
+    def adam_steps() -> set[float]:
+        return {float(state["step"]) for state in optimizer.state.values()}
+
+    with policy_within_training_step(dqn.policy):
+        dqn.update(buffer, sample_size=None)
+        assert adam_steps() == {1.0}
+        # a one-step episode overwrites the first row, so no row has a complete stack
+        add_step(buffer, 2, terminated=True)
+        assert len(buffer) == 2
+        assert buffer.sample_indices(0).size == 0
+        scheduler_epoch = lr_scheduler.last_epoch
+        before = deepcopy(dqn.state_dict())
+        for sample_size in (None, 0):
+            with pytest.raises(ValueError, match="empty sample"):
+                dqn.update(buffer, sample_size=sample_size)
+            # parameters, Adam state and scheduler state are all unchanged
+            torch.testing.assert_close(dqn.state_dict(), before, rtol=0, atol=0)
+
+        # a stack that is complete again trains normally
+        add_step(buffer, 3, terminated=False)
+        add_step(buffer, 4, terminated=False)
+        assert buffer.sample_indices(0).size > 0
+        dqn.update(buffer, sample_size=None)
+    assert adam_steps() == {2.0}
+    assert lr_scheduler.last_epoch == scheduler_epoch + 1
 
 
 class ScheduledOnPolicyWrapper(OnPolicyWrapperAlgorithm):

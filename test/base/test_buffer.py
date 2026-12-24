@@ -1986,9 +1986,11 @@ def test_prioritized_sample_avail(
     assert indices.item() == high
     assert sampled.weight.item() == pytest.approx(0.5)
     np.testing.assert_array_equal(buffer.sample_indices(2), [high, 2])
+    assert sorted(buffer.sample(None)[1]) == [2, high]
 
     # Overwriting row 0 leaves row 2 in storage but removes its oldest frame.
     buffer.add(rows[:1], buffer_ids=[0])
+    assert sorted(buffer.sample(None)[1]) == [0, high]
     assert buffer.get_weight(high) == pytest.approx(1.0)
     sampled, _ = buffer.sample(1)
     assert sampled.weight.item() == pytest.approx(1.0)
@@ -2056,3 +2058,52 @@ def test_add_last_frame_requires_obs_next_only_when_stored() -> None:
     buffer = ReplayBuffer(2, save_only_last_obs=True, ignore_obs_next=True)
     buffer.add(batch, buffer_ids=[0])
     assert buffer[0].obs == 2
+
+
+@pytest.mark.parametrize("num_steps", [6, 13], ids=["partly_filled", "wrapped"])
+@pytest.mark.parametrize("worker_num", [1, 3])
+def test_sample_indices_none_returns_all_indices_shuffled(
+    worker_num: int, num_steps: int, dummy_rollout_batch: RolloutBatchProtocol
+) -> None:
+    def make_buffer() -> ReplayBuffer:
+        if worker_num == 1:
+            return ReplayBuffer(10, random_seed=0)
+        buffer = VectorReplayBuffer(10 * worker_num, worker_num)
+        buffer._random_state = np.random.RandomState(0)
+        return buffer
+
+    buffer, twin = make_buffer(), make_buffer()
+    rows = Batch.stack([dummy_rollout_batch] * worker_num)
+    for _ in range(num_steps):
+        for each in (buffer, twin):
+            each.add(rows, buffer_ids=np.arange(worker_num))
+    available = sorted(buffer.sample_indices(0))
+    assert len(available) == worker_num * min(num_steps, 10)
+
+    # sample(None) draws from the same stream as sample_indices(None)
+    draws = [buffer.sample_indices(None) for _ in range(4)]
+    twin_draws = [twin.sample(None)[1] for _ in range(4)]
+    for draw, twin_draw in zip(draws, twin_draws, strict=True):
+        assert sorted(draw) == available
+        np.testing.assert_array_equal(draw, twin_draw)
+    assert len({tuple(draw) for draw in draws}) > 1
+
+
+def test_her_sample_none_relabels_once() -> None:
+    """The goals and rewards stored before sampling must come back afterwards."""
+    buf = _make_her_buffer(False, 4)
+    assert isinstance(buf, HERReplayBuffer)
+    for t in range(3):
+        _add_her_transition(buf, _her_goal_obs(t), _her_goal_obs(t + 1), terminated=t == 2)
+    assert isinstance(buf.obs, Batch)
+    stored_goal, stored_rew = buf.obs.desired_goal.copy(), buf.rew.copy()
+
+    sampled, indices = buf.sample(None)
+    assert sorted(indices) == [0, 1, 2]
+    assert isinstance(sampled.obs, Batch)
+    # with future_p = 1, every transition is relabeled with the last achieved goal
+    assert np.array_equal(sampled.obs.desired_goal, np.full((3, 1), 3.0))
+
+    buf._restore_cache()
+    assert np.array_equal(buf.obs.desired_goal, stored_goal)
+    assert np.array_equal(buf.rew, stored_rew)

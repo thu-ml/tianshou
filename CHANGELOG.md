@@ -169,6 +169,13 @@
   and make the optimizer ascend the loss. If you're resuming the same linear schedule from an
   older checkpoint, check its optimizer's parameter groups after loading. Set any negative
   learning rate to zero before the first update.
+* `ReplayBuffer.sample_indices(None)` and `sample(None)` now return every available index exactly
+  once in a random order, as documented, and so do buffer managers such as `VectorReplayBuffer`
+  and `CachedReplayBuffer`. Previously, a single buffer drew `len(buffer)` indices with
+  replacement, so it missed some transitions and repeated others, and a manager returned its
+  indices in storage order, or with replacement when `sample_avail=True`. An update whose sample
+  is empty, for example `update(sample_size=None)` when no frame stack is complete, now raises a
+  `ValueError` instead of running on zero samples.
 
 ## Replay and data collection
 
