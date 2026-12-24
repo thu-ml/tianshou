@@ -3,6 +3,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any
 
+import numpy as np
 import torch
 from gymnasium.spaces import Box
 
@@ -16,7 +17,7 @@ from tianshou.algorithm.modelfree.ddpg import (
     TActBatchProtocol,
 )
 from tianshou.algorithm.optim import OptimizerFactory
-from tianshou.data import Batch, to_torch_as
+from tianshou.data import Batch
 from tianshou.data.types import (
     ActStateBatchProtocol,
     RolloutBatchProtocol,
@@ -185,7 +186,8 @@ class TD3(
     def _target_q_compute_action(self, obs_batch: Batch) -> ActStateBatchProtocol:
         # compute action using lagged actor
         act_batch = self.policy(obs_batch, model=self.actor_old)
-        act_ = act_batch.act
+        # copy it, because the actor may return a view of its parameters or inputs
+        act_ = act_batch.act.clone()
 
         # add noise
         noise = torch.randn(size=act_.shape, device=act_.device) * self.policy_noise
@@ -193,20 +195,24 @@ class TD3(
             noise = noise.clamp(-self.noise_clip, self.noise_clip)
         act_ += noise
 
-        # clip to the range of valid actions (arXiv:1802.09477, Appendix D);
-        # with the bounding method "tanh", all raw actions are valid
-        if self.policy.action_bound_method != "tanh":
-            space = self.policy.action_space
+        # clip to the range of valid actions (arXiv:1802.09477, Appendix D), i.e. the limits of
+        # the action space before the bounding and scaling of `map_action`
+        space = self.policy.action_space
+        if isinstance(space, Box):
             if self.policy.action_scaling:
-                act_ = act_.clamp(-1.0, 1.0)
-            elif isinstance(space, Box):
+                low, high = act_.new_tensor((-1.0, 1.0))
+            else:
                 # the actor output is flat, even if the action space is multi-dimensional
-                low, high = (
-                    to_torch_as(bound, act_).reshape(act_.shape[1:])
-                    for bound in (space.low, space.high)
-                )
-                act_ = act_.clamp(low, high)
-
+                low, high = act_.new_tensor(
+                    np.asarray((space.low, space.high), dtype=float)
+                ).reshape(2, *act_.shape[1:])
+            if self.policy.action_bound_method is not None:
+                low, high = low.clamp(-1.0, 1.0), high.clamp(-1.0, 1.0)
+            if self.policy.action_bound_method == "tanh":
+                # keep the target finite if the action space lies outside of (-1, 1)
+                eps = torch.finfo(act_.dtype).eps
+                low, high = low.clamp(max=1 - eps).atanh(), high.clamp(min=eps - 1).atanh()
+            act_ = act_.clamp(low, high)
         act_batch.act = act_
         return act_batch
 
