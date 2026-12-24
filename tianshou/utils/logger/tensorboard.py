@@ -153,6 +153,14 @@ class TensorboardLogger(BaseLogger):
         and the values are the corresponding numpy arrays. The keys in each level
         form a nested structure, where the hierarchy is represented by the slashes
         in the tensorboard key-strings.
+
+        Tensorboard stores values as float32. The step counters `train/env_step`,
+        `training/env_step`, `test/env_step`, `update/update_step`, `save/env_step` and
+        `save/gradient_step` are restored from the integer event steps instead, which preserves them
+        up to 2**53. If any retained value of such a counter does not match its event step, it was
+        logged over another step and all its values are kept as logged. Tensorboard's reader retains
+        at most 10,000 values per key by default. A mismatch that float32 cannot represent is not
+        detected.
         """
         ea = event_accumulator.EventAccumulator(log_path)
         ea.Reload()
@@ -189,11 +197,21 @@ class TensorboardLogger(BaseLogger):
             cur_nested_dict[keys[-1]] = value
 
         restored_data: dict[str, np.ndarray | dict] = {}
+        counters_logged_at_own_value = (
+            "train/env_step",  # written by the epsilon schedules
+            "training/env_step",
+            "test/env_step",
+            "update/update_step",
+            "save/env_step",
+            "save/gradient_step",
+        )
         for key_string in ea.scalars.Keys():
-            add_value_to_innermost_nested_dict(
-                restored_data,
-                key_string,
-                np.array([s.value for s in ea.scalars.Items(key_string)]),
-            )
+            events = ea.scalars.Items(key_string)
+            values = np.array([event.value for event in events])
+            if key_string in counters_logged_at_own_value:
+                steps = np.array([event.step for event in events], dtype=values.dtype)
+                if np.array_equal(values, steps.astype(np.float32)):
+                    values = steps
+            add_value_to_innermost_nested_dict(restored_data, key_string, values)
 
         return restored_data

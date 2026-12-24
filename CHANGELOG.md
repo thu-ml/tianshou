@@ -81,6 +81,10 @@
 * `TensorboardLogger` and `WandbLogger` now count `training_interval` and `test_interval` from
   the restored env step after `restore_data()`. When resuming with `resume_from_log=True`, they
   used to log the first training collection and the first test regardless of these intervals.
+* `TensorboardLogger.restore_logged_data` now restores the step counters `train/env_step`,
+  `training/env_step`, `test/env_step`, `update/update_step`, `save/env_step` and
+  `save/gradient_step` exactly up to 2**53. Above 2**24, they used to be rounded to float32
+  precision, so evaluations of long trainings could mislabel measurements.
 * If you start your own W&B run, pass `sync_tensorboard=True` to `wandb.init()` before opening
   the writer. For an active run with sync off, the `WandbLogger` constructor now tells you
   how to enable it on that run ([#1222](https://github.com/thu-ml/tianshou/issues/1222)).
