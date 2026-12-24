@@ -8,7 +8,14 @@ import torch
 from tianshou.algorithm import DQN
 from tianshou.algorithm.modelfree.dqn import DiscreteQLearningPolicy
 from tianshou.algorithm.optim import TorchOptimizerFactory
-from tianshou.data import Batch, VectorReplayBuffer, to_torch_as
+from tianshou.data import (
+    Batch,
+    PrioritizedVectorReplayBuffer,
+    VectorReplayBuffer,
+    to_torch_as,
+)
+from tianshou.data.types import PrioBatchProtocol
+from tianshou.utils.torch_utils import policy_within_training_step
 
 
 class _ActionValues(torch.nn.Module):
@@ -78,3 +85,63 @@ def test_loss_applies_importance_weights(
     algo._update_with_batch(batch)
     torch.testing.assert_close(algo.policy.model.bias.grad, torch.tensor(expected_grad))
     torch.testing.assert_close(batch.weight, td_error)
+
+
+def _prioritized_terminal_rows() -> PrioritizedVectorReplayBuffer:
+    """One terminal row per worker: actions 0 and 1, rewards 2 and -3, priorities 1 and 4."""
+    buffer = PrioritizedVectorReplayBuffer(
+        total_size=2, buffer_num=2, alpha=1.0, beta=1.0, weight_norm=False, random_seed=42
+    )
+    buffer.add(
+        Batch(
+            obs=np.zeros((2, 3)),
+            act=[0, 1],
+            rew=[2.0, -3.0],
+            terminated=[True, True],
+            truncated=[False, False],
+            obs_next=np.zeros((2, 3)),
+        ),
+        buffer_ids=[0, 1],
+    )
+    buffer.update_weight(np.arange(2), np.array([1.0, 4.0]))
+    return buffer
+
+
+@pytest.mark.parametrize(
+    ("sample_size", "expected_grad", "expected_priorities"),
+    [
+        # A full-buffer update uses each row once with unit loss weight.
+        (0, [-2.0, 3.0, 0.0], [2.0, 3.0]),
+        (None, [-2.0, 3.0, 0.0], [2.0, 3.0]),
+        # A sampled update keeps the importance weight; this seed draws row 1 twice.
+        (2, [0.0, 1.5, 0.0], [1.0, 3.0]),
+    ],
+)
+def test_prioritized_full_buffer_update_uses_unit_loss_weights(
+    sample_size: int | None, expected_grad: list[float], expected_priorities: list[float]
+) -> None:
+    algo = _make_dqn()
+    buffer = _prioritized_terminal_rows()
+    np.testing.assert_allclose(buffer.sample(0)[0].weight, [1.0, 0.25])
+    with policy_within_training_step(algo.policy):
+        algo.update(buffer, sample_size=sample_size)
+    torch.testing.assert_close(algo.policy.model.bias.grad, torch.tensor(expected_grad))
+    np.testing.assert_allclose(buffer.weight[np.arange(2)], expected_priorities, rtol=1e-5)
+
+
+def test_full_buffer_update_accepts_bfloat16_tensor_weights(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    algo = _make_dqn()
+    buffer = _prioritized_terminal_rows()
+    sample = buffer.sample
+
+    def bfloat16_sample(batch_size: int | None) -> tuple[PrioBatchProtocol, np.ndarray]:
+        batch, indices = sample(batch_size)
+        batch.weight = torch.as_tensor(batch.weight, dtype=torch.bfloat16)
+        return batch, indices
+
+    monkeypatch.setattr(buffer, "sample", bfloat16_sample)
+    with policy_within_training_step(algo.policy):
+        algo.update(buffer, sample_size=0)
+    torch.testing.assert_close(algo.policy.model.bias.grad, torch.tensor([-2.0, 3.0, 0.0]))
