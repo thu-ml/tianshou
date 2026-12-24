@@ -178,7 +178,7 @@ class NPG(ActorCriticOnPolicyAlgorithm):
 
                 # optimize critic
                 for _ in range(self.optim_critic_iters):
-                    value = self.critic(minibatch.obs).flatten()
+                    value = self._critic_value(minibatch.obs).flatten()
                     vf_loss = F.mse_loss(minibatch.returns, value)
                     self.optim.step(vf_loss)
 

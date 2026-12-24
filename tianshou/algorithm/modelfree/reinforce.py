@@ -35,7 +35,11 @@ from tianshou.utils.net.common import (
     AbstractDiscreteActor,
     ActionReprNet,
 )
-from tianshou.utils.net.discrete import dist_fn_categorical_from_logits
+from tianshou.utils.net.discrete import (
+    DiscreteActor,
+    dist_fn_categorical_from_logits,
+    mask_discrete_logits,
+)
 
 log = logging.getLogger(__name__)
 
@@ -175,12 +179,19 @@ class ProbabilisticActorPolicy(Policy):
         Returns a new object representing the processed batch data
         (contrary to other methods that modify the input batch inplace).
         """
-        action_dist_input_BD, hidden_BH = self.actor(batch.obs, state=state, info=batch.info)
-        # in the case that self.action_type == "discrete", the dist should always be Categorical, and D=A
-        # therefore action_dist_input_BD is equivalent to logits_BA
-        # If discrete, dist_fn will typically map loc, scale to a distribution (usually a Gaussian)
-        # the action_dist_input_BD in that case is a tuple of loc_B, scale_B and needs to be unpacked
-        dist = self.dist_fn(action_dist_input_BD)
+        obs = batch.obs
+        mask = getattr(obs, "mask", None)
+        if isinstance(self.actor, DiscreteActor):
+            action_dist_input_BD, hidden_BH = self.actor(obs, state=state, info=batch.info)
+            dist = self.dist_fn(action_dist_input_BD)
+        else:
+            obs_arr = obs.obs if hasattr(obs, "obs") else obs
+            action_dist_input_BD, hidden_BH = self.actor(obs_arr, state=state, info=batch.info)
+            dist = self.dist_fn(action_dist_input_BD)
+            if mask is not None and isinstance(dist, torch.distributions.Categorical):
+                dist = torch.distributions.Categorical(
+                    logits=mask_discrete_logits(dist.logits, mask)
+                )
 
         act_B = (
             dist.mode

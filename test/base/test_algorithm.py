@@ -7,7 +7,16 @@ import numpy as np
 import pytest
 import torch
 
-from tianshou.algorithm import DQN, PPO, ICMOnPolicyWrapper
+from tianshou.algorithm import (
+    A2C,
+    DQN,
+    NPG,
+    PPO,
+    TRPO,
+    DiscreteSAC,
+    ICMOnPolicyWrapper,
+    Reinforce,
+)
 from tianshou.algorithm.algorithm_base import (
     Algorithm,
     OffPolicyAlgorithm,
@@ -16,17 +25,20 @@ from tianshou.algorithm.algorithm_base import (
     OnPolicyWrapperAlgorithm,
     TrainingStats,
 )
+from tianshou.algorithm.modelfree.discrete_sac import DiscreteSACPolicy
 from tianshou.algorithm.modelfree.dqn import DiscreteQLearningPolicy
-from tianshou.algorithm.modelfree.reinforce import ProbabilisticActorPolicy
+from tianshou.algorithm.modelfree.reinforce import DiscreteActorPolicy, ProbabilisticActorPolicy
 from tianshou.algorithm.multiagent.marl import (
     MultiAgentOffPolicyAlgorithm,
     MultiAgentOnPolicyAlgorithm,
     MultiAgentPolicy,
 )
 from tianshou.algorithm.optim import AdamOptimizerFactory, LRSchedulerFactoryLinear
-from tianshou.data import Batch, ReplayBuffer
+from tianshou.data import Batch, Collector, CollectStats, ReplayBuffer, VectorReplayBuffer
 from tianshou.data.types import RolloutBatchProtocol
-from tianshou.utils.net.common import Net
+from tianshou.env import DummyVectorEnv
+from tianshou.env.pettingzoo_env import PettingZooEnv
+from tianshou.utils.net.common import MLP, Net
 from tianshou.utils.net.discrete import DiscreteActor, DiscreteCritic, IntrinsicCuriosityModule
 from tianshou.utils.torch_utils import policy_within_training_step
 
@@ -330,3 +342,178 @@ def test_load_state_dict_without_optimizer_states_keeps_initial_lr_schedule() ->
     assert optimizer.param_groups[0]["lr"] == pytest.approx(2e-4)
     # the outer algorithm's optimizer and scheduler are restored (3e-4 -> 2e-4 -> 1e-4)
     assert resumed.lr_schedulers[0].optimizer.param_groups[0]["lr"] == pytest.approx(1e-4)
+
+
+class _SimpleDiscreteAECEnv:
+    """Minimal two-agent discrete PettingZoo AEC game without an explicit action_mask dict."""
+
+    def __init__(self, *, with_action_mask: bool) -> None:
+        self.possible_agents = ["A", "B"]
+        self.agents = self.possible_agents[:]
+        self.with_action_mask = with_action_mask
+        self._step_count = 0
+        self.agent_selection = "A"
+        self.rewards = {"A": 0.0, "B": 0.0}
+        self.terminations = {"A": False, "B": False}
+        self.truncations = {"A": False, "B": False}
+        self.infos: dict[str, dict[str, object]] = {"A": {}, "B": {}}
+        self._obs = np.array([1.0, 2.0], dtype=np.float32)
+
+    def observation_space(self, agent: str) -> gym.Space:
+        obs_box = gym.spaces.Box(low=0.0, high=4.0, shape=(2,), dtype=np.float32)
+        if self.with_action_mask:
+            return gym.spaces.Dict(
+                {"observation": obs_box, "action_mask": gym.spaces.MultiBinary(4)}
+            )
+        return obs_box
+
+    def action_space(self, agent: str) -> gym.spaces.Discrete:
+        return gym.spaces.Discrete(4)
+
+    def reset(self, seed: int | None = None, options: dict[str, object] | None = None) -> None:
+        self.agents = self.possible_agents[:]
+        self._step_count = 0
+        self.agent_selection = "A"
+        self.rewards = {"A": 0.0, "B": 0.0}
+        self.terminations = {"A": False, "B": False}
+        self.truncations = {"A": False, "B": False}
+        self.infos = {"A": {}, "B": {}}
+        self._obs = np.array([1.0, 2.0], dtype=np.float32)
+
+    def last(
+        self, observe: object = True
+    ) -> tuple[np.ndarray | dict[str, np.ndarray], float, bool, bool, dict[str, object]]:
+        agent = self.agent_selection
+        if self.with_action_mask:
+            mask = np.array([0, 1, 0, 1] if agent == "A" else [1, 0, 1, 0], dtype=np.int8)
+            obs: np.ndarray | dict[str, np.ndarray] = {
+                "observation": self._obs.copy(),
+                "action_mask": mask,
+            }
+        else:
+            obs = self._obs.copy()
+        return (
+            obs,
+            self.rewards[agent],
+            self.terminations[agent],
+            self.truncations[agent],
+            self.infos[agent],
+        )
+
+    def step(self, action: int | np.integer) -> None:
+        act = int(action)
+        agent = self.agent_selection
+        if self.with_action_mask:
+            legal = {1, 3} if agent == "A" else {0, 2}
+            assert act in legal, f"Illegal masked action {act} selected for agent {agent}"
+        self._step_count += 1
+        self._obs = np.array([float(act), float(self._step_count)], dtype=np.float32)
+        self.rewards = {"A": 1.0, "B": -0.5}
+        done = self._step_count >= 4
+        self.terminations = {"A": done, "B": done}
+        self.agent_selection = "B" if agent == "A" else "A"
+
+    def close(self) -> None:
+        pass
+
+
+@pytest.mark.parametrize("with_action_mask", [False, True])
+@pytest.mark.parametrize("algo_name", ["reinforce", "a2c", "ppo", "npg", "trpo", "discrete_sac"])
+def test_pettingzoo_discrete_actor_critic_collect_and_update(
+    with_action_mask: bool,
+    algo_name: str,
+) -> None:
+    def make_pz_env() -> PettingZooEnv:
+        return PettingZooEnv(_SimpleDiscreteAECEnv(with_action_mask=with_action_mask))
+
+    env = make_pz_env()
+    action_dim = int(env.action_space.n)
+    optim = AdamOptimizerFactory(lr=1e-3)
+
+    if algo_name == "discrete_sac":
+        sac_agents: list[OffPolicyAlgorithm] = []
+        for _ in env.agents:
+            actor = DiscreteActor(
+                preprocess_net=Net(state_shape=(2,), hidden_sizes=[8]),
+                action_shape=action_dim,
+                softmax_output=False,
+            )
+            critic1 = DiscreteCritic(
+                preprocess_net=Net(state_shape=(2,), hidden_sizes=[8]),
+                last_size=action_dim,
+            )
+            critic2 = MLP(input_dim=2, output_dim=action_dim, hidden_sizes=[8])
+            sac_agents.append(
+                DiscreteSAC(
+                    policy=DiscreteSACPolicy(actor=actor, action_space=env.action_space),
+                    policy_optim=optim,
+                    critic=critic1,
+                    critic_optim=optim,
+                    critic2=critic2,
+                    critic2_optim=optim,
+                )
+            )
+        marl: MultiAgentOnPolicyAlgorithm | MultiAgentOffPolicyAlgorithm = (
+            MultiAgentOffPolicyAlgorithm(algorithms=sac_agents, env=env)
+        )
+    else:
+        on_policy_agents: list[OnPolicyAlgorithm] = []
+        for idx, _ in enumerate(env.agents):
+            net = Net(state_shape=(2,), hidden_sizes=[8])
+            use_probs = idx == 0
+            actor = DiscreteActor(
+                preprocess_net=net,
+                action_shape=action_dim,
+                softmax_output=use_probs,
+            )
+            policy = (
+                DiscreteActorPolicy(
+                    actor=actor,
+                    dist_fn=torch.distributions.Categorical,
+                    action_space=env.action_space,
+                )
+                if use_probs
+                else DiscreteActorPolicy(actor=actor, action_space=env.action_space)
+            )
+            # Exercise both DiscreteCritic and a plain nn.Module critic.
+            critic: torch.nn.Module = (
+                DiscreteCritic(preprocess_net=net)
+                if idx == 0
+                else MLP(input_dim=2, output_dim=1, hidden_sizes=[8])
+            )
+            if algo_name == "reinforce":
+                on_policy_agents.append(Reinforce(policy=policy, optim=optim))
+            elif algo_name == "a2c":
+                on_policy_agents.append(A2C(policy=policy, critic=critic, optim=optim))
+            elif algo_name == "ppo":
+                on_policy_agents.append(
+                    PPO(policy=policy, critic=critic, optim=optim, recompute_advantage=True)
+                )
+            elif algo_name == "npg":
+                on_policy_agents.append(NPG(policy=policy, critic=critic, optim=optim))
+            elif algo_name == "trpo":
+                on_policy_agents.append(TRPO(policy=policy, critic=critic, optim=optim))
+            else:
+                raise AssertionError(f"Unexpected {algo_name=}")
+        marl = MultiAgentOnPolicyAlgorithm(algorithms=on_policy_agents, env=env)
+
+    buffer = VectorReplayBuffer(32, 2)
+    collector = Collector[CollectStats](
+        marl,
+        DummyVectorEnv([make_pz_env, make_pz_env]),
+        buffer,
+    )
+    collector.reset()
+    with marl.policy.within_training_step():
+        stats = collector.collect(n_episode=2)
+        assert stats.n_collected_episodes >= 2
+        stored = buffer[:]
+        assert isinstance(stored.obs, Batch)
+        assert np.all(stored.obs.mask[np.arange(len(stored)), stored.act])
+        if isinstance(marl, MultiAgentOnPolicyAlgorithm):
+            train_stats = marl.update(buffer, batch_size=4, repeat=2)
+        else:
+            train_stats = marl.update(buffer, sample_size=4)
+    loss_dict = train_stats.get_loss_stats_dict()
+    assert loss_dict
+    assert all(np.isfinite(val) for val in loss_dict.values())

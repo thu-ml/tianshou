@@ -1,3 +1,4 @@
+from typing import Any
 from unittest.mock import patch
 
 import gymnasium as gym
@@ -7,20 +8,21 @@ import torch
 from torch.distributions import Categorical, Distribution, Independent, Normal
 
 from test.base.env import MoveToRightEnv
-from tianshou.algorithm import PPO
+from tianshou.algorithm import PPO, MARLRandomDiscreteMaskedOffPolicyAlgorithm
 from tianshou.algorithm.algorithm_base import (
     RandomActionPolicy,
     episode_mc_return_to_go,
 )
 from tianshou.algorithm.modelfree.c51 import C51Policy
-from tianshou.algorithm.modelfree.reinforce import ProbabilisticActorPolicy
+from tianshou.algorithm.modelfree.reinforce import DiscreteActorPolicy, ProbabilisticActorPolicy
 from tianshou.algorithm.modelfree.sac import SACPolicy
 from tianshou.algorithm.multiagent.marl import MultiAgentPolicy
 from tianshou.algorithm.optim import AdamOptimizerFactory
 from tianshou.data import Batch, Collector, CollectStats, VectorReplayBuffer
+from tianshou.data.types import TObs
 from tianshou.env import DummyVectorEnv
 from tianshou.exploration import GaussianNoise
-from tianshou.utils.net.common import Net
+from tianshou.utils.net.common import ActionReprNetWithVectorOutput, Net
 from tianshou.utils.net.continuous import ContinuousActorProbabilistic, ContinuousCritic
 from tianshou.utils.net.discrete import DiscreteActor, NoisyLinear
 from tianshou.utils.torch_utils import policy_within_training_step
@@ -229,3 +231,137 @@ def test_multiagent_policy_inference_without_action_mask(
             np.testing.assert_array_equal(agent_batch.obs_next, original.obs_next.obs[rows])
         else:
             assert "obs_next" not in agent_batch
+
+
+class _FixedLogitNet(ActionReprNetWithVectorOutput[object]):
+    def __init__(self, table: torch.Tensor, *, softmax: bool = False) -> None:
+        super().__init__(output_dim=table.shape[-1])
+        self.logits = torch.nn.Parameter(table.clone())
+        self.softmax = softmax
+
+    def forward(
+        self,
+        obs: TObs,
+        state: object | None = None,
+        info: dict[str, Any] | None = None,
+    ) -> tuple[torch.Tensor, object | None]:
+        idx = torch.as_tensor(obs, dtype=torch.long).reshape(-1)
+        out = self.logits[idx]
+        if self.softmax:
+            out = out.softmax(dim=-1)
+        return out, state
+
+
+@pytest.mark.parametrize(
+    "actor_kind",
+    ["discrete_actor_probs", "discrete_actor_logits", "custom_logits", "custom_probs"],
+)
+def test_discrete_actor_policy_respects_action_mask(actor_kind: str) -> None:
+    min_f32 = torch.finfo(torch.float32).min
+    raw_table = torch.tensor(
+        [
+            [1.0, 5.0 if actor_kind == "custom_probs" else 1000.0, -1.0],
+            [0.0, 0.0 if "probs" in actor_kind else min_f32, 0.0],  # only action 1 is legal
+            [2.0, -1.0, 0.5],  # all actions masked out: fallback stays finite
+        ],
+        dtype=torch.float32,
+    )
+    actor: DiscreteActor | _FixedLogitNet
+    if actor_kind.startswith("discrete_actor"):
+        use_probs = actor_kind.endswith("probs")
+        backbone = _FixedLogitNet(raw_table)
+        actor = DiscreteActor(preprocess_net=backbone, action_shape=3, softmax_output=use_probs)
+        with torch.no_grad():
+            linear = actor.last.model[-1]
+            assert isinstance(linear, torch.nn.Linear)
+            torch.nn.init.eye_(linear.weight)
+            torch.nn.init.zeros_(linear.bias)
+    else:
+        use_probs = actor_kind.endswith("probs")
+        actor = _FixedLogitNet(raw_table, softmax=use_probs)
+    policy = (
+        DiscreteActorPolicy(actor=actor, dist_fn=Categorical, action_space=gym.spaces.Discrete(3))
+        if use_probs
+        else DiscreteActorPolicy(actor=actor, action_space=gym.spaces.Discrete(3))
+    )
+
+    mask = np.array(
+        [
+            [True, False, True],
+            [False, True, False],
+            [False, False, False],
+        ]
+    )
+    batch = Batch(
+        obs=Batch(
+            agent_id=np.array(["player_1", "player_2", "player_1"]),
+            obs=np.array([[0], [1], [2]]),
+            mask=mask,
+        ),
+        info=Batch(),
+    )
+    original = Batch(batch, copy=True)
+
+    policy.deterministic_eval = True
+    eval_out = policy(batch)
+    assert batch == original
+    expected_row0 = torch.tensor([1.0, -1.0]).softmax(dim=-1)
+    torch.testing.assert_close(
+        eval_out.dist.probs[0],
+        torch.tensor([expected_row0[0].item(), 0.0, expected_row0[1].item()]),
+        atol=1e-6,
+        rtol=1e-5,
+    )
+    torch.testing.assert_close(eval_out.dist.probs[1], torch.tensor([0.0, 1.0, 0.0]))
+    assert torch.isfinite(eval_out.dist.probs[2]).all()
+    assert eval_out.act[:2].tolist() == [0, 1]
+
+    with policy.within_training_step():
+        for _ in range(8):
+            sampled = policy(batch).act
+            assert sampled[0].item() in {0, 2}
+            assert sampled[1].item() == 1
+
+    loss = -(eval_out.dist.log_prob(torch.tensor([2, 1, 0])) + eval_out.dist.entropy()).sum()
+    loss.backward()
+    for param in policy.parameters():
+        assert param.grad is not None
+        assert torch.isfinite(param.grad).all()
+
+
+def test_multiagent_policy_masked_observations_rewards_and_mixed_action_types() -> None:
+    actor = DiscreteActor(
+        preprocess_net=Net(state_shape=obs_shape, hidden_sizes=[8]),
+        action_shape=3,
+        softmax_output=False,
+    )
+    learned = DiscreteActorPolicy(
+        actor=actor,
+        action_space=gym.spaces.Discrete(3),
+        deterministic_eval=True,
+    )
+    random_masked = MARLRandomDiscreteMaskedOffPolicyAlgorithm(
+        action_space=gym.spaces.Discrete(3)
+    ).policy
+    ma_policy = MultiAgentPolicy({"player_1": learned, "player_2": random_masked})
+    ma_policy.eval()
+
+    observations = np.ones((3, *obs_shape), dtype=np.float32)
+    masks = np.array(
+        [
+            [False, True, False],
+            [False, False, True],
+            [True, False, False],
+        ]
+    )
+    batch = Batch(
+        obs=Batch(
+            agent_id=np.array(["player_1", "player_2", "player_1"]),
+            obs=observations,
+            mask=masks,
+        ),
+        rew=np.array([[1.0, -1.0], [-0.5, 0.5], [2.0, -2.0]]),
+        info=Batch(),
+    )
+    result = ma_policy(batch)
+    assert [int(a) for a in result.act] == [1, 2, 0]

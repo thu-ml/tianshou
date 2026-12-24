@@ -197,7 +197,7 @@ class PPO(A2C):
                 else:
                     clip_loss = -torch.min(surr1, surr2).mean()
                 # calculate loss for critic
-                value = self.critic(minibatch.obs).flatten()
+                value = self._critic_value(minibatch.obs).flatten()
                 if self.value_clip:
                     v_clip = minibatch.v_s + (value - minibatch.v_s).clamp(
                         -self.eps_clip,
