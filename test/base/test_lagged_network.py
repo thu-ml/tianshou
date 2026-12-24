@@ -79,6 +79,42 @@ def test_normalization_statistics_are_matched_by_module_path() -> None:
     assert [target[n].get_buffer("running_mean").item() for n in "abc"] == [1, 11, 0]
 
 
+@pytest.mark.parametrize(("source_channels", "target_channels"), [(2, 1), (1, 2)])
+def test_normalization_layers_of_different_size_are_skipped(
+    source_channels: int,
+    target_channels: int,
+) -> None:
+    def create_network(channels: int, weight: float) -> nn.Sequential:
+        linear = nn.Linear(2, 1, bias=False)
+        nn.init.constant_(linear.weight, weight)
+        return nn.Sequential(
+            nn.Unflatten(1, (channels, -1)),
+            nn.BatchNorm1d(channels, affine=False, momentum=1.0),
+            nn.Flatten(),
+            linear,
+        )
+
+    source, target = create_network(source_channels, 4.0), create_network(target_channels, 0.0)
+    source(torch.tensor([[0.0, 10.0], [2.0, 12.0]]))
+
+    polyak_parameter_update(target, source, 0.25)
+
+    assert torch.equal(target[3].get_parameter("weight"), torch.ones(1, 2))
+    assert torch.equal(target[1].get_buffer("running_mean"), torch.zeros(target_channels))
+
+
+def test_polyak_parameter_update_accepts_nested_wrappers() -> None:
+    source = nn.BatchNorm1d(1, momentum=1.0)
+    first_target = LaggedNetworkCollection().add_lagged_network(source)
+    second_target = LaggedNetworkCollection().add_lagged_network(first_target)
+    source(torch.tensor([[0.0], [4.0]]))
+
+    polyak_parameter_update(first_target, source, 1.0)
+    polyak_parameter_update(second_target, first_target, 1.0)
+
+    assert [b.item() for b in second_target.buffers()] == [b.item() for b in source.buffers()]
+
+
 def test_lagged_network_receives_statistics_after_tracking_is_turned_off() -> None:
     source = nn.BatchNorm1d(1, momentum=1.0)
     lagged_networks = LaggedNetworkCollection()

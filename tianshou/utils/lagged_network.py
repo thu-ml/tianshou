@@ -9,20 +9,25 @@ from torch.nn.modules.batchnorm import _NormBase
 @torch.no_grad()
 def _copy_normalization_statistics(tgt: torch.nn.Module, src: torch.nn.Module) -> None:
     """Copies the running statistics of the normalization layers in `src` (BatchNorm, InstanceNorm)
-    to the layers with the same module path in `tgt`. Statistics missing on either side are skipped.
+    to the layers with the same module path in `tgt`. Layers with a different number of features and
+    statistics missing on either side are skipped.
 
     Target networks normally run in eval mode, so they do not update these statistics themselves.
     Other buffers are left untouched: copying e.g. the vectors of spectral normalization without
     the matching weights can produce invalid outputs.
     """
-    if isinstance(tgt, EvalModeModuleWrapper):
+    if not any(isinstance(m, _NormBase) for m in src.modules()):
+        return
+    while isinstance(tgt, EvalModeModuleWrapper):
         tgt = tgt.module
-    if isinstance(src, EvalModeModuleWrapper):
+    while isinstance(src, EvalModeModuleWrapper):
         src = src.module
     tgt_modules = dict(tgt.named_modules(remove_duplicate=False))
     for path, src_module in src.named_modules(remove_duplicate=False):
         tgt_module = tgt_modules.get(path)
         if not (isinstance(src_module, _NormBase) and isinstance(tgt_module, _NormBase)):
+            continue
+        if src_module.num_features != tgt_module.num_features:
             continue
         for name in ("running_mean", "running_var", "num_batches_tracked"):
             src_stat, tgt_stat = getattr(src_module, name), getattr(tgt_module, name)
