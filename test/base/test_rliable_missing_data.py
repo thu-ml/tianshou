@@ -1,6 +1,7 @@
 import json
 from pathlib import Path
 
+import numpy as np
 import pytest
 from torch.utils.tensorboard import SummaryWriter
 
@@ -9,7 +10,10 @@ from tianshou.utils.logger.logger_base import DataScope
 
 pytest.importorskip("rliable")
 
-from tianshou.evaluation.rliable_evaluation import load_and_eval_experiment
+from tianshou.evaluation.rliable_evaluation import (
+    MultiRunExperimentResult,
+    load_and_eval_experiment,
+)
 
 STATS = ("mean", "std", "max", "min")
 
@@ -169,3 +173,30 @@ def test_training_scope_needs_training_data_from_every_run(tmp_path: Path) -> No
         load_and_eval_experiment(str(tmp_path), show_plots=False, scope="both")
 
     assert not _exported_files(tmp_path)
+
+
+def test_runs_with_only_returns_or_only_steps_are_rejected(tmp_path: Path) -> None:
+    _write_run(tmp_path / "returns" / "seed_0", test_steps=(), unlabelled_scope="test")
+    with pytest.raises(ValueError, match="one env step per test return"):
+        load_and_eval_experiment(str(tmp_path / "returns"), show_plots=False)
+
+    writer = SummaryWriter(tmp_path / "steps" / "seed_0")
+    writer.add_scalar("test/env_step", 10, 10)
+    writer.close()
+    with pytest.raises(RuntimeError, match="No test or train data"):
+        load_and_eval_experiment(str(tmp_path / "steps"), show_plots=False)
+
+
+def test_numpy_types_of_other_loggers_are_exported(tmp_path: Path) -> None:
+    result = MultiRunExperimentResult(
+        exp_dir=str(tmp_path),
+        exp_name="exp",
+        test_env_steps_E=np.array([10, 20], dtype=np.int64),
+        test_episode_returns_RE=np.array([[1, 2], [3, 4]], dtype=np.float32),
+        training_env_steps_E=np.array([]),
+        training_episode_returns_RE=np.empty((0, 0)),
+    )
+
+    result.eval_results(show_plots=False, save_plots=False)
+
+    assert _read_rows(tmp_path) == [(10, 2), (20, 3)]

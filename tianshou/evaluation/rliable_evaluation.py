@@ -228,14 +228,7 @@ class MultiRunExperimentResult:
             # do not present the training returns of some runs as those of the experiment
             runs_by_scope[DataScope.TRAINING] = []
 
-        scopes_without_data = [
-            scope
-            for scope, runs in runs_by_scope.items()
-            if all(env_steps is None for env_steps, _ in runs)
-        ]
-        for scope in scopes_without_data:
-            log.warning(f"No {scope.value} experiment data found in {exp_dir}.")
-        if len(scopes_without_data) == len(runs_by_scope):
+        if not any(runs_by_scope.values()):
             raise RuntimeError(f"No test or train data found in {exp_dir}.")
 
         test_env_steps_E, test_episode_returns_RE = _trim_to_common_length(
@@ -443,8 +436,10 @@ class MultiRunExperimentResult:
             eval_results_dict_sequence = [
                 asdict(eval_entry) for eval_entry in self.to_evaluation_sequence(scope=scope)
             ]
+            # encode before opening the file, so that an error does not truncate a previous export
+            eval_results_json = json.dumps(eval_results_dict_sequence, indent=4)
             with open(json_path, "w", encoding="utf-8") as f:
-                json.dump(eval_results_dict_sequence, f, indent=4)
+                f.write(eval_results_json)
 
         return (
             fig_iqm_sample_efficiency,
@@ -466,15 +461,15 @@ class MultiRunExperimentResult:
         iqm_scores_dict, iqm_confidence_intervals_dict = self._compute_iqm_scores(scope=scope)
         iqm_scores = iqm_scores_dict[self.exp_name]
         iqm_confidence_intervals = iqm_confidence_intervals_dict[self.exp_name]
-        for i, env_step in enumerate(env_steps_E):
+        for i, env_step in enumerate(env_steps_E.tolist()):
             returns_R = returns_RE[:, i]
             returns_mean, returns_std = np.mean(returns_R), np.std(returns_R)
             yield EvaluationSequenceEntry(
                 env_step=env_step,
-                rew_std=returns_std,
-                rew=returns_mean,
-                iqm=iqm_scores[i],
-                iqm_confidence_interval=tuple(iqm_confidence_intervals[:, i]),
+                rew_std=float(returns_std),
+                rew=float(returns_mean),
+                iqm=float(iqm_scores[i]),
+                iqm_confidence_interval=tuple(iqm_confidence_intervals[:, i].tolist()),
             )
 
 
