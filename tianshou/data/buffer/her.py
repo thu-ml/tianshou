@@ -102,7 +102,10 @@ class HERReplayBuffer(ReplayBuffer):
     :param horizon: the maximum number of steps in an episode.
     :param future_k: the 'k' parameter introduced in the paper. In short, there
         will be at most k episodes that are re-written for every 1 unaltered episode
-        during the sampling.
+        during the sampling. The target fraction of re-written episodes is
+        ``1 - 1 / (1 + future_k)``. The number is rounded down for each buffer, and
+        :class:`~tianshou.data.HERVectorReplayBuffer` rounds each worker's buffer
+        separately, so a small sample can relabel fewer episodes than the target.
 
     .. seealso::
 

@@ -793,22 +793,22 @@ def test_herreplaybuffer_no_relabeled_episode(ignore_obs_next: bool, vectorized:
     assert np.array_equal(sampled.rew, [5.0, 6.0] * n_episodes)
 
 
-@pytest.mark.parametrize("future_k", [1, 4])
-def test_herreplaybuffer_relabeled_fraction(future_k: int) -> None:
-    """future_k episodes are relabeled for every unaltered one."""
-    n_episodes = 1000
+@pytest.mark.parametrize(
+    ("future_k", "relabeled"),
+    [(0, 0), (1, 4), (4, 7), (8, 8), (float("inf"), 9)],
+)
+def test_herreplaybuffer_relabels_future_k_episodes_per_unaltered_one(
+    future_k: float, relabeled: int
+) -> None:
+    n_episodes = 9
     buf = _make_her_buffer(False, n_episodes, future_p=None, future_k=future_k)
-    for t in range(n_episodes):
-        # positions above the original goal of 100, so a new goal never equals it
-        obs, obs_next = _her_goal_obs(t + 200), _her_goal_obs(t + 201)
-        _add_her_transition(buf, obs, obs_next, terminated=True)
+    for _ in range(n_episodes):
+        _add_her_transition(buf, _her_goal_obs(0), _her_goal_obs(1), terminated=True)
 
     sampled, _ = buf.sample(0)
 
-    assert isinstance(sampled.obs, Batch)
-    relabeled_fraction = np.mean(sampled.obs.desired_goal != 100.0)
-    # the number of relabeled episodes is rounded down, at most one episode off
-    assert relabeled_fraction == pytest.approx(1 - 1 / (1 + future_k), abs=1 / n_episodes)
+    # only a relabeled episode has its goal at the reached position, so a nonzero reward
+    assert np.count_nonzero(sampled.rew) == relabeled
 
 
 def test_update() -> None:

@@ -103,11 +103,16 @@
 * `PSRL(add_done_loop=True)` adds the terminal self-loop only when an episode terminates.
   Truncated episodes used to get it too, which added a self-transition and a zero reward
   for every action at the state where the episode was cut off.
-* `HERReplayBuffer` and `HERVectorReplayBuffer` now relabel `future_k` episodes for every
-  unaltered one, a fraction of `1 - 1/(1 + future_k)` as in the reference implementation
-  of the HER authors (OpenAI baselines) and in stable-baselines3. It used to be
-  `1 - 1/future_k`, so `future_k=1` disabled hindsight relabeling. Training results change,
-  also with the default `future_k=8`, whose fraction goes from 0.875 to about 0.889.
+* `HERReplayBuffer` and `HERVectorReplayBuffer` now aim to relabel `future_k` episodes for
+  every unaltered one, a target fraction of `1 - 1/(1 + future_k)` as in the reference
+  implementation of the HER authors (OpenAI baselines) and in stable-baselines3. It used
+  to be `1 - 1/future_k`, so `future_k=1` disabled hindsight relabeling. The number of
+  relabeled episodes is rounded down for each worker's buffer, while baselines draws the
+  probability for each transition. Training results change, also with the default
+  `future_k=8`, whose target fraction goes from 0.875 to about 0.889. For new buffers,
+  `future_k=7` gives the old default fraction and `future_k=0` turns relabeling off, as
+  `future_k=1` used to. Buffers saved before this change keep their stored fraction when
+  loaded.
 * `HERReplayBuffer` and `HERVectorReplayBuffer` created with `ignore_obs_next=True` now
   compute relabeled rewards for the new goal. They used the original goal, so the rewards
   of relabeled transitions never reflected the goals they were relabeled with.
