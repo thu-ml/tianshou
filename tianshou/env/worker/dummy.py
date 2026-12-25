@@ -15,11 +15,21 @@ class DummyEnvWorker(EnvWorker):
         super().__init__(env_fn)
 
     def get_env_attr(self, key: str) -> Any:
-        # Wrappers no longer forward attribute access since gymnasium v1, so look the attribute up
-        # from the outermost wrapper inwards. PettingZooEnv and gymnasium 0.28 do not have this
-        # method.
-        get_wrapper_attr = getattr(self.env, "get_wrapper_attr", None)
-        return getattr(self.env, key) if get_wrapper_attr is None else get_wrapper_attr(key)
+        # Look the attribute up from the outermost wrapper inwards: wrappers do not forward private
+        # attributes, and since gymnasium v1 they do not forward any.
+        env = self.env
+        while True:
+            try:
+                # Look the method up on the type, because gymnasium 0.28 wrappers do not have it but
+                # forward to that of the wrapped environment.
+                get_wrapper_attr = getattr(type(env), "get_wrapper_attr", None)
+                return getattr(env, key) if get_wrapper_attr is None else get_wrapper_attr(env, key)
+            except AttributeError:
+                if not isinstance(env, gym.Wrapper):
+                    break
+                env = env.env
+        # set_env_attr writes to the unwrapped environment, which need not be the innermost layer
+        return getattr(self.env.unwrapped, key)
 
     def set_env_attr(self, key: str, value: Any) -> None:
         setattr(self.env.unwrapped, key, value)

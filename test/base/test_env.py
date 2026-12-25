@@ -2,6 +2,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Callable
+from contextlib import closing
 from copy import deepcopy
 from pathlib import Path
 from textwrap import dedent
@@ -240,24 +241,20 @@ def test_vecenv(size: int = 10, num: int = 8, sleep: float = 0.001) -> None:
 
 
 def test_attr_unwrapped() -> None:
-    training_envs = DummyVectorEnv([lambda: gym.make("CartPole-v1")])
-    training_envs.set_env_attr("test_attribute", 1337)
-    assert training_envs.get_env_attr("test_attribute") == [1337]
-    assert hasattr(training_envs.workers[0].env.unwrapped, "test_attribute")  # type: ignore
-
-
-@pytest.mark.parametrize("venv_class", [DummyVectorEnv, SubprocVectorEnv])
-def test_action_space_of_wrapped_env(
-    venv_class: type[DummyVectorEnv] | type[SubprocVectorEnv],
-) -> None:
-    venv = venv_class(
-        [lambda: MultiDiscreteToDiscrete(ContinuousToDiscrete(gym.make("Pendulum-v1"), 11))],
-    )
-    try:
-        # the space of the outermost wrapper, not that of the unwrapped environment
-        assert venv.action_space == [Discrete(11)]
-    finally:
-        venv.close()
+    env = gym.wrappers.TimeAwareObservation(gym.make("CartPole-v1"))
+    with closing(DummyVectorEnv([lambda: env])) as training_envs:
+        assert training_envs.observation_space == [env.observation_space]
+        training_envs.set_env_attr("test_attribute", 1337)
+        assert training_envs.get_env_attr("test_attribute") == [1337]
+        assert hasattr(env.unwrapped, "test_attribute")
+        # gymnasium 0.28 wrappers do not forward names that start with an underscore
+        training_envs.set_env_attr("_test_attribute", 1337)
+        assert training_envs.get_env_attr("_test_attribute") == [1337]
+        # the counter of the TimeLimit wrapper, not the value written to the unwrapped environment
+        training_envs.reset(seed=0)
+        training_envs.step(np.array([0]))
+        training_envs.set_env_attr("_elapsed_steps", 7)
+        assert training_envs.get_env_attr("_elapsed_steps") == [1]
 
 
 def test_env_obs_dtype() -> None:
@@ -478,6 +475,10 @@ def test_gym_wrappers() -> None:
         env_d.action(np.array([env_d.action_space.n - 1] * bsz)),
         np.array([env_m.action_space.nvec - 1] * bsz),
     )
+    # check vector environments use the action space of the outermost wrapper
+    for vector_env in (DummyVectorEnv, SubprocVectorEnv):
+        with closing(vector_env([lambda: deepcopy(env_d)])) as venv:
+            assert venv.action_space == [env_d.action_space]
     # check truncate is True when terminated
     try:
         env_t = TruncatedAsTerminated(env)
