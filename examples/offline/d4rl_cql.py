@@ -73,12 +73,12 @@ def get_args() -> argparse.Namespace:
         "--alpha",
         type=float,
         default=0.2,
-        help="The weight of the entropy term in the loss function.",
+        help="The fixed entropy coefficient for --no-auto_alpha. Repeat both options on resume.",
     )
     parser.add_argument(
         "--auto_alpha",
         default=True,
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
         help="Whether to use automatic entropy tuning.",
     )
     parser.add_argument(
@@ -91,7 +91,7 @@ def get_args() -> argparse.Namespace:
         "--cql_alpha_lr",
         type=float,
         default=3e-4,
-        help="The learning rate for the CQL entropy tuning.",
+        help="The learning rate for the CQL Lagrange multiplier.",
     )
     parser.add_argument(
         "--start_timesteps",
@@ -143,13 +143,13 @@ def get_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--with_lagrange",
-        type=bool,
+        action=argparse.BooleanOptionalAction,
         default=True,
         help="Whether to use the Lagrange multiplier for CQL.",
     )
     parser.add_argument(
         "--calibrated",
-        type=bool,
+        action=argparse.BooleanOptionalAction,
         default=True,
         help="Whether to use calibration for CQL.",
     )
