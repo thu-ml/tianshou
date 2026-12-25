@@ -30,6 +30,9 @@
   absolute value of the signed sum, so errors of opposite sign in different branches cancelled:
   a transition with branch errors `(2, -2)` got priority `eps` instead of `4` and was almost
   never replayed.
+* `RandomActionPolicy` now returns integer actions for discrete spaces, so it can be used in a
+  collector; environments such as `CartPole-v1` rejected its floats. For `Box` spaces its samples
+  are no longer clipped to `[-1, 1]`: with `Box(0, 10)`, nine out of ten actions were exactly 1.
 * `ExperimentBuilder.with_score_function` lets on-policy and off-policy experiments
   select the best model and stop training using a custom score. Each experiment
   keeps the callbacks configured when it was built.

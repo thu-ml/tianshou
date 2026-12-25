@@ -17,7 +17,7 @@ from tianshou.algorithm.modelfree.reinforce import ProbabilisticActorPolicy
 from tianshou.algorithm.modelfree.sac import SACPolicy
 from tianshou.algorithm.multiagent.marl import MultiAgentPolicy
 from tianshou.algorithm.optim import AdamOptimizerFactory
-from tianshou.data import Batch, Collector, CollectStats, VectorReplayBuffer
+from tianshou.data import Batch, Collector, CollectStats, ReplayBuffer, VectorReplayBuffer
 from tianshou.env import DummyVectorEnv
 from tianshou.exploration import GaussianNoise
 from tianshou.utils.net.common import Net
@@ -154,6 +154,26 @@ class TestPolicyBasics:
         action_batch = policy(Batch(obs=np.zeros((10, 2))))
         assert action_batch.act.shape == (10, 3)
         assert len(set(map(_to_hashable, action_batch.act))) > 1
+
+    @staticmethod
+    def test_random_policy_covers_the_whole_box() -> None:
+        action_space = gym.spaces.Box(low=0, high=10, shape=(1,), seed=0)
+        policy = RandomActionPolicy(action_space=action_space)
+        act = policy.map_action(policy(Batch(obs=np.zeros((1000, 1)))).act)
+        counts, _ = np.histogram(act, bins=5, range=(0, 10))
+        assert counts.min() > 150
+
+    @staticmethod
+    @pytest.mark.parametrize("env_id", ["CartPole-v1", "Pendulum-v1"])
+    def test_random_policy_collects(env_id: str) -> None:
+        env = gym.make(env_id)
+        buffer = ReplayBuffer(20)
+        collector = Collector[CollectStats](
+            RandomActionPolicy(action_space=env.action_space), env, buffer
+        )
+        collector.collect(n_step=20, reset_before_collect=True)
+        assert len(buffer) == 20
+        assert all(env.action_space.contains(act) for act in buffer.act)
 
 
 @pytest.mark.parametrize("action_scaling", [True, False])

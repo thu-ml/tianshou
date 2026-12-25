@@ -1120,7 +1120,8 @@ class RandomActionPolicy(Policy):
         self,
         action_space: gym.Space,
     ) -> None:
-        super().__init__(action_space=action_space)
+        # The actor samples from the action space itself, so its actions must not be clipped to [-1, 1].
+        super().__init__(action_space=action_space, action_bound_method=None)
         if not isinstance(action_space, gym.spaces.Discrete | gym.spaces.Box):
             raise NotImplementedError(
                 f"RandomActionPolicy currently only supports Discrete and Box action spaces, but got {action_space}.",

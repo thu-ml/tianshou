@@ -778,6 +778,6 @@ class RandomActor(AbstractContinuousActorProbabilistic, AbstractDiscreteActor):
         if self.is_discrete:
             # Different from forward which returns discrete probabilities, see comment there
             assert isinstance(self.action_space, spaces.Discrete)  # for mypy
-            return torch.Tensor(np.random.randint(low=0, high=self.action_space.n, size=len(obs)))
+            return torch.from_numpy(np.random.randint(self.action_space.n, size=len(obs)))
         else:
             return self.forward(obs)[0]
