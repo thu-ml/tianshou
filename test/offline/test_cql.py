@@ -145,7 +145,7 @@ def get_args() -> argparse.Namespace:
     parser.add_argument("--tau", type=float, default=0.005)
     parser.add_argument("--temperature", type=float, default=1.0)
     parser.add_argument("--cql_weight", type=float, default=5.0)
-    parser.add_argument("--with_lagrange", type=bool, default=True)
+    parser.add_argument("--with_lagrange", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--lagrange_threshold", type=float, default=10.0)
     parser.add_argument("--gamma", type=float, default=0.99)
 

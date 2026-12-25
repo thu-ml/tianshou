@@ -143,13 +143,13 @@ def get_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--with_lagrange",
-        type=bool,
+        action=argparse.BooleanOptionalAction,
         default=True,
         help="Whether to use the Lagrange multiplier for CQL.",
     )
     parser.add_argument(
         "--calibrated",
-        type=bool,
+        action=argparse.BooleanOptionalAction,
         default=True,
         help="Whether to use calibration for CQL.",
     )
