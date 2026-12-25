@@ -769,15 +769,20 @@ class RandomActor(AbstractContinuousActorProbabilistic, AbstractDiscreteActor):
         batch_size = len(obs)
         if isinstance(self.action_space, spaces.Box):
             action = np.stack([self.action_space.sample() for _ in range(batch_size)])
+            # torch.Tensor would round to float32, which can leave the space
+            return torch.from_numpy(action), state
         else:
             # Discrete Actors currently return an n-dimensional array of probabilities for each action
             action = 1 / self.action_space.n * np.ones((batch_size, self.action_space.n))
         return torch.Tensor(action), state
 
     def compute_action_batch(self, obs: TObs) -> torch.Tensor:
-        if self.is_discrete:
+        space = self.action_space
+        if isinstance(space, spaces.Discrete):
             # Different from forward which returns discrete probabilities, see comment there
-            assert isinstance(self.action_space, spaces.Discrete)  # for mypy
-            return torch.from_numpy(np.random.randint(self.action_space.n, size=len(obs)))
+            low = int(space.start)
+            return torch.from_numpy(
+                np.random.randint(low, low + int(space.n), size=len(obs), dtype=np.int64)
+            )
         else:
             return self.forward(obs)[0]

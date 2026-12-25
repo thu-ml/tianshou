@@ -1137,6 +1137,10 @@ class RandomActionPolicy(Policy):
         act, next_state = self.actor.compute_action_batch(batch.obs), state
         return cast(ActStateBatchProtocol, Batch(act=act, state=next_state))
 
+    def map_action(self, act: TArr) -> np.ndarray:
+        """Gives the environment its own copy of the action, in the dtype of the action space."""
+        return np.array(super().map_action(act), dtype=self.action_space.dtype, copy=True)
+
 
 @njit
 def _gae(
