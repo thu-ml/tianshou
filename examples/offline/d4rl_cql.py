@@ -78,7 +78,7 @@ def get_args() -> argparse.Namespace:
     parser.add_argument(
         "--auto_alpha",
         default=True,
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
         help="Whether to use automatic entropy tuning.",
     )
     parser.add_argument(

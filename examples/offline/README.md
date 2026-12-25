@@ -40,6 +40,10 @@ using the d4rl dataset.
 | HalfCheetah-v2 | halfcheetah-expert-v2 | 2864.37 | `python3 d4rl_cql.py --task HalfCheetah-v2 --expert-data-task halfcheetah-expert-v2` |
 | HalfCheetah-v2 | halfcheetah-medium-v2 | 6505.41 | `python3 d4rl_cql.py --task HalfCheetah-v2 --expert-data-task halfcheetah-medium-v2` |
 
+`--no-calibrated`, `--no-with_lagrange` and `--no-auto_alpha` switch these options off. `--calibrated`
+and `--with_lagrange` no longer take a value. `--calibrated False` used to leave the option on, so to
+repeat such a run, leave it out.
+
 ### TD3+BC
 
 | Environment    | Dataset               | CQL      | Parameters                                                                              |

@@ -133,7 +133,7 @@ def get_args() -> argparse.Namespace:
     parser.add_argument("--actor_lr", type=float, default=1e-3)
     parser.add_argument("--critic_lr", type=float, default=1e-3)
     parser.add_argument("--alpha", type=float, default=0.2)
-    parser.add_argument("--auto_alpha", default=True, action="store_true")
+    parser.add_argument("--auto_alpha", action=argparse.BooleanOptionalAction, default=True)
     parser.add_argument("--alpha_lr", type=float, default=1e-3)
     parser.add_argument("--cql_alpha_lr", type=float, default=1e-3)
     parser.add_argument("--start_timesteps", type=int, default=10000)
