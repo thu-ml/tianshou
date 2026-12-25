@@ -303,13 +303,7 @@ class SAC(
 
     def _update_with_batch(self, batch: RolloutBatchProtocol) -> TSACTrainingStats:  # type: ignore
         # critic 1&2
-        td1, critic1_loss = self._minimize_critic_squared_loss(
-            batch, self.critic, self.critic_optim
-        )
-        td2, critic2_loss = self._minimize_critic_squared_loss(
-            batch, self.critic2, self.critic2_optim
-        )
-        batch.weight = (td1.abs() + td2.abs()) / 2.0  # prio-buffer
+        critic1_loss, critic2_loss = self._update_critics(batch)
 
         # actor
         obs_result = self.policy(batch)
