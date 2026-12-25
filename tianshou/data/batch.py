@@ -426,7 +426,10 @@ class BatchProtocol(Protocol):
         dtype: torch.dtype | None = None,
         device: str | int | torch.device = "cpu",
     ) -> Self:
-        """Change all numpy.ndarray to torch.Tensor and return a new Batch."""
+        """Change all numpy.ndarray to torch.Tensor and return a new Batch.
+
+        If ``dtype`` is given, all values are converted to it, including integer and boolean ones.
+        """
         raise ProtocolCalledException
 
     def to_torch_(
@@ -434,7 +437,10 @@ class BatchProtocol(Protocol):
         dtype: torch.dtype | None = None,
         device: str | int | torch.device = "cpu",
     ) -> None:
-        """Change all numpy.ndarray to torch.Tensor in-place."""
+        """Change all numpy.ndarray to torch.Tensor in-place.
+
+        If ``dtype`` is given, all values are converted to it, including integer and boolean ones.
+        """
         raise ProtocolCalledException
 
     def cat_(self, batches: Self | Sequence[dict | Self]) -> None:
@@ -928,8 +934,8 @@ class Batch(BatchProtocol):
             device = torch.device(device)
 
         def arr_to_torch(arr: TArr) -> TArr:
-            if isinstance(arr, np.ndarray):
-                return torch.from_numpy(arr).to(device)
+            if isinstance(arr, np.ndarray | np.generic):
+                arr = torch.from_numpy(np.asanyarray(arr))
 
             # TODO: simplify
             if (
