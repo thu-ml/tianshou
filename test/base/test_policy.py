@@ -17,7 +17,7 @@ from tianshou.algorithm.modelfree.reinforce import ProbabilisticActorPolicy
 from tianshou.algorithm.modelfree.sac import SACPolicy
 from tianshou.algorithm.multiagent.marl import MultiAgentPolicy
 from tianshou.algorithm.optim import AdamOptimizerFactory
-from tianshou.data import Batch, Collector, CollectStats, VectorReplayBuffer
+from tianshou.data import Batch, Collector, CollectStats, ReplayBuffer, VectorReplayBuffer
 from tianshou.env import DummyVectorEnv
 from tianshou.exploration import GaussianNoise
 from tianshou.utils.net.common import Net
@@ -114,46 +114,58 @@ class TestPolicyBasics:
         assert len(set(map(_to_hashable, actions))) == 1
 
     @staticmethod
-    def test_random_policy_discrete_actions() -> None:
-        action_space = gym.spaces.Discrete(3)
-        policy = RandomActionPolicy(action_space=action_space)
+    @pytest.mark.parametrize("start", [0, 2**53 + 1])
+    def test_random_policy_discrete_actions(start: int) -> None:
+        space = gym.spaces.Discrete(3, start=start, seed=42)
+        policy = RandomActionPolicy(space)
+        obs = np.zeros((10, 2))
+        # the actor's forward returns probabilities, in compliance with the overall discrete actor
+        torch.testing.assert_close(policy.actor(obs)[0], torch.full((len(obs), 3), 1 / 3))
 
-        # forward of actor returns discrete probabilities, in compliance with the overall discrete actor
-        action_probs = policy.actor(np.zeros((10, 2)))[0]
-        assert np.allclose(action_probs, 1 / 3 * np.ones((10, 3)))
+        state = np.random.get_state()
+        try:
+            np.random.seed(42)  # draws every action in both cases below
+            single = [policy.compute_action(o) for o in obs]
+            raw = policy(Batch(obs=obs)).act
+        finally:
+            np.random.set_state(state)
 
-        actions = []
-        for _ in range(10):
-            action = policy.compute_action(np.array([0]))
-            assert action_space.contains(action)
-            actions.append(action)
-
-        # not all actions are the same
-        assert len(set(actions)) > 1
-
-        # test batched forward
-        action_batch = policy(Batch(obs=np.zeros((10, 2))))
-        assert action_batch.act.shape == (10,)
-        assert len(set(action_batch.act.tolist())) > 1
+        mapped = policy.map_action(raw)
+        assert mapped.shape == (len(obs),)
+        np.testing.assert_array_equal(mapped, np.asarray(raw))
+        assert all(map(space.contains, [*single, *mapped]))
+        assert set(single) == set(mapped) == {start, start + 1, start + 2}
 
     @staticmethod
     def test_random_policy_continuous_actions() -> None:
-        action_space = gym.spaces.Box(low=-1, high=1, shape=(3,))
-        policy = RandomActionPolicy(action_space=action_space)
+        space = gym.spaces.Box(0, 10, shape=(3,), dtype=np.float64, seed=0)
+        policy = RandomActionPolicy(space)
+        expected = np.stack([space.sample() for _ in range(4)])
+        space.seed(0)
+        obs = np.zeros((2, 2))
+        single = np.array([policy.compute_action(o) for o in obs])
+        np.testing.assert_array_equal(single, expected[:2], strict=True)
+        mapped = policy.map_action(policy(Batch(obs=obs)).act)
+        np.testing.assert_array_equal(mapped, expected[2:], strict=True)
 
-        actions = []
-        for _ in range(10):
-            action = policy.compute_action(np.array([0]))
-            assert action_space.contains(action)
-            actions.append(action)
+    @staticmethod
+    @pytest.mark.parametrize("env_id", ["CartPole-v1", "Pendulum-v1"])
+    def test_random_policy_collects_replayable_actions(env_id: str) -> None:
+        class NegateInPlace(gym.ActionWrapper):
+            def action(self, action: np.ndarray) -> np.ndarray:
+                return np.negative(action, out=action)
 
-        # not all actions are the same
-        assert len(set(map(_to_hashable, actions))) > 1
-
-        # test batched forward
-        action_batch = policy(Batch(obs=np.zeros((10, 2))))
-        assert action_batch.act.shape == (10, 3)
-        assert len(set(map(_to_hashable, action_batch.act))) > 1
+        with gym.make(env_id) as env:
+            if isinstance(env.action_space, gym.spaces.Box):
+                env = NegateInPlace(env)
+            env.action_space.seed(4)  # Pendulum's first sampled torque exceeds 1
+            buffer = ReplayBuffer(1)
+            collector = Collector[CollectStats](RandomActionPolicy(env.action_space), env, buffer)
+            collector.collect(n_step=1, reset_before_collect=True, gym_reset_kwargs={"seed": 0})
+            (action,) = buffer.act
+            assert env.action_space.contains(action)
+            env.reset(seed=0)
+            np.testing.assert_array_equal(env.step(action.copy())[0], buffer.obs_next[0])
 
 
 @pytest.mark.parametrize("action_scaling", [True, False])
