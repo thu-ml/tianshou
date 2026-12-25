@@ -30,10 +30,10 @@
   absolute value of the signed sum, so errors of opposite sign in different branches cancelled:
   a transition with branch errors `(2, -2)` got priority `eps` instead of `4` and was almost
   never replayed.
-* `RandomActionPolicy` now returns integer actions for discrete spaces, so it can be used in a
-  collector; environments such as `CartPole-v1` rejected its floats. It also respects the `start`
-  of the space. For `Box` spaces its samples are no longer clipped to `[-1, 1]` or rounded to
-  `float32`: with `Box(0, 10)`, nine out of ten actions were exactly 1.
+* `RandomActionPolicy` now sends integers to CartPole and respects `Discrete.start`
+  within the `int64` range. `Box` samples keep their dtype and range, so Pendulum can
+  now apply torques above 1. If you resume with a `float64` action space, check that
+  `buffer.act.dtype` is also `float64`. `buffer.reset()` keeps the existing dtype.
 * `ExperimentBuilder.with_score_function` lets on-policy and off-policy experiments
   select the best model and stop training using a custom score. Each experiment
   keeps the callbacks configured when it was built.

@@ -116,27 +116,25 @@ class TestPolicyBasics:
     @staticmethod
     @pytest.mark.parametrize("start", [0, 2**53 + 1])
     def test_random_policy_discrete_actions(start: int) -> None:
-        action_space = gym.spaces.Discrete(3, start=start)
-        policy = RandomActionPolicy(action_space=action_space)
+        space = gym.spaces.Discrete(3, start=start, seed=42)
+        policy = RandomActionPolicy(space)
+        obs = np.zeros((10, 2))
+        # the actor's forward returns probabilities, in compliance with the overall discrete actor
+        torch.testing.assert_close(policy.actor(obs)[0], torch.full((len(obs), 3), 1 / 3))
 
-        # forward of actor returns discrete probabilities, in compliance with the overall discrete actor
-        action_probs = policy.actor(np.zeros((10, 2)))[0]
-        assert np.allclose(action_probs, 1 / 3 * np.ones((10, 3)))
+        state = np.random.get_state()
+        try:
+            np.random.seed(42)  # draws every action in both cases below
+            single = [policy.compute_action(o) for o in obs]
+            raw = policy(Batch(obs=obs)).act
+        finally:
+            np.random.set_state(state)
 
-        actions = []
-        for _ in range(10):
-            action = policy.compute_action(np.array([0]))
-            assert action_space.contains(action)
-            actions.append(action)
-
-        # not all actions are the same
-        assert len(set(actions)) > 1
-
-        # test batched forward
-        action_batch = policy(Batch(obs=np.zeros((10, 2))))
-        assert action_batch.act.shape == (10,)
-        assert len(set(action_batch.act.tolist())) > 1
-        assert all(map(action_space.contains, policy.map_action(action_batch.act)))
+        mapped = policy.map_action(raw)
+        assert mapped.shape == (len(obs),)
+        np.testing.assert_array_equal(mapped, np.asarray(raw))
+        assert all(map(space.contains, [*single, *mapped]))
+        assert set(single) == set(mapped) == {start, start + 1, start + 2}
 
     @staticmethod
     def test_random_policy_continuous_actions() -> None:
