@@ -818,11 +818,13 @@ class TestBatchConversions:
 
     @staticmethod
     def test_to_torch_single_row() -> None:
-        row = Batch(a=np.array([0.5, 1.5]), b={"c": np.array([[1, 2], [3, 4]])})[1]
-        row.to_torch_(dtype=torch.float32)
-        assert row.a.dtype == row.b.c.dtype == torch.float32
-        assert row.a.item() == 1.5
-        assert row.b.c.tolist() == [3.0, 4.0]
+        a = np.array([0.5, 1.5], dtype=np.float32)
+        row = Batch(a=a, b={"c": np.array([[1.0, 2.0], [3.0, 4.0]])})[1]
+        assert isinstance(row.a, np.float32)
+        row.to_torch_(dtype=torch.long)
+        assert row.a.dtype == row.b.c.dtype == torch.long
+        assert row.a.item() == 1
+        assert row.b.c.tolist() == [3, 4]
 
     @staticmethod
     def test_apply_array_func() -> None:

@@ -26,10 +26,9 @@ from tianshou.utils.space_info import SpaceInfo
 from tianshou.utils.torch_utils import policy_within_training_step
 
 
-def make_cql(device: str = "cpu", critic: torch.nn.Module | None = None) -> CQL:
+def make_cql(device: str = "cpu") -> CQL:
     actor = ContinuousActorProbabilistic(preprocess_net=Net(state_shape=1), action_shape=1)
-    if critic is None:
-        critic = ContinuousCritic(preprocess_net=Net(state_shape=1, action_shape=1, concat=True))
+    critic = torch.nn.Bilinear(1, 1, 1)  # requires inputs of its own dtype
     optim = AdamOptimizerFactory()
     return CQL(
         policy=SACPolicy(actor=actor.to(device), action_space=gym.spaces.Box(-1.0, 1.0, (1,))),
@@ -105,6 +104,12 @@ def test_cql_penalty_and_gradients_per_state(calibrated: bool) -> None:
     torch.testing.assert_close(score_grad[2:], weights[2:] / (2 * totals[1]))
 
 
+MPS = pytest.param(
+    "mps",
+    marks=pytest.mark.skipif(not torch.backends.mps.is_available(), reason="needs MPS"),
+)
+
+
 @pytest.mark.parametrize(
     "device",
     [
@@ -113,10 +118,7 @@ def test_cql_penalty_and_gradients_per_state(calibrated: bool) -> None:
             "cuda",
             marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA"),
         ),
-        pytest.param(
-            "mps",
-            marks=pytest.mark.skipif(not torch.backends.mps.is_available(), reason="needs MPS"),
-        ),
+        MPS,
     ],
 )
 def test_cql_lagrange_multiplier_is_optimized_on_policy_device(device: str) -> None:
@@ -126,18 +128,8 @@ def test_cql_lagrange_multiplier_is_optimized_on_policy_device(device: str) -> N
     assert optimized.device.type == device
 
 
-class LinearCritic(torch.nn.Module):
-    """Uses its inputs as they are, without converting them to float32."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.linear = torch.nn.Linear(2, 1)
-
-    def forward(self, obs: torch.Tensor, act: torch.Tensor) -> torch.Tensor:
-        return self.linear(torch.cat([obs, act], dim=1))
-
-
-def test_cql_update_with_float64_data() -> None:
+@pytest.mark.parametrize("device", ["cpu", MPS])
+def test_cql_update_with_float64_data(device: str) -> None:
     buffer = ReplayBuffer(4)
     for i in range(4):
         obs, act = np.array([i / 4]), np.array([0.5])
@@ -146,7 +138,7 @@ def test_cql_update_with_float64_data() -> None:
         )
     assert buffer.obs.dtype == buffer.act.dtype == np.float64
 
-    algorithm = make_cql(critic=LinearCritic())
+    algorithm = make_cql(device)
     algorithm.process_buffer(buffer)
     with policy_within_training_step(algorithm.policy):
         algorithm.update(buffer, sample_size=0)  # all transitions, in order

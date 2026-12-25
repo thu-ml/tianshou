@@ -936,17 +936,7 @@ class Batch(BatchProtocol):
         def arr_to_torch(arr: TArr) -> TArr:
             if isinstance(arr, np.ndarray | np.generic):
                 arr = torch.from_numpy(np.asanyarray(arr))
-
-            # TODO: simplify
-            if (
-                (dtype is not None and arr.dtype != dtype)
-                or arr.device.type != device.type
-                or device.index != arr.device.index
-            ):
-                if dtype is not None:
-                    arr = arr.type(dtype)
-                return arr.to(device)
-            return arr
+            return arr.to(dtype=dtype).to(device)
 
         self.apply_values_transform(arr_to_torch, inplace=True)
 
