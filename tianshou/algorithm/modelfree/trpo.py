@@ -65,9 +65,8 @@ class TRPO(NPG):
             regular policy gradients, natural gradients already account for the local geometry of
             the parameter space, making this step size more robust to different parameterizations.
             Typically set between 0.1 and 1.0 for most reinforcement learning tasks.
-        :param advantage_normalization: whether to do per mini-batch advantage
-            normalization. A single advantage is left unchanged because its sample
-            standard deviation is undefined.
+        :param advantage_normalization: whether to normalize advantages across the rollout.
+            A rollout with one transition keeps its raw advantage.
         :param gae_lambda: the lambda parameter in [0, 1] for generalized advantage estimation (GAE).
             Controls the bias-variance tradeoff in advantage estimates, acting as a
             weighting factor for combining different n-step advantage estimators. Higher values
@@ -155,43 +154,44 @@ class TRPO(NPG):
                     0,
                     keepdim=True,
                 )
-                # the curvature is 0 only if there is no policy gradient and thus no direction
-                step_size = torch.where(
-                    curvature > 0,
-                    torch.sqrt(2 * self.max_kl / curvature),
-                    torch.zeros_like(curvature),
-                )
 
-                # stepsize: linesearch stepsize
-                with torch.no_grad():
-                    flat_params = torch.cat(
-                        [param.data.view(-1) for param in self.policy.actor.parameters()],
-                    )
-                    for i in range(self.max_backtracks):
-                        new_flat_params = flat_params + step_size * search_direction
-                        self._set_from_flat_params(self.policy.actor, new_flat_params)
-                        # calculate kl and if in bound, loss actually down
-                        new_dist = self.policy(minibatch).dist
-                        new_dratio = (
-                            (new_dist.log_prob(minibatch.act) - minibatch.logp_old).exp().float()
+                if curvature > 0:
+                    # taking the root first keeps the step finite for a tiny curvature
+                    step_size = (2 * self.max_kl) ** 0.5 * curvature.rsqrt()
+
+                    # stepsize: linesearch stepsize
+                    with torch.no_grad():
+                        flat_params = torch.cat(
+                            [param.data.view(-1) for param in self.policy.actor.parameters()],
                         )
-                        new_dratio = new_dratio.reshape(new_dratio.size(0), -1).transpose(0, 1)
-                        new_actor_loss = -(new_dratio * minibatch.adv).mean()
-                        kl = kl_divergence(old_dist, new_dist).mean()
+                        for i in range(self.max_backtracks):
+                            new_flat_params = flat_params + step_size * search_direction
+                            self._set_from_flat_params(self.policy.actor, new_flat_params)
+                            # calculate kl and if in bound, loss actually down
+                            new_dist = self.policy(minibatch).dist
+                            new_log_prob = new_dist.log_prob(minibatch.act)
+                            new_dratio = (new_log_prob - minibatch.logp_old).exp().float()
+                            new_dratio = new_dratio.reshape(new_dratio.size(0), -1).transpose(0, 1)
+                            new_actor_loss = -(new_dratio * minibatch.adv).mean()
+                            kl = kl_divergence(old_dist, new_dist).mean()
 
-                        if kl < self.max_kl and new_actor_loss < actor_loss:
-                            if i > 0:
-                                warnings.warn(f"Backtracking to step {i}.")
-                            break
-                        if i < self.max_backtracks - 1:
-                            step_size = step_size * self.backtrack_coeff
-                        else:
-                            self._set_from_flat_params(self.policy.actor, flat_params)
-                            step_size = torch.tensor([0.0])
-                            warnings.warn(
-                                "Line search failed! It seems hyperparamters"
-                                " are poor and need to be changed.",
-                            )
+                            if kl < self.max_kl and new_actor_loss < actor_loss:
+                                if i > 0:
+                                    warnings.warn(f"Backtracking to step {i}.")
+                                break
+                            if i < self.max_backtracks - 1:
+                                step_size = step_size * self.backtrack_coeff
+                            else:
+                                self._set_from_flat_params(self.policy.actor, flat_params)
+                                step_size = torch.tensor([0.0])
+                                warnings.warn(
+                                    "Line search failed! It seems hyperparamters"
+                                    " are poor and need to be changed.",
+                                )
+                else:
+                    # there is no direction to search in, so the actor stays as it is
+                    step_size = torch.zeros_like(curvature)
+                    kl = torch.zeros_like(kl)
 
                 # optimize critic
                 for _ in range(self.optim_critic_iters):

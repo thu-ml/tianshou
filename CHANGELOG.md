@@ -46,7 +46,8 @@
 * `NPG` and `TRPO` no longer turn the actor's parameters into NaN when all advantages in a batch
   are equal, e.g. zero rewards with a critic that predicts zero, or when the batch has a single
   transition. A single advantage is not normalized, as in `PPO`, and a batch without a policy
-  gradient leaves the actor unchanged.
+  gradient leaves the actor unchanged while the critic still learns. The updates also stay finite
+  when the policy is saturated and its gradient is close to the smallest representable number.
 * `BranchingNet` passes flattened observations to its heads when `common_hidden_sizes`
   is omitted or empty. It defaults to one branch and rejects nonpositive values of
   `num_branches` and `action_per_branch` at construction.

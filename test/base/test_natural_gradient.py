@@ -7,51 +7,84 @@ from tianshou.algorithm.modelfree.reinforce import DiscreteActorPolicy
 from tianshou.algorithm.optim import AdamOptimizerFactory
 from tianshou.data import Batch, ReplayBuffer
 from tianshou.utils.net.common import Net
-from tianshou.utils.net.discrete import DiscreteActor, DiscreteCritic
+from tianshou.utils.net.discrete import DiscreteCritic
 from tianshou.utils.torch_utils import policy_within_training_step
 
 
-def _update_actor(
-    algorithm_class: type[NPG], num_transitions: int, advantage_normalization: bool, reward: float
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """Return the action probabilities before and after an update on terminal transitions."""
-    torch.manual_seed(0)
-    actor = DiscreteActor(preprocess_net=Net(state_shape=1), action_shape=2, softmax_output=False)
+def _update(
+    algorithm_class: type[NPG],
+    acts: list[int],
+    rewards: list[float],
+    advantage_normalization: bool = True,
+    logits: tuple[float, float] = (0.0, 0.0),
+) -> tuple[torch.Tensor, float]:
+    """Update on terminal transitions with observation 0, starting from a critic that predicts 0.
+
+    :return: the logits and the critic's prediction after the update.
+    """
+    actor = Net(state_shape=1, action_shape=2)
     critic = DiscreteCritic(preprocess_net=Net(state_shape=1))
-    for param in critic.parameters():
-        torch.nn.init.zeros_(param)  # predicts 0, so each advantage is the reward
+    for param in (*actor.parameters(), *critic.parameters()):
+        torch.nn.init.zeros_(param)
+    *_, bias = actor.parameters()
+    bias.data.copy_(torch.tensor(logits))
     algorithm = algorithm_class(
         policy=DiscreteActorPolicy(actor=actor, action_space=gym.spaces.Discrete(2)),
         critic=critic,
         optim=AdamOptimizerFactory(),
         advantage_normalization=advantage_normalization,
     )
-    buffer = ReplayBuffer(num_transitions)
-    for _ in range(num_transitions):
+    buffer = ReplayBuffer(len(acts))
+    for act, rew in zip(acts, rewards, strict=True):
         buffer.add(
-            Batch(obs=[1.0], obs_next=[1.0], act=0, rew=reward, terminated=True, truncated=False)
+            Batch(obs=[0.0], obs_next=[0.0], act=act, rew=rew, terminated=True, truncated=False)
         )
-    obs = torch.ones(1, 1)
     with policy_within_training_step(algorithm.policy):
-        before = actor(obs)[0].softmax(-1).detach()
         algorithm.update(buffer, batch_size=None, repeat=1)
-        after = actor(obs)[0].softmax(-1).detach()
-    return before, after
+    obs = torch.zeros(1, 1)
+    with torch.no_grad():
+        return actor(obs)[0][0], critic(obs).item()
 
 
-@pytest.mark.filterwarnings("ignore:Line search failed")
 @pytest.mark.parametrize("algorithm_class", [NPG, TRPO])
-@pytest.mark.parametrize("advantage_normalization", [True, False])
-def test_equal_zero_advantages_leave_the_policy_unchanged(
-    algorithm_class: type[NPG], advantage_normalization: bool
+@pytest.mark.parametrize(
+    ("acts", "reward", "advantage_normalization"),
+    [
+        pytest.param([0] * 4, 0.0, True, id="zero-normalized"),
+        pytest.param([0] * 4, 0.0, False, id="zero"),
+        pytest.param([0] * 7, 0.1, True, id="mean-is-rounded"),
+        pytest.param([0, 1], 1.0, False, id="gradients-cancel"),
+    ],
+)
+def test_no_policy_gradient_leaves_the_actor_unchanged(
+    algorithm_class: type[NPG], acts: list[int], reward: float, advantage_normalization: bool
 ) -> None:
-    before, after = _update_actor(algorithm_class, 4, advantage_normalization, reward=0.0)
-    torch.testing.assert_close(after, before, rtol=0, atol=0)
+    logits, value = _update(algorithm_class, acts, [reward] * len(acts), advantage_normalization)
+    assert logits.tolist() == [0.0, 0.0]
+    # the critic must still learn
+    assert value > 0 if reward else value == 0
 
 
 @pytest.mark.parametrize("algorithm_class", [NPG, TRPO])
 def test_single_transition_uses_the_unnormalized_advantage(algorithm_class: type[NPG]) -> None:
-    before, after = _update_actor(algorithm_class, 1, True, reward=1.0)
-    _, reference = _update_actor(algorithm_class, 1, False, reward=1.0)
-    assert after[0, 0] > before[0, 0]
-    torch.testing.assert_close(after, reference)
+    logits, _ = _update(algorithm_class, [0], [1.0])
+    reference, _ = _update(algorithm_class, [0], [1.0], advantage_normalization=False)
+    assert logits[0] > logits[1]
+    torch.testing.assert_close(logits, reference)
+
+
+@pytest.mark.parametrize("algorithm_class", [NPG, TRPO])
+def test_tiny_unequal_advantages_are_normalized(algorithm_class: type[NPG]) -> None:
+    logits, _ = _update(algorithm_class, [0, 1], [1e-9, -1e-9])
+    reference, _ = _update(algorithm_class, [0, 1], [1.0, -1.0])
+    assert logits[0] > logits[1]
+    torch.testing.assert_close(logits, reference)
+
+
+@pytest.mark.filterwarnings("ignore:Line search failed")
+@pytest.mark.parametrize("algorithm_class", [NPG, TRPO])
+@pytest.mark.parametrize("logit", [-48.0, -51.0])
+def test_saturated_policy_stays_finite(algorithm_class: type[NPG], logit: float) -> None:
+    logits, value = _update(algorithm_class, [0], [1.0], logits=(0.0, logit))
+    assert logits.isfinite().all()
+    assert value > 0
