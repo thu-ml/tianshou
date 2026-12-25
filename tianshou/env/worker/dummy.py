@@ -20,10 +20,13 @@ class DummyEnvWorker(EnvWorker):
         env = self.env
         while True:
             try:
-                # Look the method up on the type, because gymnasium 0.28 wrappers do not have it but
-                # forward to that of the wrapped environment.
-                get_wrapper_attr = getattr(type(env), "get_wrapper_attr", None)
-                return getattr(env, key) if get_wrapper_attr is None else get_wrapper_attr(env, key)
+                # Bypass __getattr__, through which gymnasium 0.28 wrappers, which do not have this
+                # method, would return that of the wrapped environment.
+                get_wrapper_attr = env.__getattribute__("get_wrapper_attr")
+            except AttributeError:
+                get_wrapper_attr = None
+            try:
+                return getattr(env, key) if get_wrapper_attr is None else get_wrapper_attr(key)
             except AttributeError:
                 if not isinstance(env, gym.Wrapper):
                     break

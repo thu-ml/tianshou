@@ -244,17 +244,26 @@ def test_attr_unwrapped() -> None:
     env = gym.wrappers.TimeAwareObservation(gym.make("CartPole-v1"))
     with closing(DummyVectorEnv([lambda: env])) as training_envs:
         assert training_envs.observation_space == [env.observation_space]
-        training_envs.set_env_attr("test_attribute", 1337)
-        assert training_envs.get_env_attr("test_attribute") == [1337]
-        assert hasattr(env.unwrapped, "test_attribute")
-        # gymnasium 0.28 wrappers do not forward names that start with an underscore
-        training_envs.set_env_attr("_test_attribute", 1337)
-        assert training_envs.get_env_attr("_test_attribute") == [1337]
-        # the counter of the TimeLimit wrapper, not the value written to the unwrapped environment
         training_envs.reset(seed=0)
         training_envs.step(np.array([0]))
-        training_envs.set_env_attr("_elapsed_steps", 7)
-        assert training_envs.get_env_attr("_elapsed_steps") == [1]
+        # gymnasium 0.28 wrappers do not forward names that start with an underscore, and the TimeLimit
+        # wrapper has its own _elapsed_steps, which is 1 after one step
+        for key, expected in (("tag", 7), ("_tag", 7), ("_elapsed_steps", 1)):
+            training_envs.set_env_attr(key, 7)
+            assert getattr(env.unwrapped, key) == 7
+            assert training_envs.get_env_attr(key) == [expected]
+
+
+def test_attr_delegated_lookup() -> None:
+    class DelegatingWrapper(gym.Wrapper):
+        @property
+        def get_wrapper_attr(self) -> Callable[[str], Any]:
+            env: Any = self.env
+            return env.get_wrapper_attr
+
+    env = DelegatingWrapper(gym.make("CartPole-v1"))
+    with closing(DummyVectorEnv([lambda: env])) as training_envs:
+        assert training_envs.action_space == [env.action_space]
 
 
 def test_env_obs_dtype() -> None:
