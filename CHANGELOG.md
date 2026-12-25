@@ -163,6 +163,14 @@
 * Adding two `Batch` objects with `+` or `+=` now matches fields by name at each level.
   Different key orders used to silently mix up values. Unmatched names raise `ValueError`.
   At a matching key, `Batch()` on the left stays empty. Adding a number is unchanged.
+* `Batch.to_torch(dtype=...)` and `Batch.to_torch_(dtype=...)` now convert NumPy values to the
+  requested dtype, not only tensors. The same holds for `to_torch` and `to_torch_as` when given
+  a `Batch` or `dict`. `BCQ` and `CQL` updates now cast `float64` replay data, including
+  CQL calibration returns, to `float32` before the device transfer. This fixes dtype errors
+  on MPS and with `float32` critics. Training traces may change.
+  Integer and boolean fields are cast too. For embeddings, remap large IDs to small indices
+  before a whole-batch `float32` conversion and cast the indices to `long` in the network.
+  `to_torch_` also accepts NumPy scalars from indexed rows such as `batch[0]`.
 * `LRSchedulerFactoryLinear` now keeps the learning rate at zero once the scheduler has been
   stepped more often than its parameters imply. Off-policy trainers step it once per gradient
   step, so with more than one gradient step per collection step the rate used to turn negative

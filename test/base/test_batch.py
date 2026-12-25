@@ -446,7 +446,7 @@ def test_utils_to_torch_numpy() -> None:
     a_torch_double = to_torch(batch.a, dtype=torch.float64)
     assert a_torch_double.dtype == torch.float64
     batch_torch_float = to_torch(batch, dtype=torch.float32)
-    assert batch_torch_float.a.dtype == torch.float64
+    assert batch_torch_float.a.dtype == torch.float32
     assert batch_torch_float.b.c.dtype == torch.float32
     assert batch_torch_float.b.d.dtype == torch.float32
     data_list = [float("nan"), 1]
@@ -791,6 +791,40 @@ class TestBatchConversions:
         assert id_batch == id(batch)
         assert isinstance(batch.b, torch.Tensor)
         assert isinstance(batch.c.d, torch.Tensor)
+
+    @staticmethod
+    @pytest.mark.parametrize("inplace", [False, True])
+    def test_to_torch_converts_to_dtype(inplace: bool) -> None:
+        batch = Batch(
+            a=np.float64(0.5),
+            b=np.array([[0.5, 1.5]], dtype=np.float64),
+            c={"d": np.array([1, 2]), "e": torch.tensor([2.5], dtype=torch.float64)},
+        )
+        if inplace:
+            result = batch
+            result.to_torch_(dtype=torch.float32)
+        else:
+            result = batch.to_torch(dtype=torch.float32)
+            assert isinstance(batch.b, np.ndarray)
+            assert batch.b.dtype == np.float64
+        for actual, expected in [
+            (result.a, 0.5),
+            (result.b, [[0.5, 1.5]]),
+            (result.c.d, [1.0, 2.0]),
+            (result.c.e, [2.5]),
+        ]:
+            assert actual.dtype == torch.float32
+            assert actual.tolist() == expected
+
+    @staticmethod
+    def test_to_torch_single_row() -> None:
+        a = np.array([0.5, 1.5], dtype=np.float32)
+        row = Batch(a=a, b={"c": np.array([[1.0, 2.0], [3.0, 4.0]])})[1]
+        assert isinstance(row.a, np.float32)
+        row.to_torch_(dtype=torch.long)
+        assert row.a.dtype == row.b.c.dtype == torch.long
+        assert row.a.item() == 1
+        assert row.b.c.tolist() == [3, 4]
 
     @staticmethod
     def test_apply_array_func() -> None:
