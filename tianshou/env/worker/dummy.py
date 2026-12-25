@@ -15,6 +15,23 @@ class DummyEnvWorker(EnvWorker):
         super().__init__(env_fn)
 
     def get_env_attr(self, key: str) -> Any:
+        # Look the attribute up from the outermost wrapper inwards: wrappers do not forward private
+        # attributes, and since gymnasium v1 they do not forward any.
+        env = self.env
+        while True:
+            try:
+                # Bypass __getattr__, through which gymnasium 0.28 wrappers, which do not have this
+                # method, would return that of the wrapped environment.
+                get_wrapper_attr = env.__getattribute__("get_wrapper_attr")
+            except AttributeError:
+                get_wrapper_attr = None
+            try:
+                return getattr(env, key) if get_wrapper_attr is None else get_wrapper_attr(key)
+            except AttributeError:
+                if not isinstance(env, gym.Wrapper):
+                    break
+                env = env.env
+        # set_env_attr writes to the unwrapped environment, which need not be the innermost layer
         return getattr(self.env.unwrapped, key)
 
     def set_env_attr(self, key: str, value: Any) -> None:

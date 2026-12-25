@@ -176,6 +176,11 @@
   sampling. Pass `random_seed` when creating a buffer to choose its sampling sequence.
   Training traces may change. Older vector checkpoints retain the manager's saved RNG,
   which may still be at the default seed (42).
+* `DummyVectorEnv` now looks up environment attributes from the outermost wrapper inwards instead
+  of on the unwrapped environment, so `action_space` and `observation_space` reflect wrappers such
+  as `ContinuousToDiscrete`, and `Collector.collect(random=True)` samples actions they accept.
+  An attribute defined by a wrapper now takes precedence over one written by `set_env_attr`,
+  which still writes to the unwrapped environment.
 
 ## Documentation
 
