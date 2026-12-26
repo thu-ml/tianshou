@@ -229,3 +229,66 @@ def test_multiagent_policy_inference_without_action_mask(
             np.testing.assert_array_equal(agent_batch.obs_next, original.obs_next.obs[rows])
         else:
             assert "obs_next" not in agent_batch
+
+
+class _TwoAgentEnv(gym.Env):
+    """The agents act in turn. Observations have the format of :class:`PettingZooEnv`."""
+
+    observation_space = gym.spaces.Box(-1.0, 1.0, shape=(1,))
+
+    def __init__(self) -> None:
+        self.action_space = gym.spaces.Box(0.0, 10.0, shape=(2,))
+        self.received: list[np.ndarray] = []
+
+    def _obs(self) -> dict:
+        return {
+            "agent_id": f"agent_{len(self.received) % 2}",
+            "obs": np.zeros(1, dtype=np.float32),
+        }
+
+    def reset(self, *, seed: int | None = None, options: dict | None = None) -> tuple[dict, dict]:
+        super().reset(seed=seed)
+        return self._obs(), {}
+
+    def step(self, action: np.ndarray) -> tuple[dict, np.ndarray, bool, bool, dict]:
+        self.received.append(np.array(action))
+        return self._obs(), np.zeros(2), False, False, {}
+
+
+@pytest.mark.parametrize("random", [False, True])
+def test_collector_maps_actions_with_the_settings_of_each_agent(random: bool) -> None:
+    def create_policy(loc: float, action_scaling: bool) -> ProbabilisticActorPolicy:
+        class Actor(torch.nn.Module):
+            def forward(self, obs: Batch, state: None = None, info: None = None) -> tuple:
+                loc_B2 = torch.full((len(obs), 2), loc)
+                return (loc_B2, torch.ones_like(loc_B2)), state
+
+        return ProbabilisticActorPolicy(
+            actor=Actor(),  # type: ignore[arg-type]
+            dist_fn=lambda loc_scale: Independent(Normal(*loc_scale), 1),
+            deterministic_eval=True,
+            action_space=gym.spaces.Box(0.0, 10.0, shape=(2,)),
+            action_scaling=action_scaling,
+            action_bound_method="clip" if action_scaling else None,
+        )
+
+    policy = MultiAgentPolicy(
+        {
+            "agent_0": create_policy(loc=-0.5, action_scaling=True),
+            "agent_1": create_policy(loc=7.0, action_scaling=False),
+        }
+    )
+    env = _TwoAgentEnv()
+    collector = Collector[CollectStats](
+        policy, DummyVectorEnv([lambda: env]), VectorReplayBuffer(10, 1)
+    )
+    collector.reset()
+    collector.collect(n_step=4, random=random)
+
+    received = np.stack(env.received)
+    stored = collector.buffer[:].act
+    if not random:
+        np.testing.assert_allclose(received[:, 0], [2.5, 7.0, 2.5, 7.0])
+    # agent_0 stores its actions in [-1, 1], agent_1 in the range of the action space
+    np.testing.assert_allclose(stored[::2], received[::2] / 5.0 - 1.0, atol=1e-5)
+    np.testing.assert_allclose(stored[1::2], received[1::2], atol=1e-5)

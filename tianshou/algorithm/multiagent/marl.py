@@ -14,7 +14,7 @@ from tianshou.algorithm.algorithm_base import (
     TrainingStats,
 )
 from tianshou.data import Batch, ReplayBuffer
-from tianshou.data.batch import BatchProtocol, IndexType
+from tianshou.data.batch import BatchProtocol, IndexType, TArr
 from tianshou.data.types import ActBatchProtocol, ObsBatchProtocol, RolloutBatchProtocol
 
 try:
@@ -101,6 +101,42 @@ class MultiAgentPolicy(Policy):
                 continue
             act[agent_index] = policy.add_exploration_noise(act[agent_index], batch[agent_index])
         return act
+
+    @override
+    def map_action_for_obs(self, act: TArr, batch: ObsBatchProtocol) -> np.ndarray:
+        """Map each action with the `map_action` method of the agent it belongs to."""
+        return self._map_by_agent(
+            act, batch, lambda policy, agent_act: policy.map_action(agent_act)
+        )
+
+    @override
+    def map_action_inverse_for_obs(self, act: TArr, batch: ObsBatchProtocol) -> np.ndarray:
+        """Map each action with the `map_action_inverse` method of the agent it belongs to."""
+        return self._map_by_agent(
+            act, batch, lambda policy, agent_act: policy.map_action_inverse(agent_act)
+        )
+
+    def _map_by_agent(
+        self,
+        act: TArr,
+        batch: ObsBatchProtocol,
+        map_fn: Callable[[Policy, np.ndarray], np.ndarray],
+    ) -> np.ndarray:
+        act = self._action_to_numpy(act)
+        if not isinstance(batch.obs, Batch):
+            raise TypeError(
+                f"here only observations of type Batch are permitted, but got {type(batch.obs)}",
+            )
+        mapped = []
+        for agent_id, policy in self.policies.items():
+            agent_index = np.nonzero(batch.obs.agent_id == agent_id)[0]
+            if len(agent_index) > 0:
+                mapped.append((agent_index, map_fn(policy, act[agent_index])))
+        # The agents' mappings can return different dtypes, e.g. if only some of them scale actions
+        result = act.astype(np.result_type(*(agent_act for _, agent_act in mapped)))
+        for agent_index, agent_act in mapped:
+            result[agent_index] = agent_act
+        return result
 
     def forward(  # type: ignore
         self,

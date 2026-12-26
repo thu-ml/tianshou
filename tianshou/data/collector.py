@@ -766,7 +766,10 @@ class Collector(BaseCollector[TCollectStats], Generic[TCollectStats]):
             # TODO: test whether envpool env explicitly
             except TypeError:  # envpool's action space is not for per-env
                 act_normalized_RA = np.array([self._action_space.sample() for _ in ready_env_ids_R])
-            act_RA = self.policy.map_action_inverse(np.array(act_normalized_RA))
+            act_RA = self.policy.map_action_inverse_for_obs(
+                np.array(act_normalized_RA),
+                cast(ObsBatchProtocol, Batch(obs=last_obs_RO)),
+            )
             policy_R = Batch()
             hidden_state_RH = None
             # TODO: instead use a (uniform) Distribution instance that corresponds to sampling from action_space
@@ -784,7 +787,7 @@ class Collector(BaseCollector[TCollectStats], Generic[TCollectStats]):
             act_RA = to_numpy(act_batch_RA.act)
             if self.exploration_noise:
                 act_RA = self.policy.add_exploration_noise(act_RA, obs_batch_R)
-            act_normalized_RA = self.policy.map_action(act_RA)
+            act_normalized_RA = self.policy.map_action_for_obs(act_RA, obs_batch_R)
 
             # TODO: cleanup the whole policy in batch thing
             # todo policy_R can also be none, check

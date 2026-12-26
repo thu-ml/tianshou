@@ -323,6 +323,27 @@ class Policy(nn.Module, ABC):
 
         return act
 
+    def map_action_for_obs(self, act: TArr, batch: ObsBatchProtocol) -> np.ndarray:
+        """Apply :meth:`map_action` to actions that belong to the given observations.
+
+        The collectors call this method, such that the mapping can depend on the observation.
+        The base implementation ignores the observations.
+
+        :param act: the actions to map, one per observation
+        :param batch: the batch containing the observations in `obs`
+        :return: the actions to send to the environment
+        """
+        return self.map_action(act)
+
+    def map_action_inverse_for_obs(self, act: TArr, batch: ObsBatchProtocol) -> np.ndarray:
+        """Inverse operation to :meth:`map_action_for_obs`, see :meth:`map_action_inverse`.
+
+        :param act: the environment actions to map back, one per observation
+        :param batch: the batch containing the observations in `obs`
+        :return: the actions in the value range of the policy's output
+        """
+        return self.map_action_inverse(act)
+
     def compute_action(
         self,
         obs: ArrayLike,

@@ -78,6 +78,13 @@
   DQN agents use `eps_training`, and agents with `deterministic_eval` can still sample actions.
   Custom loops can use `with policy.within_training_step():`. The existing
   `policy_within_training_step(policy)` call has the same behavior.
+* `Collector` and `AsyncCollector` now map the actions of a `MultiAgentPolicy` with the
+  `action_scaling` and `action_bound_method` of the agent that acts. Both settings used to be
+  ignored: in a continuous PettingZoo environment with action space `Box(0, 1)`, a SAC agent's
+  actions in `[-1, 1]` were sent unscaled. Actions of `collect(random=True)` are now also stored
+  in the agent's own range. To keep the old behavior, e.g. for agents trained with it, create
+  the agents' policies with `action_scaling=False` and, where the policy accepts it,
+  `action_bound_method=None`.
 * `TensorboardLogger` and `WandbLogger` now count `training_interval` and `test_interval` from
   the restored env step after `restore_data()`. When resuming with `resume_from_log=True`, they
   used to log the first training collection and the first test regardless of these intervals.
