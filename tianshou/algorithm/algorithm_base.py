@@ -316,10 +316,14 @@ class Policy(nn.Module, ABC):
             if self.action_scaling:
                 low, high = self.action_space.low, self.action_space.high
                 scale = high - low
-                eps = np.finfo(np.float32).eps.item()
-                scale[scale < eps] += eps
+                scale = np.where(scale == 0, np.ones_like(scale), scale)
                 act = (act - low) * 2.0 / scale - 1.0
             if self.action_bound_method == "tanh":
+                if np.any(np.abs(act) > 1.0):
+                    raise ValueError(
+                        f"The inverse of tanh requires normalized actions in [-1, 1], but got: {act}. "
+                        "If the action space has a different range, use action_scaling=True.",
+                    )
                 # The bounds have an infinite inverse, so use the closest value inside them.
                 act = np.where(np.abs(act) == 1.0, np.nextafter(act, 0.0), act)
                 act = (np.log(1.0 + act) - np.log(1.0 - act)) / 2.0

@@ -74,7 +74,7 @@ class MAPRolloutBatchProtocol(RolloutBatchProtocol, Protocol):
 def _common_dtype(arrays: list[np.ndarray]) -> np.dtype:
     """The dtype for concatenating the arrays, which keeps integers exact."""
     dtype = np.result_type(*(a.dtype for a in arrays))
-    if dtype.kind != "f" or any(a.dtype.kind not in "iu" for a in arrays):
+    if dtype.kind != "f" or any(a.dtype.kind not in "biu" for a in arrays):
         return dtype
     # NumPy promotes int64 and uint64 to float64
     low, high = min(int(a.min()) for a in arrays), max(int(a.max()) for a in arrays)
@@ -119,11 +119,16 @@ class MultiAgentPolicy(Policy):
     def _map_collected_actions(self, act: TArr, obs: TObs, *, inverse: bool) -> np.ndarray:
         """Map each action with the policy of the agent it belongs to.
 
-        If a subclass overrides `map_action` or `map_action_inverse`, its method is used instead.
+        If a subclass overrides `map_action` or `map_action_inverse`, or if action scaling or a bound
+        method is set on this policy itself, its own method is used instead.
+
+        Agents that share a replay buffer should return the same dtype from `map_action_inverse`,
+        because the first stored action determines the dtype of the buffer.
         """
         method_name = "map_action_inverse" if inverse else "map_action"
         method = getattr(self, method_name)
-        if getattr(method, "__func__", None) is not getattr(Policy, method_name):
+        is_overridden = getattr(method, "__func__", None) is not getattr(Policy, method_name)
+        if is_overridden or self.action_scaling or self.action_bound_method is not None:
             return method(act)
         if not isinstance(obs, Batch):
             raise TypeError(
@@ -135,7 +140,7 @@ class MultiAgentPolicy(Policy):
             agent_index = np.nonzero(obs.agent_id == agent_id)[0]
             if len(agent_index) == 0:
                 continue
-            agent_obs = obs[agent_index]
+            agent_obs = obs if len(agent_index) == len(act) else obs[agent_index]
             if not hasattr(agent_obs, "mask") and hasattr(agent_obs, "obs"):  # as in `forward`
                 agent_obs = agent_obs.obs
             agent_act = policy._map_collected_actions(act[agent_index], agent_obs, inverse=inverse)

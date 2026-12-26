@@ -1282,7 +1282,7 @@ class ConstantActionPolicy(Policy):
         self.noise = noise
 
     def add_exploration_noise(self, act: Any, batch: ObsBatchProtocol) -> Any:
-        return act + self.noise
+        return act + self.noise if self.noise else act
 
     def forward(
         self,
@@ -1342,7 +1342,7 @@ class TurnBasedEnv(gym.Env):
 
     def __init__(self, first_agent: str) -> None:
         self.action_space = gym.spaces.Box(
-            np.array([2, 4], np.float32), np.array([6, 12], np.float32)
+            np.array([2.0, 4.0]), np.array([6.0, 12.0]), dtype=np.float64
         )
         self.action_space.sample = lambda *_, **__: np.array([3.0, 10.0])  # type: ignore
         self.agent_id = first_agent
@@ -1355,6 +1355,7 @@ class TurnBasedEnv(gym.Env):
         return self._obs(), {"received": np.zeros(2)}
 
     def step(self, action: np.ndarray) -> tuple[dict, np.ndarray, bool, bool, dict]:
+        assert self.action_space.contains(action)
         self.agent_id = "B" if self.agent_id == "A" else "A"
         return self._obs(), np.zeros(2), False, False, {"received": np.array(action)}
 

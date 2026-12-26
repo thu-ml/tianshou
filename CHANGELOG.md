@@ -84,8 +84,10 @@
   on each agent where supported. If the mapping changes the actions your environment
   receives, use a fresh replay buffer so each stored action has a consistent meaning.
 * `Policy.map_action_inverse` with `action_bound_method="tanh"` now returns finite values for
-  actions at a bound of the action space. With `collect(random=True)`, a `Box` dimension with
-  `low == high` used to store `-inf`.
+  the normalized endpoints -1 and 1. With `collect(random=True)`, a scaled `Box` dimension with
+  `low == high` used to store `-inf`. Normalized actions outside `[-1, 1]` have no inverse and
+  now raise a `ValueError` instead of being stored as NaN. The inverse scaling now also supports
+  `Box` spaces with shape `()` and is exact for very small ranges.
 * `TensorboardLogger` and `WandbLogger` now count `training_interval` and `test_interval` from
   the restored env step after `restore_data()`. When resuming with `resume_from_log=True`, they
   used to log the first training collection and the first test regardless of these intervals.
