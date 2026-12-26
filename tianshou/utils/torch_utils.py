@@ -1,3 +1,4 @@
+import warnings
 from collections.abc import Iterator
 from contextlib import contextmanager
 from copy import deepcopy
@@ -76,16 +77,17 @@ def torch_device(module: torch.nn.Module) -> torch.device:
         return torch.device("cpu")
 
 
-def deepcopy_with_reset_parameters(module: nn.Module) -> nn.Module:
-    """Copies a module and re-initializes every submodule that has a ``reset_parameters`` method.
+def copy_critic_with_warning(critic: nn.Module) -> nn.Module:
+    """Copies the first critic for use as the second one, warning that the two start out identical.
 
-    Use this to create a second network of the same architecture that does not start with the
-    original's weights, e.g. the second critic of clipped double Q-learning.
-    The original module is left untouched.
+    With identical parameters, inputs and updates, the two critics never diverge, so the minimum
+    over their predictions (clipped double Q-learning) has no effect.
     """
-    copied = deepcopy(module)
-    for submodule in copied.modules():
-        reset_parameters = getattr(submodule, "reset_parameters", None)
-        if callable(reset_parameters):
-            reset_parameters()
-    return copied
+    warnings.warn(
+        "No critic2 was passed, so the second critic is a copy of the first one and starts with "
+        "identical parameters. The two critics can remain identical throughout training, in which "
+        "case clipped double Q-learning has no effect. Pass an independently initialized critic2 "
+        "to avoid this.",
+        stacklevel=2,
+    )
+    return deepcopy(critic)

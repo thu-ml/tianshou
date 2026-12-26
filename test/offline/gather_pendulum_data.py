@@ -107,6 +107,13 @@ def gather_data() -> VectorReplayBuffer:
         concat=True,
     )
     critic = ContinuousCritic(preprocess_net=net_c).to(args.device)
+    net_c2 = Net(
+        state_shape=args.state_shape,
+        action_shape=args.action_shape,
+        hidden_sizes=args.hidden_sizes,
+        concat=True,
+    )
+    critic2 = ContinuousCritic(preprocess_net=net_c2).to(args.device)
     critic_optim = AdamOptimizerFactory(lr=args.critic_lr)
 
     action_dim = space_info.action_info.action_dim
@@ -125,6 +132,7 @@ def gather_data() -> VectorReplayBuffer:
         policy_optim=actor_optim,
         critic=critic,
         critic_optim=critic_optim,
+        critic2=critic2,
         tau=args.tau,
         gamma=args.gamma,
         alpha=args.alpha,

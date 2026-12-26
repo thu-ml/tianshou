@@ -17,7 +17,7 @@ from tianshou.data import Batch, ReplayBuffer, to_torch
 from tianshou.data.batch import BatchProtocol
 from tianshou.data.types import ActBatchProtocol, ObsBatchProtocol, RolloutBatchProtocol
 from tianshou.utils.net.continuous import VAE
-from tianshou.utils.torch_utils import deepcopy_with_reset_parameters
+from tianshou.utils.torch_utils import copy_critic_with_warning
 
 
 @dataclass(kw_only=True)
@@ -140,7 +140,8 @@ class BCQ(
         :param policy: the policy
         :param actor_perturbation_optim: the optimizer factory for the policy's actor perturbation network.
         :param critic_optim: the optimizer factory for the policy's critic network.
-        :param critic2: the second critic network; if None, clone the critic from the policy and re-initialize the clone's parameters
+        :param critic2: the second critic network; if None, clone the critic from the policy
+            and warn, because the two critics then start out identical
         :param critic2_optim: the optimizer factory for the second critic network; if None, use optimizer factory of first critic
         :param vae_optim: the optimizer factory for the VAE network.
         :param gamma: the discount factor in [0, 1] for future rewards.
@@ -175,7 +176,7 @@ class BCQ(
         self.critic_target = self._add_lagged_network(self.policy.critic)
         self.critic_optim = self._create_optimizer(self.policy.critic, critic_optim)
 
-        self.critic2 = critic2 or deepcopy_with_reset_parameters(self.policy.critic)
+        self.critic2 = critic2 or copy_critic_with_warning(self.policy.critic)
         self.critic2_target = self._add_lagged_network(self.critic2)
         self.critic2_optim = self._create_optimizer(self.critic2, critic2_optim or critic_optim)
 

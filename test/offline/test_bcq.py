@@ -118,6 +118,13 @@ def test_bcq(args: argparse.Namespace = get_args(), enable_assertions: bool = Tr
         concat=True,
     )
     critic = ContinuousCritic(preprocess_net=net_c).to(args.device)
+    net_c2 = Net(
+        state_shape=args.state_shape,
+        action_shape=args.action_shape,
+        hidden_sizes=args.hidden_sizes,
+        concat=True,
+    )
+    critic2 = ContinuousCritic(preprocess_net=net_c2).to(args.device)
     critic_optim = AdamOptimizerFactory(lr=args.critic_lr)
 
     # vae
@@ -152,6 +159,7 @@ def test_bcq(args: argparse.Namespace = get_args(), enable_assertions: bool = Tr
         policy=policy,
         actor_perturbation_optim=actor_optim,
         critic_optim=critic_optim,
+        critic2=critic2,
         vae_optim=vae_optim,
         gamma=args.gamma,
         tau=args.tau,

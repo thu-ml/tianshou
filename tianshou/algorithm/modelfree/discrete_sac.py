@@ -103,7 +103,8 @@ class DiscreteSAC(ActorDualCriticsOffPolicyAlgorithm[DiscreteSACPolicy, DistBatc
         :param critic: the first critic network. (s -> <Q(s, a_1), ..., Q(s, a_N)>).
         :param critic_optim: the optimizer factory for the first critic network.
         :param critic2: the second critic network. (s -> <Q(s, a_1), ..., Q(s, a_N)>).
-            If None, copy the first critic (via deepcopy) and re-initialize the copy's parameters.
+            If None, copy the first critic (via deepcopy) and warn, because the two critics
+            then start out identical.
         :param critic2_optim: the optimizer factory for the second critic network.
             If None, use the first critic's factory.
         :param tau: the soft update coefficient for target networks, controlling the rate at which
