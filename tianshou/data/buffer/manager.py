@@ -1,6 +1,5 @@
 from collections.abc import Sequence
-from operator import index as to_index
-from typing import SupportsIndex, Union, cast
+from typing import Union, cast
 
 import numpy as np
 from numba import njit
@@ -70,15 +69,12 @@ class ReplayBufferManager(ReplayBuffer):
         return int(self._lengths.sum())
 
     @override
-    def get_episode_indices(self, index: SupportsIndex) -> np.ndarray:
-        """Return global episode indices within the sampled transition's subbuffer."""
-        index = to_index(index)
-        buffer_id = int(np.searchsorted(self._offset, index, side="right")) - 1
-        if buffer_id < 0 or index >= self._offset[buffer_id] + self._lengths[buffer_id]:
-            raise IndexError(f"No stored transition at index {index}")
+    def _episode_ring(self, index: int) -> tuple[int, int, int]:
+        # After deserialization a child's done flags may no longer share the
+        # manager's storage. Keep the lookup on the manager, like prev and next.
+        buffer_id = int(np.searchsorted(self._offset[1:], index, side="right"))
         offset = int(self._offset[buffer_id])
-        buffer: ReplayBuffer = self.buffers[buffer_id]
-        return buffer.get_episode_indices(index - offset) + offset
+        return offset, int(self._lengths[buffer_id]), int(self.last_index[buffer_id]) + 1 - offset
 
     def reset(self, keep_statistics: bool = False) -> None:
         # keep in sync with init!

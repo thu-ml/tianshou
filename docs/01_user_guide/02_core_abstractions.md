@@ -251,7 +251,9 @@ This is essential for computing n-step returns and other time-dependent quantiti
 
 To retrieve the episode containing a sampled transition, use
 {meth}`~tianshou.data.buffer.buffer_base.ReplayBuffer.get_episode_indices` on the buffer you sampled from.
-The indices follow time order across wraparound and stay within one environment.
+The indices follow time order across wraparound. In a vector buffer they stay within
+the sampled subbuffer. The lookup relies on a done flag between episodes, so an
+unmarked reset or join will be treated as a continuation.
 
 ```python
 _, indices = buffer.sample(1)

@@ -1,6 +1,7 @@
 import os
 import pickle
 import tempfile
+from pathlib import Path
 from typing import Any, cast
 
 import h5py
@@ -1899,16 +1900,26 @@ def test_get_episode_indices() -> None:
     np.testing.assert_array_equal(buffer.get_episode_indices(1), [1, 2])
 
 
-def test_get_episode_indices_from_prioritized_vector_sample() -> None:
-    buffer = PrioritizedVectorReplayBuffer(8, 2, alpha=0.5, beta=0.5)
+@pytest.mark.parametrize("restore", [None, "pickle", "hdf5"])
+def test_get_episode_indices_from_prioritized_vector_sample(
+    restore: str | None, tmp_path: Path
+) -> None:
+    buffer = _prioritized_buffer(8, 2)
     for step in range(6):
         row = cast(
             RolloutBatchProtocol,
-            Batch(obs=step, act=0, rew=1.0, terminated=step in (2, 5), truncated=False),
+            Batch(obs=[step], act=[0], rew=[1.0], terminated=[step in (2, 5)], truncated=[False]),
         )
-        buffer.add(Batch.stack([row]), buffer_ids=[1])
+        buffer.add(row, buffer_ids=[1])
         if step == 0:
-            buffer.add(Batch.stack([row]), buffer_ids=[0])
+            buffer.add(row, buffer_ids=[0])
+            # Resume collection before either episode has ended.
+            if restore == "pickle":
+                buffer = pickle.loads(pickle.dumps(buffer))
+            elif restore == "hdf5":
+                path = str(tmp_path / "buffer.hdf5")
+                buffer.save_hdf5(path)
+                buffer = PrioritizedVectorReplayBuffer.load_hdf5(path)
 
     # A global sample index can exceed len(buffer). Unwritten slots can be below it.
     _, indices = buffer.sample(0)
