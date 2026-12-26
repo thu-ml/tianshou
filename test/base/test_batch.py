@@ -1013,6 +1013,22 @@ class TestAssignment:
         assert result.info.id.dtype == object
         assert isinstance(result.info.id[0], int)
 
+    @staticmethod
+    def test_dropnull_converts_tensor_cells_before_stacking() -> None:
+        scores = [torch.tensor(100_000), None, torch.tensor(1, dtype=torch.float16)]
+        batch = Batch(info={"score": np.fromiter(scores, object)})
+        np.testing.assert_array_equal(batch.dropnull().info.score, [100_000, 1])
+
+        ids = np.fromiter([torch.tensor(11), None, torch.tensor([13])], object)
+        with pytest.warns(UserWarning, match="different shapes"):
+            result = Batch(info={"id": ids}).dropnull().info.id
+        assert result.dtype == object
+        assert all(isinstance(cell, np.ndarray) for cell in result)
+        np.testing.assert_array_equal(result[0], 11)
+        np.testing.assert_array_equal(result[1], [13])
+        # the batch itself keeps its tensors
+        assert isinstance(ids[0], torch.Tensor)
+
 
 class TestSlicing:
     # TODO: parametrize with other dists

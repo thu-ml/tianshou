@@ -176,12 +176,10 @@
   sampling. Pass `random_seed` when creating a buffer to choose its sampling sequence.
   Training traces may change. Older vector checkpoints retain the manager's saved RNG,
   which may still be at the default seed (42).
-* `Batch.dropnull()` and `ReplayBuffer.dropnull()` keep the trailing dimensions of every field.
-  Fields with more than one dimension, such as vector observations, used to be flattened:
-  dropping one of three rows with observations of shape `(2,)` left an `obs` of shape `(4,)`
-  instead of `(2, 2)`, so its rows no longer lined up with the other fields.
-  Rows of different shapes are kept as the cells of an object array, with the usual `Batch.stack`
-  warning. Integers too large for `int64` stay exact instead of being rounded to floats.
+* `Batch.dropnull()` and `ReplayBuffer.dropnull()` now preserve the shapes of stored fields.
+  With `ignore_obs_next=True`, deleting an intermediate row can still change the inferred next
+  observation. Rows of different shapes are kept as the cells of an object array, with the usual
+  `Batch.stack` warning. Integers too large for `int64` stay exact instead of being rounded to floats.
 
 ## Documentation
 

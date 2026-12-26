@@ -1821,6 +1821,34 @@ def test_buffer_dropnull(size: int, ignore_obs_next: bool) -> None:
     assert not buf.hasnull()
 
 
+def test_buffer_dropnull_tensor_info() -> None:
+    buf = ReplayBuffer(3)
+    scores = [torch.tensor(100_000), None, torch.tensor(1, dtype=torch.float16)]
+    ids = [torch.tensor(11), torch.tensor(12), torch.tensor([13])]
+    for i in range(3):
+        # the object arrays of a batched transition keep the tensors as cells
+        batch = Batch(
+            obs=[i],
+            act=[0],
+            rew=[i],
+            terminated=[False],
+            truncated=[False],
+            obs_next=[i + 1],
+            info={
+                "score": np.fromiter([scores[i]], object),
+                "id": np.fromiter([ids[i]], object),
+            },
+        )
+        buf.add(cast(RolloutBatchProtocol, batch), buffer_ids=[0])
+
+    with pytest.warns(UserWarning, match="different shapes"):
+        buf.dropnull()
+    info = cast(Batch, buf.sample(0)[0].info)
+    np.testing.assert_array_equal(info.score, [100_000, 1])
+    np.testing.assert_array_equal(info.id[0], 11)
+    np.testing.assert_array_equal(info.id[1], [13])
+
+
 @pytest.fixture
 def dummy_rollout_batch() -> RolloutBatchProtocol:
     return cast(
