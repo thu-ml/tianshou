@@ -293,7 +293,11 @@ class Policy(nn.Module, ABC):
                     f"action scaling only accepts raw action range = [-1, 1], but got: {act}"
                 )
                 low, high = self.action_space.low, self.action_space.high
-                act = low + (high - low) * (act + 1.0) / 2.0
+                scale = high - low
+                # Halve before multiplying, which could overflow
+                act = low + scale * ((act + 1.0) / 2.0)
+                # Rounding can exceed the bounds. If the width is infinite, clipping would hide it.
+                act = np.where(np.isfinite(scale), np.clip(act, low, high), act)
         return act
 
     def map_action_inverse(

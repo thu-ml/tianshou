@@ -247,23 +247,22 @@ def test_map_action_inverse_is_finite_at_the_bounds(dtype: type[np.floating]) ->
         np.testing.assert_allclose(policy.map_action(raw), act, atol=1e-6)
 
 
-def test_map_action_inverse_scaling_does_not_overflow() -> None:
-    space = gym.spaces.Box(0, 60000, (1,), np.float16)
-    policy = SACPolicy(actor=torch.nn.Identity(), action_space=space)
-    raw = policy.map_action_inverse(np.array([56576], np.float16))
-    np.testing.assert_allclose(raw, 56576 / 60000 * 2 - 1, atol=1e-3)
-
-
 @pytest.mark.parametrize(
-    ("low", "high", "shape"), [(2.0, 6.0, ()), (0.0, 1e-8, (1,)), (3.0, 3.0, (1,))]
+    ("space", "action", "expected_raw"),
+    [
+        (gym.spaces.Box(2, 6, ()), 4, 0),
+        (gym.spaces.Box(0, 1e-8, (1,)), 5e-9, 0),
+        (gym.spaces.Box(3, 3, (1,)), 3, -1),
+        (gym.spaces.Box(0, 49152, (1,), np.float16), 36864, 0.5),
+    ],
 )
 def test_map_action_inverse_scaling_round_trip(
-    low: float, high: float, shape: tuple[int, ...]
+    space: gym.spaces.Box, action: float, expected_raw: float
 ) -> None:
-    policy = SACPolicy(actor=torch.nn.Identity(), action_space=gym.spaces.Box(low, high, shape))
-    act = np.full((2, *shape), (low + high) / 2, np.float32)
+    policy = SACPolicy(actor=torch.nn.Identity(), action_space=space)
+    act = np.full((2, *space.shape), action, space.dtype)
     raw = policy.map_action_inverse(act)
-    np.testing.assert_allclose(raw, -1 if low == high else 0, atol=1e-6)
+    np.testing.assert_allclose(raw, expected_raw, atol=1e-6)
     np.testing.assert_allclose(policy.map_action(raw), act, rtol=1e-6)
 
 

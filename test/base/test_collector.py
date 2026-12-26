@@ -1342,7 +1342,7 @@ class TurnBasedEnv(gym.Env):
 
     def __init__(self, first_agent: str) -> None:
         self.action_space = gym.spaces.Box(
-            np.array([2.0, 4.0]), np.array([6.0, 12.0]), dtype=np.float64
+            np.array([2.0, 2.8]), np.array([6.0, 12.4]), dtype=np.float64
         )
         self.action_space.sample = lambda *_, **__: np.array([3.0, 10.0])  # type: ignore
         self.agent_id = first_agent
@@ -1385,7 +1385,7 @@ def test_collector_maps_actions_with_the_settings_of_each_agent(
     for agent_id, stored, received in zip(agent_ids, batch.act, received_acts, strict=True):
         if agent_id == "A":
             np.testing.assert_allclose(stored, [-0.5, 0.5] if random else [-0.5, 1.5])
-            np.testing.assert_allclose(received, [3, 10] if random else [3, 12])
+            np.testing.assert_allclose(received, [3, 10 if random else 12.4])
         else:
             np.testing.assert_allclose(stored, [3, 10])
             np.testing.assert_allclose(received, [3, 10])
