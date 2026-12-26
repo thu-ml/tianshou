@@ -169,6 +169,9 @@
   and make the optimizer ascend the loss. If you're resuming the same linear schedule from an
   older checkpoint, check its optimizer's parameter groups after loading. Set any negative
   learning rate to zero before the first update.
+* `OptimizerFactoryFactoryTorch` now passes its keyword arguments, e.g. `momentum` or
+  `weight_decay`, to the optimizer. They used to be dropped, so the optimizer was created
+  with its defaults.
 
 ## Replay and data collection
 
