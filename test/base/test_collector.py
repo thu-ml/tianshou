@@ -1,6 +1,7 @@
 from collections.abc import Callable, Sequence
 from contextlib import closing
 from functools import partial
+from itertools import cycle
 from typing import Any, cast
 from unittest.mock import Mock, patch
 
@@ -1336,16 +1337,14 @@ def test_async_collector_with_vector_actions(random: bool) -> None:
 
 
 class TurnBasedEnv(gym.Env):
-    """Agents A and B act in turn. `info` contains the action that the env received."""
+    """The agents act in the order of `turns`. `info` contains the action that the env received."""
 
     observation_space = gym.spaces.Box(-1.0, 1.0, shape=(1,))
 
-    def __init__(self, first_agent: str) -> None:
-        self.action_space = gym.spaces.Box(
-            np.array([2.0, 2.8]), np.array([6.0, 12.4]), dtype=np.float64
-        )
-        self.action_space.sample = lambda *_, **__: np.array([3.0, 10.0])  # type: ignore
-        self.agent_id = first_agent
+    def __init__(self, turns: str, action_space: gym.spaces.Box) -> None:
+        self.action_space = action_space
+        self.turns = cycle(turns)
+        self.agent_id = next(self.turns)
 
     def _obs(self) -> dict[str, Any]:
         return {"agent_id": self.agent_id, "obs": np.zeros(1)}
@@ -1356,7 +1355,7 @@ class TurnBasedEnv(gym.Env):
 
     def step(self, action: np.ndarray) -> tuple[dict, np.ndarray, bool, bool, dict]:
         assert self.action_space.contains(action)
-        self.agent_id = "B" if self.agent_id == "A" else "A"
+        self.agent_id = next(self.turns)
         return self._obs(), np.zeros(2), False, False, {"received": np.array(action)}
 
 
@@ -1365,10 +1364,11 @@ class TurnBasedEnv(gym.Env):
 def test_collector_maps_actions_with_the_settings_of_each_agent(
     collector_class: type[Collector], random: bool
 ) -> None:
-    env_fns = [partial(TurnBasedEnv, agent_id) for agent_id in "BAB"]
+    space = gym.spaces.Box(np.array([2.0, 2.8]), np.array([6.0, 12.4]), dtype=np.float64)
+    space.sample = lambda *_, **__: np.array([3.0, 10.0])  # type: ignore
+    env_fns = [partial(TurnBasedEnv, turns, space) for turns in ("BA", "AB", "BA")]
     wait_num = 2 if collector_class is AsyncCollector else None
     env = BaseVectorEnv(env_fns, WaitNumDummyEnvWorker, wait_num=wait_num)
-    space = env.action_space[0]
     policies: dict[str | int, Policy] = {
         "A": ConstantActionPolicy(space, np.array([-0.75, 1.25]), action_scaling=True, noise=0.25),
         "B": ConstantActionPolicy(space, np.array([3.0, 10.0])),
@@ -1391,28 +1391,15 @@ def test_collector_maps_actions_with_the_settings_of_each_agent(
             np.testing.assert_allclose(received, [3, 10])
 
 
-class FixedAgentEnv(TurnBasedEnv):
-    """The same agent acts in every step."""
-
-    def __init__(self, agent_id: str, action_space: gym.spaces.Box) -> None:
-        super().__init__(agent_id)
-        self.action_space = action_space
-
-    def step(self, action: np.ndarray) -> tuple[dict, np.ndarray, bool, bool, dict]:
-        agent_id = self.agent_id
-        _, *result = super().step(action)
-        self.agent_id = agent_id
-        return self._obs(), *result  # type: ignore[return-value]
-
-
 @pytest.mark.parametrize("collector_class", [Collector, AsyncCollector])
 def test_collector_keeps_the_action_dtype_of_each_agent(collector_class: type[Collector]) -> None:
     """A float32 and a float64 worker both accept their actions when they are ready together."""
     spaces: dict[str, gym.spaces.Box] = {
         "A": gym.spaces.Box(-1, 1, (2,), np.float32),
-        "B": gym.spaces.Box(-1, 1, (2,), np.float64),
+        # contains no float32 value
+        "B": gym.spaces.Box(1 + 1e-8, 1 + 2e-8, (2,), np.float64),
     }
-    env_fns = [partial(FixedAgentEnv, agent_id, spaces[agent_id]) for agent_id in "BAB"]
+    env_fns = [partial(TurnBasedEnv, agent_id, spaces[agent_id]) for agent_id in "BAB"]
     wait_num = 2 if collector_class is AsyncCollector else None
     env = BaseVectorEnv(env_fns, WaitNumDummyEnvWorker, wait_num=wait_num)
     policies: dict[str | int, Policy] = {
@@ -1423,7 +1410,7 @@ def test_collector_keeps_the_action_dtype_of_each_agent(collector_class: type[Co
     collector = collector_class(MultiAgentPolicy(policies), env, buffer)
     collector.reset()
     collector.collect(n_step=6)
-    assert buffer[:].act.dtype == np.float32
+    np.testing.assert_array_equal(buffer[:].act, np.full((6, 2), 0.5, np.float32), strict=True)
 
 
 @pytest.mark.parametrize("need_state", [False, True])

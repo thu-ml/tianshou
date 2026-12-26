@@ -123,9 +123,6 @@ class MultiAgentPolicy(Policy):
         If a subclass overrides `map_action` or `map_action_inverse`, or if action scaling or a bound
         method is set on this policy itself, its own method is used instead.
 
-        If the actions for the environments have different floating-point dtypes, the result is a 1-D
-        object array, in which each action keeps its dtype.
-
         Agents that share a replay buffer should return the same dtype from `map_action_inverse`,
         because the first stored action determines the dtype of the buffer.
         """
@@ -228,14 +225,15 @@ class MultiAgentPolicy(Policy):
         holder: Batch = Batch.cat(
             [{"act": act} for (has_data, agent_index, out, act, each_state) in results if has_data],
         )
+        active_indices = [agent_index for (has_data, agent_index, *_) in results if has_data]
+        if active_indices:
+            # The actions are grouped by agent. Put them back in the order of the input.
+            env_ids = np.concatenate(active_indices)
+            order = np.empty_like(env_ids)
+            order[env_ids] = np.arange(len(env_ids))
+            holder = holder[order]
         state_dict, out_dict = {}, {}
-        for (agent_id, _), (has_data, agent_index, out, act, state) in zip(
-            self.policies.items(),
-            results,
-            strict=True,
-        ):
-            if has_data:
-                holder.act[agent_index] = act
+        for agent_id, (_, _, out, _, state) in zip(self.policies, results, strict=True):
             state_dict[agent_id] = state
             out_dict[agent_id] = out
         holder["out"] = out_dict

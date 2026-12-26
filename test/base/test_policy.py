@@ -360,6 +360,44 @@ class TestMultiAgentActionMapping:
         np.testing.assert_array_equal(mapped, [[3], [4]])
         np.testing.assert_array_equal(policy._map_collected_actions(mapped, obs, inverse=True), raw)
 
+    def test_random_agent_keeps_its_samples(self) -> None:
+        space = gym.spaces.Box(2, 4, (1,), dtype=np.float64)
+        agent = RandomActionPolicy(space)
+        raw = np.array([[3.0], [2.5]])
+        mapped = MultiAgentPolicy({"A": agent, "B": agent})._map_collected_actions(
+            raw, self.obs, inverse=False
+        )
+        np.testing.assert_array_equal(mapped, raw, strict=True)
+        env_act = agent.map_action(raw)
+        assert not np.shares_memory(env_act, raw)
+        assert agent.map_action(raw.astype(np.float32)).dtype == space.dtype
+
+    def test_forward_with_different_action_dtypes(self) -> None:
+        """Interleaved rows keep their order and gradients, also if an agent is not active."""
+
+        class ScalingPolicy(_MappingPolicy):
+            def __init__(self, dtype: torch.dtype) -> None:
+                super().__init__(gym.spaces.Box(-9, 9, (1,)), lambda act: act)
+                self.weight = torch.nn.Parameter(torch.ones(1, dtype=dtype))
+
+            def forward(self, batch: Any, state: Any = None, **kwargs: Any) -> Any:
+                return Batch(act=self.weight * torch.as_tensor(batch.obs), state=batch.obs + 1)
+
+        dtypes = {"A": torch.float32, "C": torch.float32, "B": torch.float64}
+        agents: dict[str | int, Any] = {k: ScalingPolicy(dtype) for k, dtype in dtypes.items()}
+        obs = np.arange(1, 6, dtype=np.float32)[:, None]
+        batch = Batch(obs=Batch(agent_id=np.array(list("BABBA")), obs=obs), info=Batch())
+        result = MultiAgentPolicy(agents)(batch)
+        assert result.act.dtype == torch.float64
+        np.testing.assert_array_equal(result.act.detach(), obs)
+        (result.act * torch.tensor([[1], [10], [100], [1000], [10000]])).sum().backward()
+        assert agents["A"].weight.grad == 2 * 10 + 5 * 10000
+        assert agents["B"].weight.grad == 1 + 3 * 100 + 4 * 1000
+        assert agents["C"].weight.grad is None
+        np.testing.assert_array_equal(result.state["A"], [[3], [6]])
+        np.testing.assert_array_equal(result.state["B"], [[2], [4], [5]])
+        assert len(result.state["C"].get_keys()) == len(result.out["C"].get_keys()) == 0
+
     @pytest.mark.parametrize("inverse", [False, True])
     def test_shared_policy_reuses_its_output_array(self, inverse: bool) -> None:
         workspace = np.empty((1, 1, 2))

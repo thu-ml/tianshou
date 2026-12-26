@@ -83,6 +83,10 @@
   To reproduce an older run, set `action_scaling=False` and `action_bound_method=None`
   on each agent where supported. If the mapping changes the actions your environment
   receives, use a fresh replay buffer so each stored action has a consistent meaning.
+* `RandomActionPolicy` no longer clips its `Box` samples to `[-1, 1]`, and the environment gets
+  its own copy of each action in the dtype of the action space.
+* `MultiAgentPolicy.forward` now supports agents whose actions have different dtypes. It used to
+  raise an error, e.g. for `float32` and `float64` tensors.
 * `Policy.map_action_inverse` with `action_bound_method="tanh"` now returns finite values for
   the normalized endpoints -1 and 1. With `collect(random=True)`, a scaled `Box` dimension with
   `low == high` used to store `-inf`. Actions outside the `Box` bounds, or outside
