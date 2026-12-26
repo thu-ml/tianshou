@@ -102,25 +102,23 @@ def test_priorities_average_absolute_critic_errors(
 
 
 @pytest.mark.parametrize("make_algorithm", [_td3, _td3_bc])
-def test_large_float16_errors_keep_the_buffer_sampleable(
-    make_algorithm: Callable[[torch.Tensor], TD3], monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(("a", "b"), [(40000.0, 40000.0), (2**-23, 2**-24)])
+def test_float16_priorities(
+    make_algorithm: Callable[[torch.Tensor], TD3],
+    a: float,
+    b: float,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    algorithm = make_algorithm(torch.tensor([40000.0, -40000.0]))
+    algorithm = make_algorithm(torch.tensor([a, -b]))
     minimize = algorithm._minimize_critic_squared_loss
 
     def half_td(*args: Any) -> tuple[torch.Tensor, torch.Tensor]:
         td, loss = minimize(*args)
         return td.half(), loss
 
-    # The magnitudes fit into float16, but their sum does not.
     monkeypatch.setattr(algorithm, "_minimize_critic_squared_loss", half_td)
-    buffer = _update(algorithm, rewards=(0.0, 0.0))
-    np.testing.assert_allclose(buffer.weight[np.arange(2)], [40000.0, 40000.0])
+    # These targets swap the absolute errors (a, b) and (b, a).
+    buffer = _update(algorithm, rewards=(0.0, a - b))
+    # Both means round to a (ties to even in the subnormal case).
+    np.testing.assert_allclose(buffer.weight[np.arange(2)], a + np.finfo(np.float32).eps)
     assert len(buffer.sample(2)[0]) == 2
-
-
-def test_priorities_do_not_depend_on_the_order_of_the_critics() -> None:
-    # Half of the smallest float16 number rounds to zero.
-    td1, td2 = torch.tensor([[2**-24, 0.0], [0.0, -(2**-24)]], dtype=torch.float16)
-    priorities = TD3._mean_absolute_error(td1, td2)
-    assert priorities[0] == priorities[1]
