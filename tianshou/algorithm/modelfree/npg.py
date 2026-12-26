@@ -65,8 +65,8 @@ class NPG(ActorCriticOnPolicyAlgorithm):
             regular policy gradients, natural gradients already account for the local geometry of
             the parameter space, making this step size more robust to different parameterizations.
             Typically set between 0.1 and 1.0 for most reinforcement learning tasks.
-        :param advantage_normalization: whether to do per mini-batch advantage
-            normalization.
+        :param advantage_normalization: whether to normalize advantages across the rollout.
+            A rollout with one transition keeps its raw advantage.
         :param gae_lambda: the lambda parameter in [0, 1] for generalized advantage estimation (GAE).
             Controls the bias-variance tradeoff in advantage estimates, acting as a
             weighting factor for combining different n-step advantage estimators. Higher values
@@ -133,8 +133,18 @@ class NPG(ActorCriticOnPolicyAlgorithm):
             for minibatch in batch.split(self.max_batchsize, shuffle=False, merge_last=True):
                 old_log_prob.append(self.policy(minibatch).dist.log_prob(minibatch.act))
         batch.logp_old = torch.cat(old_log_prob, dim=0)
-        if self.advantage_normalization:
-            batch.adv = (batch.adv - batch.adv.mean()) / batch.adv.std()
+        if self.advantage_normalization and batch.adv.numel() > 1:
+            adv = batch.adv
+            if (adv == adv[0]).all():
+                # the standard deviation is 0, or not quite 0 if the mean is rounded
+                batch.adv = torch.zeros_like(adv)
+            else:
+                std = adv.std()
+                if std == 0:
+                    # it underflowed, so scale the advantages to unit range first
+                    adv = (adv - adv.mean()) / (adv.amax() - adv.amin())
+                    std = adv.std()
+                batch.adv = (adv - adv.mean()) / std
         return batch
 
     def _update_with_batch(  # type: ignore[override]
@@ -213,7 +223,10 @@ class NPG(ActorCriticOnPolicyAlgorithm):
         rdotr = r.dot(r)
         for _ in range(nsteps):
             z = self._MVP(p, flat_kl_grad)
-            alpha = rdotr / p.dot(z)
+            p_dot_z = p.dot(z)
+            if p_dot_z == 0:  # p is 0, or so small that the product underflows
+                break
+            alpha = rdotr / p_dot_z
             x += alpha * p
             r -= alpha * z
             new_rdotr = r.dot(r)
