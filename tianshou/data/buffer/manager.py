@@ -68,6 +68,14 @@ class ReplayBufferManager(ReplayBuffer):
     def __len__(self) -> int:
         return int(self._lengths.sum())
 
+    @override
+    def _episode_ring(self, index: int) -> tuple[int, int, int]:
+        # After deserialization a child's done flags may no longer share the
+        # manager's storage. Keep the lookup on the manager, like prev and next.
+        buffer_id = int(np.searchsorted(self._offset[1:], index, side="right"))
+        offset = int(self._offset[buffer_id])
+        return offset, int(self._lengths[buffer_id]), int(self.last_index[buffer_id]) + 1 - offset
+
     def reset(self, keep_statistics: bool = False) -> None:
         # keep in sync with init!
         self.last_index = self._offset.copy()

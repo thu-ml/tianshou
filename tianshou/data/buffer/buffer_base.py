@@ -1,5 +1,6 @@
 from collections.abc import Collection, Sequence
-from typing import Any, ClassVar, Self, TypeVar, cast
+from operator import index as to_index
+from typing import Any, ClassVar, Self, SupportsIndex, TypeVar, cast
 
 import h5py
 import numpy as np
@@ -230,6 +231,38 @@ class ReplayBuffer:
                     np.arange(lower_edge, stop, dtype=int),
                 ),
             )
+
+    def _episode_ring(self, index: int) -> tuple[int, int, int]:
+        """Return the subbuffer offset, stored length and local next write position."""
+        return 0, len(self), self._insertion_idx
+
+    def get_episode_indices(self, index: SupportsIndex) -> np.ndarray:
+        """Return the retained indices of the sampled transition's episode in time order.
+
+        Use the returned indices on the same buffer, before its slots are reused.
+        The first steps may already have been overwritten and the episode may still
+        be in progress. Both termination and truncation end an episode. A reset
+        or a join without a done flag is treated as a continuation.
+
+        :param index: A single transition index, global for vector buffers.
+        :raises IndexError: If the slot does not contain a transition.
+        """
+        index = to_index(index)
+        offset, size, next_write = self._episode_ring(index)
+        if not offset <= index < offset + size:
+            raise IndexError(f"No stored transition at index {index}")
+
+        # Unroll the ring starting at the oldest retained transition. The two
+        # ends of this interval are boundaries even when neither has a done flag.
+        index -= offset
+        oldest = next_write % size
+        start = end = index if index >= oldest else index + size
+        done = self.done[offset : offset + size]
+        while start > oldest and not done[(start - 1) % size]:
+            start -= 1
+        while end < oldest + size - 1 and not done[end % size]:
+            end += 1
+        return np.arange(start, end + 1) % size + offset
 
     def __len__(self) -> int:
         return self._size
