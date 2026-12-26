@@ -1790,61 +1790,35 @@ def test_custom_key() -> None:
             assert len(sampled_batch.__dict__[key].get_keys()) == 0
 
 
-def test_buffer_dropnull() -> None:
-    size = 10
-    buf = ReplayBuffer(size, ignore_obs_next=True)
+@pytest.mark.parametrize(("size", "ignore_obs_next"), [(10, True), (4, False)])
+def test_buffer_dropnull(size: int, ignore_obs_next: bool) -> None:
+    buf = ReplayBuffer(size, ignore_obs_next=ignore_obs_next)
     for i in range(4):
+        x = np.array([i, i + 0.5])
         buf.add(
             cast(
                 RolloutBatchProtocol,
                 Batch(
-                    obs={
-                        "mask1": i + 1,
-                        "mask2": i + 4,
-                        "mask": i,
-                    },
-                    act={"act_id": i, "position_id": i + 3},
+                    obs={"vec": x, "id": i},
+                    obs_next={"vec": x + 1, "id": i + 1},
+                    act={"move": x * 2},
                     rew=i,
                     terminated=i % 3 == 0,
                     truncated=False,
-                    info={"if": i},
+                    info={"id": i},
                 ),
             ),
         )
 
-    assert len(buf[:3]) == 3
-
-    buf.set_array_at_key(np.array([1, 2, 3], float), "newkey", [0, 1, 2])
-    assert np.array_equal(buf.newkey[:3], np.array([1, 2, 3], float))
+    buf.set_array_at_key(np.arange(3.0), "newkey", [0, 1, 3])
+    np.testing.assert_array_equal(buf.newkey[[0, 1, 3]], [0, 1, 2])
+    buf.rew[1] = np.nan
     assert buf.hasnull()
+    expected = buf[[0, 3]]
+
     buf.dropnull()
-    assert len(buf[:3]) == 3
+    assert buf.sample(0)[0] == expected
     assert not buf.hasnull()
-
-
-def test_buffer_dropnull_keeps_vector_observations() -> None:
-    buf = ReplayBuffer(3)
-    for i in range(3):
-        buf.add(
-            cast(
-                RolloutBatchProtocol,
-                Batch(
-                    obs=np.array([i, i + 0.5]),
-                    act=np.array([0.1, 0.2]),
-                    rew=np.nan if i == 1 else float(i),
-                    terminated=False,
-                    truncated=False,
-                    obs_next=np.array([i + 1, i + 1.5]),
-                    info={},
-                ),
-            ),
-        )
-    buf.dropnull()
-    assert len(buf) == 2
-    np.testing.assert_array_equal(buf.obs, [[0.0, 0.5], [2.0, 2.5]])
-    np.testing.assert_array_equal(buf.act, [[0.1, 0.2], [0.1, 0.2]])
-    np.testing.assert_array_equal(buf.obs_next, [[1.0, 1.5], [3.0, 3.5]])
-    np.testing.assert_array_equal(buf.rew, [0.0, 2.0])
 
 
 @pytest.fixture

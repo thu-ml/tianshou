@@ -998,17 +998,20 @@ class TestAssignment:
         assert batch_no_nan.dropnull() == batch_no_nan
 
     @staticmethod
-    def test_dropnull_keeps_trailing_dimensions() -> None:
+    def test_dropnull_keeps_row_shapes() -> None:
         batch = Batch(
             obs=np.array([[1.0, 2.0], [np.nan, 4.0], [5.0, 6.0]]),
             rew=np.array([1.0, 2.0, 3.0]),
-            info={"frames": np.arange(12).reshape(3, 2, 2)},
+            info={
+                "frames": np.arange(12).reshape(3, 2, 2),
+                "id": np.fromiter([11, 12, np.array([13])], object),
+            },
         )
-        result = batch.dropnull()
-        assert len(result) == 2
-        np.testing.assert_array_equal(result.obs, [[1.0, 2.0], [5.0, 6.0]])
-        np.testing.assert_array_equal(result.rew, [1.0, 3.0])
-        np.testing.assert_array_equal(result.info.frames, batch.info.frames[[0, 2]])
+        with pytest.warns(UserWarning, match="different shapes"):
+            result = batch.dropnull()
+        assert result == batch[[0, 2]]
+        assert result.info.id.dtype == object
+        assert isinstance(result.info.id[0], int)
 
 
 class TestSlicing:

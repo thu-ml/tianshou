@@ -180,6 +180,8 @@
   Fields with more than one dimension, such as vector observations, used to be flattened:
   dropping one of three rows with observations of shape `(2,)` left an `obs` of shape `(4,)`
   instead of `(2, 2)`, so its rows no longer lined up with the other fields.
+  Rows of different shapes are kept as the cells of an object array, with the usual `Batch.stack`
+  warning. Integers too large for `int64` stay exact instead of being rounded to floats.
 
 ## Documentation
 

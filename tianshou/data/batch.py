@@ -1300,16 +1300,7 @@ class Batch(BatchProtocol):
         return is_any_true(is_any_null_batch)
 
     def dropnull(self) -> Self:
-        # we need to use dicts since a batch retrieved for a single index has no length and cat fails
-        # TODO: make cat work with batches containing scalars?
-        sub_batches = []
-        for b in self:
-            if b.hasnull():
-                continue
-            # cat joins along the leading dimension, which indexing a single row removed
-            b = b.apply_values_transform(lambda value: np.expand_dims(value, 0))
-            sub_batches.append(b)
-        return Batch.cat(sub_batches)
+        return Batch.stack([row for row in self if not row.hasnull()]).to_numpy()
 
     def replace_empty_batches_by_none(self) -> None:
         """Goes through the batch-tree" recursively and replaces empty batches by None.
