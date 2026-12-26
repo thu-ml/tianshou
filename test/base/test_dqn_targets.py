@@ -27,6 +27,33 @@ def _make_dqn(**kwargs: Any) -> DQN:
     return DQN(policy=policy, optim=TorchOptimizerFactory(torch.optim.SGD, lr=1.0), **kwargs)
 
 
+def test_target_update_step_backward_compatibility() -> None:
+    key = DQN._STATE_DICT_KEY_TARGET_UPDATE_STEP
+    assert key not in _make_dqn().state_dict()
+    restored = _make_dqn(target_update_freq=3)
+    legacy = restored.state_dict()
+    del legacy[key]
+    # Loading weights alone into an active run shouldn't reset its schedule.
+    restored._periodically_update_lagged_network_weights()
+    restored.load_state_dict(legacy, strict=True)
+    assert restored._iter == 1
+    restored.load_state_dict({}, strict=False)
+    assert restored._iter == 1
+
+
+def test_target_update_step_respects_load_pre_hook() -> None:
+    def load_policy_only(state: dict[str, Any], prefix: str, *_: Any) -> None:
+        for key in list(state):
+            if not key.startswith(prefix + "policy."):
+                del state[key]
+
+    active = _make_dqn(target_update_freq=3)
+    active._periodically_update_lagged_network_weights()
+    active._register_load_state_dict_pre_hook(load_policy_only)
+    active.load_state_dict(_make_dqn(target_update_freq=3).state_dict(), strict=False)
+    assert active._iter == 1
+
+
 @pytest.mark.parametrize(
     ("is_double", "target_update_freq", "expected"),
     [(False, 0, -0.5), (True, 0, -0.5), (False, 5, -1.0), (True, 5, -2.0)],

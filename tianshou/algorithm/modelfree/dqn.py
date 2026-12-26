@@ -199,8 +199,11 @@ class QLearningOffPolicyAlgorithm(
     Base class for Q-learning off-policy algorithms that use a Q-function to compute the
     n-step return.
     It optionally uses a lagged model, which is used as a target network and which is
-    fully updated periodically.
+    fully updated periodically. With a target network, the state dict includes the
+    gradient step so that resuming training keeps the target update schedule.
     """
+
+    _STATE_DICT_KEY_TARGET_UPDATE_STEP = "_target_update_step"
 
     def __init__(
         self,
@@ -248,6 +251,34 @@ class QLearningOffPolicyAlgorithm(
         self.model_old: EvalModeModuleWrapper | None = (
             self._add_lagged_network(self.policy.model) if self.use_target_network else None
         )
+
+    def _save_to_state_dict(
+        self, destination: dict[str, Any], prefix: str, keep_vars: bool
+    ) -> None:
+        super()._save_to_state_dict(destination, prefix, keep_vars)
+        if self.use_target_network:
+            destination[prefix + self._STATE_DICT_KEY_TARGET_UPDATE_STEP] = self._iter
+
+    def _load_from_state_dict(
+        self,
+        state_dict: dict[str, Any],
+        prefix: str,
+        local_metadata: dict[str, Any],
+        strict: bool,
+        missing_keys: list[str],
+        unexpected_keys: list[str],
+        error_msgs: list[str],
+    ) -> None:
+        super()._load_from_state_dict(
+            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
+        )
+        # Load pre-hooks may filter or rename the counter during a warm start.
+        step_key = prefix + self._STATE_DICT_KEY_TARGET_UPDATE_STEP
+        if self.use_target_network and step_key in state_dict:
+            self._iter = state_dict.pop(step_key)
+            # PyTorch doesn't recognize this key as a parameter or buffer.
+            if step_key in unexpected_keys:
+                unexpected_keys.remove(step_key)
 
     def _create_policy_optimizer(self, optim: OptimizerFactory) -> Algorithm.Optimizer:
         return self._create_optimizer(self.policy, optim)
