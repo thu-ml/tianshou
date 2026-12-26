@@ -237,13 +237,21 @@ def test_multiagent_policy_inference_without_action_mask(
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 def test_map_action_inverse_is_finite_at_the_bounds(dtype: type[np.floating]) -> None:
     # The second control is fixed: low == high
-    space = gym.spaces.Box(np.array([-1, 0], dtype), np.array([1, 0], dtype), dtype=dtype)
+    space = gym.spaces.Box(np.array([-0.3, 0], dtype), np.array([1, 0], dtype), dtype=dtype)
     policy = SACPolicy(actor=torch.nn.Identity(), action_space=space)
     policy.action_bound_method = "tanh"
-    act = np.array([[-1, 0], [1, 0], [0.5, 0]], dtype)
-    raw = policy.map_action_inverse(act)
-    assert np.isfinite(raw).all()
-    np.testing.assert_allclose(policy.map_action(raw), act, atol=1e-6)
+    act = np.array([space.low, space.high, [0.5, 0]], dtype)
+    for legal_act in (act, act.astype(np.float64)):
+        raw = policy.map_action_inverse(legal_act)
+        assert np.isfinite(raw).all()
+        np.testing.assert_allclose(policy.map_action(raw), act, atol=1e-6)
+
+
+def test_map_action_inverse_scaling_does_not_overflow() -> None:
+    space = gym.spaces.Box(0, 60000, (1,), np.float16)
+    policy = SACPolicy(actor=torch.nn.Identity(), action_space=space)
+    raw = policy.map_action_inverse(np.array([56576], np.float16))
+    np.testing.assert_allclose(raw, 56576 / 60000 * 2 - 1, atol=1e-3)
 
 
 @pytest.mark.parametrize(
@@ -259,15 +267,21 @@ def test_map_action_inverse_scaling_round_trip(
     np.testing.assert_allclose(policy.map_action(raw), act, rtol=1e-6)
 
 
-def test_map_action_inverse_without_tanh_inverse() -> None:
-    policy = SACPolicy(
-        actor=torch.nn.Identity(),
-        action_space=gym.spaces.Box(-2, 2, (1,)),
-        action_scaling=False,
-    )
+@pytest.mark.parametrize(
+    ("space", "action_scaling", "act"),
+    [
+        (gym.spaces.Box(-2, 2, (1,)), False, np.array([1.75])),
+        (gym.spaces.Box(-128, 127, (1,), np.int8), False, np.array([-128], np.int8)),
+        (gym.spaces.Box(3, 3, (1,)), True, np.array([3.5])),
+    ],
+)
+def test_map_action_inverse_without_tanh_inverse(
+    space: gym.spaces.Box, action_scaling: bool, act: np.ndarray
+) -> None:
+    policy = SACPolicy(actor=torch.nn.Identity(), action_space=space, action_scaling=action_scaling)
     policy.action_bound_method = "tanh"
-    with pytest.raises(ValueError, match="action_scaling=True"):
-        policy.map_action_inverse(np.array([[1.75]]))
+    with pytest.raises(ValueError, match="inverse of tanh"):
+        policy.map_action_inverse(act)
 
 
 class _MappingPolicy(RandomActionPolicy):
@@ -292,7 +306,7 @@ class TestMultiAgentActionMapping:
     def _create_agent(shape: tuple[int, ...] = (1,), action_scaling: bool = True) -> SACPolicy:
         return SACPolicy(
             actor=torch.nn.Identity(),
-            action_space=gym.spaces.Box(2, 6, shape),
+            action_space=gym.spaces.Box(-1, 9, shape, dtype=np.float64),
             action_scaling=action_scaling,
         )
 
@@ -322,8 +336,9 @@ class TestMultiAgentActionMapping:
         mapped: float,
         inverse: float,
     ) -> None:
-        agent = self._create_agent(action_scaling=False)
-        policy = MultiAgentPolicy({"A": agent, "B": agent})
+        policy = MultiAgentPolicy(
+            {"A": self._create_agent(), "B": self._create_agent(action_scaling=False)}
+        )
         policy.action_scaling = action_scaling
         policy.action_bound_method = bound_method
         env_act = policy._map_collected_actions(np.full((2, 1), raw), self.obs, inverse=False)
@@ -354,38 +369,33 @@ class TestMultiAgentActionMapping:
         )
         np.testing.assert_array_equal(mapped, [[[0.25, -0.25]], [[0.75, -0.75]]])
 
+    @pytest.mark.parametrize("agents", ["BA", "ACB"])
     @pytest.mark.parametrize(
         ("act_b", "act_a", "dtype"),
-        [(1, 0, np.int64), (2**53 + 1, 2**53 + 2, np.int64), (2**63 + 1, 1, np.uint64)],
+        [
+            (1, 0, np.int64),
+            (2**53 + 1, 2**53 + 3, np.int64),
+            (2**63 + 1, 1, np.uint64),
+        ],
     )
-    def test_integers_stay_exact(self, act_b: int, act_a: int, dtype: type) -> None:
-        mapped = self._map_mixed_integers(act_b, act_a)
+    def test_integers_stay_exact(self, act_b: int, act_a: int, dtype: type, agents: str) -> None:
+        mapped = self._map_mixed_integers(act_b, act_a, agents)
         assert mapped.dtype == dtype
-        assert mapped.tolist() == [act_b, act_a]
+        assert mapped.tolist() == [{"A": act_a, "B": act_b, "C": 1}[agent] for agent in agents]
 
-    def test_integers_stay_exact_with_booleans(self) -> None:
-        space = gym.spaces.Discrete(2)
-        large = 2**53 + 3
-        acts = {"A": np.array([large]), "B": np.array([1], np.uint64), "C": np.array([True])}
-        policies: dict[str | int, Policy] = {
-            k: _MappingPolicy(space, lambda _, act=act: act)  # type: ignore[misc]
-            for k, act in acts.items()
-        }
-        mapped = MultiAgentPolicy(policies)._map_collected_actions(
-            np.zeros(3, np.int64), Batch(agent_id=np.array(["A", "B", "C"])), inverse=False
-        )
-        assert mapped.tolist() == [large, 1, 1]
-
-    def test_integers_without_common_dtype(self) -> None:
+    @pytest.mark.parametrize("agents", ["BA", "ACB"])
+    def test_integers_without_common_dtype(self, agents: str) -> None:
         with pytest.raises(ValueError, match="No integer dtype"):
-            self._map_mixed_integers(2**63 + 1, -1)
+            self._map_mixed_integers(2**63 + 1, -1, agents)
 
-    def _map_mixed_integers(self, act_b: int, act_a: int) -> np.ndarray:
+    @staticmethod
+    def _map_mixed_integers(act_b: int, act_a: int, agents: str) -> np.ndarray:
         space = gym.spaces.Discrete(2)
         policies: dict[str | int, Policy] = {
             "A": _MappingPolicy(space, lambda _: np.array([act_a], np.int64)),
             "B": _MappingPolicy(space, lambda _: np.array([act_b], np.uint64)),
+            "C": _MappingPolicy(space, lambda _: np.array([True])),
         }
         return MultiAgentPolicy(policies)._map_collected_actions(
-            np.zeros(2, np.int64), self.obs, inverse=False
+            np.zeros(len(agents), np.int64), Batch(agent_id=np.array(list(agents))), inverse=False
         )

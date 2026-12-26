@@ -313,17 +313,22 @@ class Policy(nn.Module, ABC):
         """
         act = self._action_to_numpy(act)
         if isinstance(self.action_space, gym.spaces.Box):
-            if self.action_scaling:
-                low, high = self.action_space.low, self.action_space.high
-                scale = high - low
-                scale = np.where(scale == 0, np.ones_like(scale), scale)
-                act = (act - low) * 2.0 / scale - 1.0
+            low, high = self.action_space.low, self.action_space.high
             if self.action_bound_method == "tanh":
-                if np.any(np.abs(act) > 1.0):
+                # Check the original action, because normalizing it can round or overflow
+                min_act, max_act = (low, high) if self.action_scaling else (-1.0, 1.0)
+                if np.any((act < min_act) | (act > max_act)):
                     raise ValueError(
-                        f"The inverse of tanh requires normalized actions in [-1, 1], but got: {act}. "
-                        "If the action space has a different range, use action_scaling=True.",
+                        f"The inverse of tanh requires actions in [{min_act}, {max_act}], but got: {act}. "
+                        "Without action_scaling=True, only [-1, 1] is supported.",
                     )
+            if self.action_scaling:
+                dtype = np.result_type(act.dtype, low.dtype)
+                scale = np.subtract(high, low, dtype=dtype)
+                scale = np.where(scale == 0, np.ones_like(scale), scale)
+                # Divide before doubling, which could overflow
+                act = np.subtract(act, low, dtype=dtype) / scale * 2.0 - 1.0
+            if self.action_bound_method == "tanh":
                 # The bounds have an infinite inverse, so use the closest value inside them.
                 act = np.where(np.abs(act) == 1.0, np.nextafter(act, 0.0), act)
                 act = (np.log(1.0 + act) - np.log(1.0 - act)) / 2.0
