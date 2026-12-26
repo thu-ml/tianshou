@@ -10,6 +10,10 @@ from tianshou.utils.net.common import Net
 from tianshou.utils.net.discrete import DiscreteCritic
 from tianshou.utils.torch_utils import policy_within_training_step
 
+# 15 rewards and the next larger float32 number, with their normalized advantages
+ADJACENT_REWARDS = [2**-126] * 15 + [2**-126 + 2**-149]
+ADJACENT_ADVANTAGES = [-0.25] * 15 + [3.75]
+
 
 def _update(
     algorithm_class: type[NPG],
@@ -78,12 +82,8 @@ def test_single_transition_uses_the_unnormalized_advantage(algorithm_class: type
     ("acts", "rewards", "advantages"),
     [
         pytest.param([0, 1, 1], [3e-9, 2e-9, 1e-9], [1.0, 0.0, -1.0], id="tiny"),
-        pytest.param(
-            [0] * 16,
-            [2**-126] * 15 + [2**-126 + 2**-149],  # adjacent float32 numbers
-            [-0.25] * 15 + [3.75],
-            id="std-underflows",
-        ),
+        pytest.param([0] * 16, ADJACENT_REWARDS, ADJACENT_ADVANTAGES, id="underflow-cancel"),
+        pytest.param([1] * 15 + [0], ADJACENT_REWARDS, ADJACENT_ADVANTAGES, id="underflow-learn"),
     ],
 )
 def test_tiny_unequal_advantages_are_normalized(
@@ -91,6 +91,18 @@ def test_tiny_unequal_advantages_are_normalized(
 ) -> None:
     logits, _ = _update(algorithm_class, acts, rewards)
     reference, _ = _update(algorithm_class, acts, advantages, advantage_normalization=False)
+    torch.testing.assert_close(logits, reference)
+
+
+@pytest.mark.parametrize("algorithm_class", [NPG, TRPO])
+def test_order_of_tiny_advantages_does_not_matter(algorithm_class: type[NPG]) -> None:
+    large, small = 2.5 * 2**-126, 2**-149
+    acts = [0] * 4 + [0, 1] * 6
+    # only the first four transitions are reordered, and they share the same action
+    rest = [small, -small] * 6
+    logits, _ = _update(algorithm_class, acts, [large, -large, 0.0, 0.0, *rest])
+    reference, _ = _update(algorithm_class, acts, [0.0, 0.0, large, -large, *rest])
+    assert logits[0] > logits[1]
     torch.testing.assert_close(logits, reference)
 
 

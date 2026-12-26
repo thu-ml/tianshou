@@ -135,13 +135,16 @@ class NPG(ActorCriticOnPolicyAlgorithm):
         batch.logp_old = torch.cat(old_log_prob, dim=0)
         if self.advantage_normalization and batch.adv.numel() > 1:
             adv = batch.adv
-            std = adv.std()
-            tiny = torch.finfo(adv.dtype).tiny
-            if (adv == adv[0]).all() | (std < tiny):
-                # scale tiny differences into the normal range; constants become zero
-                adv = (adv - adv[0]) / tiny
-                std = adv.std().clamp_min(tiny)
-            batch.adv = (adv - adv.mean()) / std
+            if (adv == adv[0]).all():
+                # the standard deviation is 0, or not quite 0 if the mean is rounded
+                batch.adv = torch.zeros_like(adv)
+            else:
+                std = adv.std()
+                if std == 0:
+                    # it underflowed, so scale the advantages to unit range first
+                    adv = (adv - adv.mean()) / (adv.amax() - adv.amin())
+                    std = adv.std()
+                batch.adv = (adv - adv.mean()) / std
         return batch
 
     def _update_with_batch(  # type: ignore[override]
