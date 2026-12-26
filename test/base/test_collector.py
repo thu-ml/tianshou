@@ -1391,6 +1391,41 @@ def test_collector_maps_actions_with_the_settings_of_each_agent(
             np.testing.assert_allclose(received, [3, 10])
 
 
+class FixedAgentEnv(TurnBasedEnv):
+    """The same agent acts in every step."""
+
+    def __init__(self, agent_id: str, action_space: gym.spaces.Box) -> None:
+        super().__init__(agent_id)
+        self.action_space = action_space
+
+    def step(self, action: np.ndarray) -> tuple[dict, np.ndarray, bool, bool, dict]:
+        agent_id = self.agent_id
+        _, *result = super().step(action)
+        self.agent_id = agent_id
+        return self._obs(), *result  # type: ignore[return-value]
+
+
+@pytest.mark.parametrize("collector_class", [Collector, AsyncCollector])
+def test_collector_keeps_the_action_dtype_of_each_agent(collector_class: type[Collector]) -> None:
+    """A float32 and a float64 worker both accept their actions when they are ready together."""
+    spaces: dict[str, gym.spaces.Box] = {
+        "A": gym.spaces.Box(-1, 1, (2,), np.float32),
+        "B": gym.spaces.Box(-1, 1, (2,), np.float64),
+    }
+    env_fns = [partial(FixedAgentEnv, agent_id, spaces[agent_id]) for agent_id in "BAB"]
+    wait_num = 2 if collector_class is AsyncCollector else None
+    env = BaseVectorEnv(env_fns, WaitNumDummyEnvWorker, wait_num=wait_num)
+    policies: dict[str | int, Policy] = {
+        agent_id: ConstantActionPolicy(space, np.array(0.5, np.float32), action_scaling=True)
+        for agent_id, space in spaces.items()
+    }
+    buffer = VectorReplayBuffer(total_size=30, buffer_num=3)
+    collector = collector_class(MultiAgentPolicy(policies), env, buffer)
+    collector.reset()
+    collector.collect(n_step=6)
+    assert buffer[:].act.dtype == np.float32
+
+
 @pytest.mark.parametrize("need_state", [False, True])
 def test_async_collector_reset_env_with_pending_workers(need_state: bool) -> None:
     """`reset_env` alone starts all envs anew, also those that were still stepping."""

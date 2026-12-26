@@ -1,4 +1,5 @@
 from collections.abc import Callable
+from itertools import chain
 from typing import Any, Generic, Literal, Protocol, Self, TypeVar, cast, overload
 
 import numpy as np
@@ -122,6 +123,9 @@ class MultiAgentPolicy(Policy):
         If a subclass overrides `map_action` or `map_action_inverse`, or if action scaling or a bound
         method is set on this policy itself, its own method is used instead.
 
+        If the actions for the environments have different floating-point dtypes, the result is a 1-D
+        object array, in which each action keeps its dtype.
+
         Agents that share a replay buffer should return the same dtype from `map_action_inverse`,
         because the first stored action determines the dtype of the buffer.
         """
@@ -149,7 +153,12 @@ class MultiAgentPolicy(Policy):
             mapped.append(np.array(agent_act))
         if sum(map(len, indices)) != len(act):
             raise ValueError(f"No policy for some of the agents {np.unique(obs.agent_id)}")
-        grouped = np.concatenate(mapped, dtype=_common_dtype(mapped), casting="unsafe")
+        dtype = _common_dtype(mapped)
+        if not inverse and dtype.kind in "fO" and any(a.dtype != dtype for a in mapped):
+            # The common dtype may not fit the action space of every agent, so keep the rows as they are
+            grouped = np.fromiter(chain.from_iterable(mapped), object)
+        else:
+            grouped = np.concatenate(mapped, dtype=dtype, casting="unsafe")
         result = np.empty_like(grouped)
         result[np.concatenate(indices)] = grouped
         return result
