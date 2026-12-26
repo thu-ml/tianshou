@@ -15,17 +15,14 @@ ADJACENT_REWARDS = [2**-126] * 15 + [2**-126 + 2**-149]
 ADJACENT_ADVANTAGES = [-0.25] * 15 + [3.75]
 
 
-def _update(
+def _setup(
     algorithm_class: type[NPG],
     acts: list[int],
     rewards: list[float],
     advantage_normalization: bool = True,
     logits: tuple[float, float] = (0.0, 0.0),
-) -> tuple[torch.Tensor, float]:
-    """Update on terminal transitions with observation 0, starting from a critic that predicts 0.
-
-    :return: the logits and the critic's prediction after the update.
-    """
+) -> tuple[NPG, ReplayBuffer]:
+    """Create an algorithm with a critic that predicts 0, and terminal transitions with observation 0."""
     actor = Net(state_shape=1, action_shape=2)
     critic = DiscreteCritic(preprocess_net=Net(state_shape=1))
     for param in (*actor.parameters(), *critic.parameters()):
@@ -43,11 +40,23 @@ def _update(
         buffer.add(
             Batch(obs=[0.0], obs_next=[0.0], act=act, rew=rew, terminated=True, truncated=False)
         )
+    return algorithm, buffer
+
+
+def _update(
+    algorithm_class: type[NPG],
+    acts: list[int],
+    rewards: list[float],
+    advantage_normalization: bool = True,
+    logits: tuple[float, float] = (0.0, 0.0),
+) -> tuple[torch.Tensor, float]:
+    """Return the logits and the critic's prediction after one update."""
+    algorithm, buffer = _setup(algorithm_class, acts, rewards, advantage_normalization, logits)
     with policy_within_training_step(algorithm.policy):
         algorithm.update(buffer, batch_size=None, repeat=1)
     obs = torch.zeros(1, 1)
     with torch.no_grad():
-        return actor(obs)[0][0], critic(obs).item()
+        return algorithm.policy.actor(obs)[0][0], algorithm.critic(obs).item()
 
 
 @pytest.mark.parametrize("algorithm_class", [NPG, TRPO])
@@ -94,16 +103,17 @@ def test_tiny_unequal_advantages_are_normalized(
     torch.testing.assert_close(logits, reference)
 
 
-@pytest.mark.parametrize("algorithm_class", [NPG, TRPO])
-def test_order_of_tiny_advantages_does_not_matter(algorithm_class: type[NPG]) -> None:
+@pytest.mark.parametrize("large_first", [True, False])
+def test_order_of_tiny_advantages_does_not_matter(large_first: bool) -> None:
     large, small = 2.5 * 2**-126, 2**-149
-    acts = [0] * 4 + [0, 1] * 6
-    # only the first four transitions are reordered, and they share the same action
-    rest = [small, -small] * 6
-    logits, _ = _update(algorithm_class, acts, [large, -large, 0.0, 0.0, *rest])
-    reference, _ = _update(algorithm_class, acts, [0.0, 0.0, large, -large, *rest])
-    assert logits[0] > logits[1]
-    torch.testing.assert_close(logits, reference)
+    pair, zeros = [large, -large], [0.0, 0.0]
+    rewards = (pair + zeros if large_first else zeros + pair) + [small, -small] * 6
+    algorithm, buffer = _setup(NPG, [0] * len(rewards), rewards)
+    batch, indices = buffer.sample(0)
+    result = algorithm._preprocess_batch(batch, buffer, indices)
+    expected = torch.tensor(rewards, dtype=torch.float64)  # the mean is 0
+    # The small advantages are about 1e-7, so an absolute tolerance would hide them.
+    torch.testing.assert_close(result.adv.double(), expected / expected.std(), atol=0, rtol=1e-6)
 
 
 @pytest.mark.filterwarnings("ignore:Line search failed")
