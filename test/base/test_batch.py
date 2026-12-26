@@ -997,6 +997,38 @@ class TestAssignment:
         batch_no_nan = Batch(a=[4, 5, 6], b=[7, 8, 9], c={"d": np.array([1, 2, 3])})
         assert batch_no_nan.dropnull() == batch_no_nan
 
+    @staticmethod
+    def test_dropnull_keeps_row_shapes() -> None:
+        batch = Batch(
+            obs=np.array([[1.0, 2.0], [np.nan, 4.0], [5.0, 6.0]]),
+            rew=np.array([1.0, 2.0, 3.0]),
+            info={
+                "frames": np.arange(12).reshape(3, 2, 2),
+                "id": np.fromiter([11, 12, np.array([13])], object),
+            },
+        )
+        with pytest.warns(UserWarning, match="different shapes"):
+            result = batch.dropnull()
+        assert result == batch[[0, 2]]
+        assert result.info.id.dtype == object
+        assert isinstance(result.info.id[0], int)
+
+    @staticmethod
+    def test_dropnull_converts_tensor_cells_before_stacking() -> None:
+        scores = [torch.tensor(100_000), None, torch.tensor(1, dtype=torch.float16)]
+        batch = Batch(info={"score": np.fromiter(scores, object)})
+        np.testing.assert_array_equal(batch.dropnull().info.score, [100_000, 1])
+
+        ids = np.fromiter([torch.tensor(11), None, torch.tensor([13])], object)
+        with pytest.warns(UserWarning, match="different shapes"):
+            result = Batch(info={"id": ids}).dropnull().info.id
+        assert result.dtype == object
+        assert all(isinstance(cell, np.ndarray) for cell in result)
+        np.testing.assert_array_equal(result[0], 11)
+        np.testing.assert_array_equal(result[1], [13])
+        # the batch itself keeps its tensors
+        assert isinstance(ids[0], torch.Tensor)
+
 
 class TestSlicing:
     # TODO: parametrize with other dists

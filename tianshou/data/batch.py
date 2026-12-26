@@ -1300,16 +1300,9 @@ class Batch(BatchProtocol):
         return is_any_true(is_any_null_batch)
 
     def dropnull(self) -> Self:
-        # we need to use dicts since a batch retrieved for a single index has no length and cat fails
-        # TODO: make cat work with batches containing scalars?
-        sub_batches = []
-        for b in self:
-            if b.hasnull():
-                continue
-            # needed for cat to work
-            b = b.apply_values_transform(np.atleast_1d)
-            sub_batches.append(b)
-        return Batch.cat(sub_batches)
+        # torch.stack promotes to the smallest common float dtype and rejects different shapes,
+        # so tensors are converted before stacking.
+        return Batch.stack([_tensors_to_numpy(row) for row in self if not row.hasnull()])
 
     def replace_empty_batches_by_none(self) -> None:
         """Goes through the batch-tree" recursively and replaces empty batches by None.
@@ -1345,6 +1338,19 @@ def _key_structure(batch: Batch) -> dict[str, Any]:
         key: _key_structure(value) if isinstance(value, Batch) and value.get_keys() else None
         for key, value in batch.items()
     }
+
+
+def _tensors_to_numpy(batch: TBatch) -> TBatch:
+    """Return a batch with tensors as arrays and all other values, e.g. Python scalars, as they are."""
+    result = Batch()
+    for key, val in batch.items():
+        if isinstance(val, Batch):
+            val = _tensors_to_numpy(val)
+        elif isinstance(val, torch.Tensor):
+            val = val.detach().cpu().numpy()
+        # assigning by key would convert scalars to arrays
+        result.__dict__[key] = val
+    return result  # type: ignore
 
 
 def _apply_batch_values_func_recursively(

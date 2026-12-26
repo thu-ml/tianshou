@@ -1790,36 +1790,63 @@ def test_custom_key() -> None:
             assert len(sampled_batch.__dict__[key].get_keys()) == 0
 
 
-def test_buffer_dropnull() -> None:
-    size = 10
-    buf = ReplayBuffer(size, ignore_obs_next=True)
+@pytest.mark.parametrize(("size", "ignore_obs_next"), [(10, True), (4, False)])
+def test_buffer_dropnull(size: int, ignore_obs_next: bool) -> None:
+    buf = ReplayBuffer(size, ignore_obs_next=ignore_obs_next)
     for i in range(4):
+        x = np.array([i, i + 0.5])
         buf.add(
             cast(
                 RolloutBatchProtocol,
                 Batch(
-                    obs={
-                        "mask1": i + 1,
-                        "mask2": i + 4,
-                        "mask": i,
-                    },
-                    act={"act_id": i, "position_id": i + 3},
+                    obs={"vec": x, "id": i},
+                    obs_next={"vec": x + 1, "id": i + 1},
+                    act={"move": x * 2},
                     rew=i,
                     terminated=i % 3 == 0,
                     truncated=False,
-                    info={"if": i},
+                    info={"id": i},
                 ),
             ),
         )
 
-    assert len(buf[:3]) == 3
-
-    buf.set_array_at_key(np.array([1, 2, 3], float), "newkey", [0, 1, 2])
-    assert np.array_equal(buf.newkey[:3], np.array([1, 2, 3], float))
+    buf.set_array_at_key(np.arange(3.0), "newkey", [0, 1, 3])
+    np.testing.assert_array_equal(buf.newkey[[0, 1, 3]], [0, 1, 2])
+    buf.rew[1] = np.nan
     assert buf.hasnull()
+    expected = buf[[0, 3]]
+
     buf.dropnull()
-    assert len(buf[:3]) == 3
+    assert buf.sample(0)[0] == expected
     assert not buf.hasnull()
+
+
+def test_buffer_dropnull_tensor_info() -> None:
+    buf = ReplayBuffer(3)
+    scores = [torch.tensor(100_000), None, torch.tensor(1, dtype=torch.float16)]
+    ids = [torch.tensor(11), torch.tensor(12), torch.tensor([13])]
+    for i in range(3):
+        # the object arrays of a batched transition keep the tensors as cells
+        batch = Batch(
+            obs=[i],
+            act=[0],
+            rew=[i],
+            terminated=[False],
+            truncated=[False],
+            obs_next=[i + 1],
+            info={
+                "score": np.fromiter([scores[i]], object),
+                "id": np.fromiter([ids[i]], object),
+            },
+        )
+        buf.add(cast(RolloutBatchProtocol, batch), buffer_ids=[0])
+
+    with pytest.warns(UserWarning, match="different shapes"):
+        buf.dropnull()
+    info = cast(Batch, buf.sample(0)[0].info)
+    np.testing.assert_array_equal(info.score, [100_000, 1])
+    np.testing.assert_array_equal(info.id[0], 11)
+    np.testing.assert_array_equal(info.id[1], [13])
 
 
 @pytest.fixture
