@@ -74,10 +74,23 @@ def test_single_transition_uses_the_unnormalized_advantage(algorithm_class: type
 
 
 @pytest.mark.parametrize("algorithm_class", [NPG, TRPO])
-def test_tiny_unequal_advantages_are_normalized(algorithm_class: type[NPG]) -> None:
-    logits, _ = _update(algorithm_class, [0, 1], [1e-9, -1e-9])
-    reference, _ = _update(algorithm_class, [0, 1], [1.0, -1.0])
-    assert logits[0] > logits[1]
+@pytest.mark.parametrize(
+    ("acts", "rewards", "advantages"),
+    [
+        pytest.param([0, 1, 1], [3e-9, 2e-9, 1e-9], [1.0, 0.0, -1.0], id="tiny"),
+        pytest.param(
+            [0] * 16,
+            [2**-126] * 15 + [2**-126 + 2**-149],  # adjacent float32 numbers
+            [-0.25] * 15 + [3.75],
+            id="std-underflows",
+        ),
+    ],
+)
+def test_tiny_unequal_advantages_are_normalized(
+    algorithm_class: type[NPG], acts: list[int], rewards: list[float], advantages: list[float]
+) -> None:
+    logits, _ = _update(algorithm_class, acts, rewards)
+    reference, _ = _update(algorithm_class, acts, advantages, advantage_normalization=False)
     torch.testing.assert_close(logits, reference)
 
 

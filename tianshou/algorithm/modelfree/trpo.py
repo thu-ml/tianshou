@@ -156,8 +156,12 @@ class TRPO(NPG):
                 )
 
                 if curvature > 0:
-                    # taking the root first keeps the step finite for a tiny curvature
-                    step_size = (2 * self.max_kl) ** 0.5 * curvature.rsqrt()
+                    bound = 2 * self.max_kl
+                    step_size = torch.sqrt(bound / curvature)
+                    # take the root first only if the ratio overflowed
+                    step_size = torch.where(
+                        step_size.isinf(), bound**0.5 * curvature.rsqrt(), step_size
+                    )
 
                     # stepsize: linesearch stepsize
                     with torch.no_grad():
