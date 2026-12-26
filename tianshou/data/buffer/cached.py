@@ -1,3 +1,5 @@
+from typing import Any
+
 import numpy as np
 
 from tianshou.data import ReplayBuffer, ReplayBufferManager
@@ -42,6 +44,11 @@ class CachedReplayBuffer(ReplayBufferManager):
         self.main_buffer = self.buffers[0]
         self.cached_buffers = self.buffers[1:]
         self.cached_buffer_num = cached_buffer_num
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        super().__setstate__(state)
+        self.main_buffer = self.buffers[0]
+        self.cached_buffers = self.buffers[1:]
 
     def add(
         self,

@@ -1649,11 +1649,11 @@ def test_multibuf_hdf5() -> None:
         assert _buffers[k].stack_num == buffers[k].stack_num
         assert _buffers[k].maxsize == buffers[k].maxsize
         assert np.all(_buffers[k]._indices == buffers[k]._indices)
-    # check shallow copy in VectorReplayBuffer
+    # check shallow copy in loaded VectorReplayBuffer and CachedReplayBuffer
     for k in ["vector", "cached"]:
-        buffers[k].info.number.n[0] = -100
-        assert buffers[k].buffers[0].info.number.n[0] == -100
-    # check if still behave normally
+        _buffers[k].info.number.n[0] = -100
+        assert _buffers[k].buffers[0].info.number.n[0] == -100
+    # check if loaded buffers still behave normally
     for k in ["vector", "cached"]:
         kwargs = {
             "obs": Batch(index=np.array([5])),
@@ -1664,8 +1664,8 @@ def test_multibuf_hdf5() -> None:
             "done": False,
             "info": {"number": {"n": i}, "Timelimit.truncate": True},
         }
-        buffers[k].add(Batch.stack([kwargs, kwargs, kwargs, kwargs]))
-        act = np.zeros(buffers[k].maxsize)
+        _buffers[k].add(Batch.stack([kwargs, kwargs, kwargs, kwargs]))
+        act = np.zeros(_buffers[k].maxsize)
         if k == "vector":
             act[np.arange(5)] = np.array([0, 1, 2, 3, 5])
             act[np.arange(5) + size] = np.array([0, 1, 2, 3, 5])
@@ -1677,9 +1677,9 @@ def test_multibuf_hdf5() -> None:
             act[np.arange(3) + size * 2] = np.array([3, 5, 2])
             act[np.arange(3) + size * 3] = np.array([3, 5, 2])
             act[size * 4] = 5
-        assert np.allclose(buffers[k].act, act)
+        assert np.allclose(_buffers[k].act, act)
         info_keys = ["number", "extra", "Timelimit.truncate"]
-        assert set(buffers[k].info.keys()) == set(info_keys)
+        assert set(_buffers[k].info.keys()) == set(info_keys)
 
     for path in paths.values():
         os.remove(path)
@@ -2056,3 +2056,156 @@ def test_add_last_frame_requires_obs_next_only_when_stored() -> None:
     buffer = ReplayBuffer(2, save_only_last_obs=True, ignore_obs_next=True)
     buffer.add(batch, buffer_ids=[0])
     assert buffer[0].obs == 2
+
+
+@pytest.mark.parametrize("method", ["pickle", "hdf5"])
+@pytest.mark.parametrize(
+    "buffer_cls",
+    [VectorReplayBuffer, PrioritizedVectorReplayBuffer],
+)
+def test_vector_buffer_preserves_child_views_after_reload(
+    tmp_path: Any,
+    method: str,
+    buffer_cls: type[VectorReplayBuffer] | type[PrioritizedVectorReplayBuffer],
+) -> None:
+    kwargs: dict[str, Any] = (
+        {"alpha": 0.6, "beta": 0.4} if buffer_cls is PrioritizedVectorReplayBuffer else {}
+    )
+    buf = buffer_cls(total_size=10, buffer_num=2, **kwargs)
+    buf.add(
+        cast(
+            RolloutBatchProtocol,
+            Batch(
+                obs=[0, 10],
+                act=[0, 0],
+                rew=[1.0, 1.0],
+                terminated=[False, False],
+                truncated=[False, False],
+            ),
+        ),
+    )
+    assert buf.unfinished_index().tolist() == [0, 5]
+
+    if method == "pickle":
+        reloaded = pickle.loads(pickle.dumps(buf))
+    else:
+        path = str(tmp_path / "buf.hdf5")
+        buf.save_hdf5(path)
+        reloaded = buffer_cls.load_hdf5(path)
+
+    assert np.shares_memory(reloaded._meta.done, reloaded.buffers[0]._meta.done)
+    assert np.shares_memory(reloaded._meta.done, reloaded.buffers[1]._meta.done)
+    reloaded.add(
+        cast(
+            RolloutBatchProtocol,
+            Batch(
+                obs=[1, 11],
+                act=[0, 0],
+                rew=[1.0, 1.0],
+                terminated=[True, True],
+                truncated=[False, False],
+            ),
+        ),
+    )
+    assert reloaded.unfinished_index().tolist() == []
+
+
+@pytest.mark.parametrize("method", ["pickle", "hdf5"])
+def test_cached_buffer_preserves_subbuffer_references_after_reload(
+    tmp_path: Any,
+    method: str,
+) -> None:
+    cbuf = CachedReplayBuffer(ReplayBuffer(10), cached_buffer_num=2, max_episode_length=5)
+    cbuf.add(
+        cast(
+            RolloutBatchProtocol,
+            Batch(
+                obs=[1, 2],
+                act=[1, 2],
+                rew=[1.0, 1.0],
+                terminated=[False, False],
+                truncated=[False, False],
+            ),
+        ),
+    )
+    if method == "pickle":
+        reloaded = pickle.loads(pickle.dumps(cbuf))
+    else:
+        path = str(tmp_path / "cached.hdf5")
+        cbuf.save_hdf5(path)
+        reloaded = CachedReplayBuffer.load_hdf5(path)
+
+    assert reloaded.main_buffer is reloaded.buffers[0]
+    assert all(
+        cached is buf
+        for cached, buf in zip(reloaded.cached_buffers, reloaded.buffers[1:], strict=True)
+    )
+    reloaded.add(
+        cast(
+            RolloutBatchProtocol,
+            Batch(
+                obs=[3, 4],
+                act=[3, 4],
+                rew=[1.0, 1.0],
+                terminated=[True, True],
+                truncated=[False, False],
+            ),
+        ),
+    )
+    assert len(reloaded.main_buffer) == 4
+    assert len(reloaded.buffers[0]) == 4
+    batch, _ = reloaded.sample(4)
+    assert len(batch) == 4
+    assert set(reloaded.main_buffer.obs[:4].tolist()) == {1, 2, 3, 4}
+
+
+def _her_binary_reward(ag: np.ndarray, dg: np.ndarray) -> np.ndarray:
+    return np.where(np.all(ag == dg, axis=-1), 0.0, -1.0)
+
+
+@pytest.mark.parametrize("method", ["pickle", "hdf5"])
+def test_her_vector_buffer_relabels_after_reload(tmp_path: Any, method: str) -> None:
+    hbuf = HERVectorReplayBuffer(
+        total_size=20,
+        buffer_num=2,
+        horizon=5,
+        future_k=100,
+        compute_reward_fn=_her_binary_reward,
+    )
+    for _ in range(2):
+        for step, done in [(0, False), (1, False), (2, True)]:
+            hbuf.add(
+                cast(
+                    RolloutBatchProtocol,
+                    Batch(
+                        obs=Batch(
+                            observation=[[step], [step]],
+                            achieved_goal=[[step], [step]],
+                            desired_goal=[[99], [99]],
+                        ),
+                        obs_next=Batch(
+                            observation=[[step + 1], [step + 1]],
+                            achieved_goal=[[step + 1], [step + 1]],
+                            desired_goal=[[99], [99]],
+                        ),
+                        act=[0, 0],
+                        rew=[-1.0, -1.0],
+                        terminated=[done, done],
+                        truncated=[False, False],
+                    ),
+                ),
+            )
+
+    if method == "pickle":
+        reloaded = pickle.loads(pickle.dumps(hbuf))
+    else:
+        path = str(tmp_path / "her.hdf5")
+        hbuf.save_hdf5(path)
+        reloaded = HERVectorReplayBuffer.load_hdf5(path)
+
+    assert np.shares_memory(reloaded._meta.rew, reloaded.buffers[0]._meta.rew)
+    np.random.seed(0)
+    batch, _ = reloaded.sample(6)
+    assert isinstance(batch.obs, Batch)
+    assert np.any(batch.obs.desired_goal != 99)
+    assert np.any(batch.rew == 0.0)
