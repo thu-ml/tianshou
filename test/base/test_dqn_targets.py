@@ -30,13 +30,13 @@ def _make_dqn(**kwargs: Any) -> DQN:
 def test_target_update_step_backward_compatibility() -> None:
     key = DQN._STATE_DICT_KEY_TARGET_UPDATE_STEP
     assert key not in _make_dqn().state_dict()
-    legacy = _make_dqn(target_update_freq=3).state_dict()
-    del legacy[key]
     restored = _make_dqn(target_update_freq=3)
-    restored.load_state_dict(legacy, strict=True)
-    assert restored._iter == 0
+    legacy = restored.state_dict()
+    del legacy[key]
     # Loading weights alone into an active run shouldn't reset its schedule.
     restored._periodically_update_lagged_network_weights()
+    restored.load_state_dict(legacy, strict=True)
+    assert restored._iter == 1
     restored.load_state_dict({}, strict=False)
     assert restored._iter == 1
 
