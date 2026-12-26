@@ -65,6 +65,17 @@ def get_args() -> argparse.Namespace:
     return parser.parse_known_args()[0]
 
 
+def make_critic(args: argparse.Namespace) -> ContinuousCritic:
+    """Creates a critic with newly initialized parameters."""
+    net_c = Net(
+        state_shape=args.state_shape,
+        action_shape=args.action_shape,
+        hidden_sizes=args.hidden_sizes,
+        concat=True,
+    )
+    return ContinuousCritic(preprocess_net=net_c).to(args.device)
+
+
 def gather_data() -> VectorReplayBuffer:
     """Return expert buffer data."""
     args = get_args()
@@ -100,20 +111,7 @@ def gather_data() -> VectorReplayBuffer:
         unbounded=True,
     ).to(args.device)
     actor_optim = AdamOptimizerFactory(lr=args.actor_lr)
-    net_c = Net(
-        state_shape=args.state_shape,
-        action_shape=args.action_shape,
-        hidden_sizes=args.hidden_sizes,
-        concat=True,
-    )
-    critic = ContinuousCritic(preprocess_net=net_c).to(args.device)
-    net_c2 = Net(
-        state_shape=args.state_shape,
-        action_shape=args.action_shape,
-        hidden_sizes=args.hidden_sizes,
-        concat=True,
-    )
-    critic2 = ContinuousCritic(preprocess_net=net_c2).to(args.device)
+    critic, critic2 = make_critic(args), make_critic(args)
     critic_optim = AdamOptimizerFactory(lr=args.critic_lr)
 
     action_dim = space_info.action_info.action_dim

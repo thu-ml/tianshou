@@ -11,7 +11,7 @@ import torch
 from torch.utils.tensorboard import SummaryWriter
 
 from test.determinism_test import AlgorithmDeterminismTest
-from test.offline.gather_pendulum_data import expert_file_name, gather_data
+from test.offline.gather_pendulum_data import expert_file_name, gather_data, make_critic
 from tianshou.algorithm import CQL, Algorithm
 from tianshou.algorithm.imitation.cql import _conservative_loss, _sample_uniform_actions
 from tianshou.algorithm.modelfree.sac import AutoAlpha, SACPolicy
@@ -213,20 +213,7 @@ def test_cql(args: argparse.Namespace = get_args(), enable_assertions: bool = Tr
     actor_optim = AdamOptimizerFactory(lr=args.actor_lr)
 
     # critic network
-    net_c = Net(
-        state_shape=args.state_shape,
-        action_shape=args.action_shape,
-        hidden_sizes=args.hidden_sizes,
-        concat=True,
-    )
-    critic = ContinuousCritic(preprocess_net=net_c).to(args.device)
-    net_c2 = Net(
-        state_shape=args.state_shape,
-        action_shape=args.action_shape,
-        hidden_sizes=args.hidden_sizes,
-        concat=True,
-    )
-    critic2 = ContinuousCritic(preprocess_net=net_c2).to(args.device)
+    critic, critic2 = make_critic(args), make_critic(args)
     critic_optim = AdamOptimizerFactory(lr=args.critic_lr)
 
     if args.auto_alpha:

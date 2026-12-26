@@ -171,8 +171,9 @@
   learning rate to zero before the first update.
 * `SAC`, `DiscreteSAC`, `TD3`, `TD3BC`, `CQL` and `BCQ` now warn when `critic2` is omitted. The second
   critic is then still a copy of the first one, and with identical parameters the two can stay
-  identical throughout training, so that clipped double Q-learning has no effect. Pass an
-  independently initialized `critic2` to avoid this. The high-level API already does.
+  identical throughout training, so that clipped double Q-learning has no effect. For a
+  new run, pass an independently initialized `critic2`. The high-level API already does. Resuming
+  training restores both critics' saved weights.
 
 ## Replay and data collection
 

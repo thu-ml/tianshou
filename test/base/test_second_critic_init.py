@@ -26,7 +26,7 @@ OPTIM = AdamOptimizerFactory(lr=1e-3)
 ACTION_SPACE = gym.spaces.Box(-1.0, 1.0, (1,))
 OBS = torch.tensor([[0.3, -0.7], [1.0, 0.5]])
 ACT = torch.tensor([[0.2], [-0.4]])
-WARNING = "No critic2 was passed"
+WARNING = "Using a copy of the first critic as critic2"
 
 
 def _critic() -> ContinuousCritic:
@@ -39,9 +39,7 @@ def _build(
     algorithm: type, critic: torch.nn.Module, critic2: torch.nn.Module | None
 ) -> SAC | CQL | TD3 | TD3BC | BCQ | DiscreteSAC:
     if algorithm is BCQ:
-        perturbation = Perturbation(
-            preprocess_net=Net(state_shape=2, action_shape=1), max_action=1.0
-        )
+        perturbation = Perturbation(preprocess_net=torch.nn.Linear(3, 1), max_action=1.0)
         vae = VAE(
             encoder=torch.nn.Linear(3, 4),
             decoder=torch.nn.Linear(3, 1),
@@ -96,11 +94,14 @@ def test_omitted_second_critic_is_copied_with_a_warning(algorithm_type: type) ->
     frozen = next(critic.parameters()).requires_grad_(False)
     with pytest.warns(UserWarning, match=WARNING):
         algorithm = _build(algorithm_type, critic, critic2=None)
-    assert algorithm.critic2 is not critic
     copied = next(algorithm.critic2.parameters())
     assert not copied.requires_grad
     torch.testing.assert_close(copied, frozen)
-    torch.testing.assert_close(_q(algorithm.critic2), _q(critic))
+    # Updating the copy must leave the first critic alone.
+    q2_before = _q(algorithm.critic2)
+    algorithm.critic2_optim.step(q2_before.mean())
+    torch.testing.assert_close(_q(critic), q2_before, rtol=0, atol=0)
+    assert not torch.equal(_q(algorithm.critic2), q2_before)
 
 
 @pytest.mark.parametrize("algorithm_type", [SAC, CQL, TD3, TD3BC, BCQ, DiscreteSAC])
