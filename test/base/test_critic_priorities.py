@@ -78,19 +78,14 @@ def _redq(values: torch.Tensor) -> REDQ:
     )
 
 
-def _update(
-    make_algorithm: Callable[[torch.Tensor], OffPolicyAlgorithm],
-    values: torch.Tensor,
-    rewards: tuple[float, float],
-) -> PrioritizedReplayBuffer:
+def _update(algorithm: OffPolicyAlgorithm, rewards: tuple[float, float]) -> PrioritizedReplayBuffer:
     """Update on two terminal transitions, whose targets are the rewards."""
     buffer = PrioritizedReplayBuffer(2, alpha=1.0, beta=1.0)
-    act = 0 if make_algorithm is _discrete_sac else [0.0]
+    act = 0 if isinstance(algorithm.policy.action_space, gym.spaces.Discrete) else [0.0]
     for rew in rewards:
         buffer.add(
             Batch(obs=[0.0], obs_next=[0.0], act=act, rew=rew, terminated=True, truncated=False)
         )
-    algorithm = make_algorithm(values)
     with policy_within_training_step(algorithm.policy):
         algorithm.update(buffer, sample_size=0)
     return buffer
@@ -101,17 +96,31 @@ def test_priorities_average_absolute_critic_errors(
     make_algorithm: Callable[[torch.Tensor], OffPolicyAlgorithm],
 ) -> None:
     # The critics predict 4 and 0. The targets 1 and -2 give errors (3, -1) and (6, 2).
-    buffer = _update(make_algorithm, torch.tensor([4.0, 0.0]), rewards=(1.0, -2.0))
+    buffer = _update(make_algorithm(torch.tensor([4.0, 0.0])), rewards=(1.0, -2.0))
     # Errors of opposite sign must not cancel.
     np.testing.assert_allclose(buffer.weight[np.arange(2)], [2.0, 4.0], rtol=1e-6)
 
 
 @pytest.mark.parametrize("make_algorithm", [_td3, _td3_bc])
 def test_large_float16_errors_keep_the_buffer_sampleable(
-    make_algorithm: Callable[[torch.Tensor], OffPolicyAlgorithm],
+    make_algorithm: Callable[[torch.Tensor], TD3], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    algorithm = make_algorithm(torch.tensor([40000.0, -40000.0]))
+    minimize = algorithm._minimize_critic_squared_loss
+
+    def half_td(*args: Any) -> tuple[torch.Tensor, torch.Tensor]:
+        td, loss = minimize(*args)
+        return td.half(), loss
+
     # The magnitudes fit into float16, but their sum does not.
-    values = torch.tensor([40000.0, -40000.0], dtype=torch.float16)
-    buffer = _update(make_algorithm, values, rewards=(0.0, 0.0))
+    monkeypatch.setattr(algorithm, "_minimize_critic_squared_loss", half_td)
+    buffer = _update(algorithm, rewards=(0.0, 0.0))
     np.testing.assert_allclose(buffer.weight[np.arange(2)], [40000.0, 40000.0])
     assert len(buffer.sample(2)[0]) == 2
+
+
+def test_priorities_do_not_depend_on_the_order_of_the_critics() -> None:
+    # Half of the smallest float16 number rounds to zero.
+    td1, td2 = torch.tensor([[2**-24, 0.0], [0.0, -(2**-24)]], dtype=torch.float16)
+    priorities = TD3._mean_absolute_error(td1, td2)
+    assert priorities[0] == priorities[1]

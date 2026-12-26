@@ -103,9 +103,10 @@ class ActorDualCriticsOffPolicyAlgorithm(
 
     @staticmethod
     def _mean_absolute_error(td1: torch.Tensor, td2: torch.Tensor) -> torch.Tensor:
-        """Averages the critics' absolute TD errors without summing them, which could overflow."""
+        """Averages the critics' absolute TD errors, halving each first if their sum overflows."""
         abs_td1, abs_td2 = td1.abs(), td2.abs()
-        return abs_td1 + (abs_td2 - abs_td1) / 2.0
+        total = abs_td1 + abs_td2
+        return torch.where(total.isinf(), abs_td1 / 2 + abs_td2 / 2, total / 2)
 
     def _update_critics(self, batch: RolloutBatchProtocol) -> tuple[torch.Tensor, torch.Tensor]:
         """Takes an optimizer step for each critic and stores the new priorities in `batch.weight`.
