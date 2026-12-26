@@ -28,6 +28,7 @@ from tianshou.data.types import (
     BatchWithReturnsProtocol,
     ObsBatchProtocol,
     RolloutBatchProtocol,
+    TObs,
 )
 from tianshou.data.utils.converter import _to_numba_array, _to_numba_scalar
 from tianshou.utils.determinism import TraceLogger
@@ -279,10 +280,11 @@ class Policy(nn.Module, ABC):
             policy.forward.
 
         :return: action in the same form of input "act" but remap to the target action
-            space.
+            space. Bounded or scaled actions have the dtype of a floating-point `Box`.
         """
         act = self._action_to_numpy(act)
         if isinstance(self.action_space, gym.spaces.Box):
+            low, high = self.action_space.low, self.action_space.high
             if self.action_bound_method == "clip":
                 act = np.clip(act, -1.0, 1.0)
             elif self.action_bound_method == "tanh":
@@ -291,8 +293,15 @@ class Policy(nn.Module, ABC):
                 assert np.min(act) >= -1.0 and np.max(act) <= 1.0, (
                     f"action scaling only accepts raw action range = [-1, 1], but got: {act}"
                 )
-                low, high = self.action_space.low, self.action_space.high
-                act = low + (high - low) * (act + 1.0) / 2.0
+                scale = high - low
+                # Halve before multiplying, which could overflow
+                act = low + scale * ((act + 1.0) / 2.0)
+            is_mapped = self.action_scaling or self.action_bound_method is not None
+            if is_mapped and np.issubdtype(low.dtype, np.floating):
+                act = np.asarray(act, dtype=low.dtype)
+            if self.action_scaling:
+                # Rounding can exceed the bounds. If the width is infinite, clipping would hide it.
+                act = np.where(np.isfinite(scale), np.clip(act, low, high), act)
         return act
 
     def map_action_inverse(
@@ -312,16 +321,36 @@ class Policy(nn.Module, ABC):
         """
         act = self._action_to_numpy(act)
         if isinstance(self.action_space, gym.spaces.Box):
-            if self.action_scaling:
-                low, high = self.action_space.low, self.action_space.high
-                scale = high - low
-                eps = np.finfo(np.float32).eps.item()
-                scale[scale < eps] += eps
-                act = (act - low) * 2.0 / scale - 1.0
+            low, high = self.action_space.low, self.action_space.high
             if self.action_bound_method == "tanh":
+                # Check the original action, because normalizing it can round or overflow
+                min_act, max_act = (low, high) if self.action_scaling else (-1.0, 1.0)
+                if np.any((act < min_act) | (act > max_act)):
+                    raise ValueError(
+                        f"The inverse of tanh requires actions in [{min_act}, {max_act}], but got: {act}. "
+                        "Without action_scaling=True, only [-1, 1] is supported.",
+                    )
+            if self.action_scaling:
+                dtype = np.result_type(act.dtype, low.dtype)
+                scale = np.subtract(high, low, dtype=dtype)
+                scale = np.where(scale == 0, np.ones_like(scale), scale)
+                # Divide before doubling, which could overflow
+                act = np.subtract(act, low, dtype=dtype) / scale * 2.0 - 1.0
+            if self.action_bound_method == "tanh":
+                # The bounds have an infinite inverse, so use the closest value inside them.
+                act = np.where(np.abs(act) == 1.0, np.nextafter(act, 0.0), act)
                 act = (np.log(1.0 + act) - np.log(1.0 - act)) / 2.0
 
         return act
+
+    def _map_collected_actions(self, act: TArr, obs: TObs, *, inverse: bool) -> np.ndarray:
+        """Convert between policy and environment actions during collection.
+
+        :param act: the actions to map, one per observation
+        :param obs: the observations the actions belong to
+        :param inverse: whether to apply :meth:`map_action_inverse` instead of :meth:`map_action`
+        """
+        return self.map_action_inverse(act) if inverse else self.map_action(act)
 
     def compute_action(
         self,

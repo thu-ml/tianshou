@@ -1,4 +1,5 @@
 from collections.abc import Callable
+from itertools import chain
 from typing import Any, Generic, Literal, Protocol, Self, TypeVar, cast, overload
 
 import numpy as np
@@ -14,8 +15,8 @@ from tianshou.algorithm.algorithm_base import (
     TrainingStats,
 )
 from tianshou.data import Batch, ReplayBuffer
-from tianshou.data.batch import BatchProtocol, IndexType
-from tianshou.data.types import ActBatchProtocol, ObsBatchProtocol, RolloutBatchProtocol
+from tianshou.data.batch import BatchProtocol, IndexType, TArr
+from tianshou.data.types import ActBatchProtocol, ObsBatchProtocol, RolloutBatchProtocol, TObs
 
 try:
     from tianshou.env.pettingzoo_env import PettingZooEnv
@@ -71,6 +72,19 @@ class MAPRolloutBatchProtocol(RolloutBatchProtocol, Protocol):
     def __getitem__(self, index: str | IndexType) -> Any: ...
 
 
+def _common_dtype(arrays: list[np.ndarray]) -> np.dtype:
+    """The dtype for concatenating the arrays, which keeps integers exact."""
+    dtype = np.result_type(*(a.dtype for a in arrays))
+    if dtype.kind != "f" or any(a.dtype.kind not in "biu" for a in arrays):
+        return dtype
+    # NumPy promotes int64 and uint64 to float64
+    low, high = min(int(a.min()) for a in arrays), max(int(a.max()) for a in arrays)
+    for int_dtype in (np.dtype(np.int64), np.dtype(np.uint64)):
+        if np.iinfo(int_dtype).min <= low and high <= np.iinfo(int_dtype).max:
+            return int_dtype
+    raise ValueError(f"No integer dtype can hold the actions of all agents, from {low} to {high}")
+
+
 class MultiAgentPolicy(Policy):
     def __init__(self, policies: dict[str | int, Policy]):
         p0 = next(iter(policies.values()))
@@ -101,6 +115,53 @@ class MultiAgentPolicy(Policy):
                 continue
             act[agent_index] = policy.add_exploration_noise(act[agent_index], batch[agent_index])
         return act
+
+    @override
+    def _map_collected_actions(self, act: TArr, obs: TObs, *, inverse: bool) -> np.ndarray:
+        """Map each action with the policy of the agent it belongs to.
+
+        If a subclass overrides `map_action` or `map_action_inverse`, or if action scaling or a bound
+        method is set on this policy itself, its own method is used instead.
+
+        If the actions for the environments have different floating-point dtypes, the result is a 1-D
+        object array, in which each action keeps its dtype.
+
+        Agents that share a replay buffer should return the same dtype from `map_action_inverse`,
+        because the first stored action determines the dtype of the buffer.
+        """
+        method_name = "map_action_inverse" if inverse else "map_action"
+        method = getattr(self, method_name)
+        is_overridden = getattr(method, "__func__", None) is not getattr(Policy, method_name)
+        if is_overridden or self.action_scaling or self.action_bound_method is not None:
+            return method(act)
+        if not isinstance(obs, Batch):
+            raise TypeError(
+                f"here only observations of type Batch are permitted, but got {type(obs)}",
+            )
+        act = self._action_to_numpy(act)
+        indices, mapped = [], []
+        for agent_id, policy in self.policies.items():
+            agent_index = np.nonzero(obs.agent_id == agent_id)[0]
+            if len(agent_index) == 0:
+                continue
+            agent_obs = obs if len(agent_index) == len(act) else obs[agent_index]
+            if not hasattr(agent_obs, "mask") and hasattr(agent_obs, "obs"):  # as in `forward`
+                agent_obs = agent_obs.obs
+            agent_act = policy._map_collected_actions(act[agent_index], agent_obs, inverse=inverse)
+            indices.append(agent_index)
+            # Copy, because a policy shared by several agents may reuse its output array
+            mapped.append(np.array(agent_act))
+        if sum(map(len, indices)) != len(act):
+            raise ValueError(f"No policy for some of the agents {np.unique(obs.agent_id)}")
+        dtype = _common_dtype(mapped)
+        if not inverse and dtype.kind in "fO" and any(a.dtype != dtype for a in mapped):
+            # The common dtype may not fit the action space of every agent, so keep the rows as they are
+            grouped = np.fromiter(chain.from_iterable(mapped), object)
+        else:
+            grouped = np.concatenate(mapped, dtype=dtype, casting="unsafe")
+        result = np.empty_like(grouped)
+        result[np.concatenate(indices)] = grouped
+        return result
 
     def forward(  # type: ignore
         self,

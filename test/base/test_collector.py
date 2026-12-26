@@ -13,6 +13,7 @@ import tqdm
 import tianshou.data.collector as collector_module
 from test.base.env import MoveToRightEnv, NXEnv
 from tianshou.algorithm.algorithm_base import Policy, episode_mc_return_to_go
+from tianshou.algorithm.multiagent.marl import MultiAgentPolicy
 from tianshou.data import (
     AsyncCollector,
     Batch,
@@ -1262,12 +1263,26 @@ def test_async_collector_switch_from_random_to_stateful_policy() -> None:
         np.testing.assert_array_equal(state.previous, [0, 0, 1])
 
 
-class ConstantActionPolicy(MaxActionPolicy):
+class ConstantActionPolicy(Policy):
     """Returns the same action for every env, without a hidden state or a ``policy`` entry."""
 
-    def __init__(self, action_space: gym.Space, value: float | np.integer) -> None:
-        super().__init__(action_space=action_space, need_state=False)
+    def __init__(
+        self,
+        action_space: gym.Space,
+        value: float | np.integer | np.ndarray,
+        action_scaling: bool = False,
+        noise: float = 0.0,
+    ) -> None:
+        super().__init__(
+            action_space=action_space,
+            action_scaling=action_scaling,
+            action_bound_method="clip" if action_scaling else None,
+        )
         self.value = value
+        self.noise = noise
+
+    def add_exploration_noise(self, act: Any, batch: ObsBatchProtocol) -> Any:
+        return act + self.noise if self.noise else act
 
     def forward(
         self,
@@ -1318,6 +1333,97 @@ def test_async_collector_with_vector_actions(random: bool) -> None:
     assert acts.shape[1:] == (1,)
     if not random:
         assert np.allclose(acts, 0.5)
+
+
+class TurnBasedEnv(gym.Env):
+    """Agents A and B act in turn. `info` contains the action that the env received."""
+
+    observation_space = gym.spaces.Box(-1.0, 1.0, shape=(1,))
+
+    def __init__(self, first_agent: str) -> None:
+        self.action_space = gym.spaces.Box(
+            np.array([2.0, 2.8]), np.array([6.0, 12.4]), dtype=np.float64
+        )
+        self.action_space.sample = lambda *_, **__: np.array([3.0, 10.0])  # type: ignore
+        self.agent_id = first_agent
+
+    def _obs(self) -> dict[str, Any]:
+        return {"agent_id": self.agent_id, "obs": np.zeros(1)}
+
+    def reset(self, *, seed: int | None = None, options: dict | None = None) -> tuple[dict, dict]:
+        super().reset(seed=seed)
+        return self._obs(), {"received": np.zeros(2)}
+
+    def step(self, action: np.ndarray) -> tuple[dict, np.ndarray, bool, bool, dict]:
+        assert self.action_space.contains(action)
+        self.agent_id = "B" if self.agent_id == "A" else "A"
+        return self._obs(), np.zeros(2), False, False, {"received": np.array(action)}
+
+
+@pytest.mark.parametrize("random", [False, True])
+@pytest.mark.parametrize("collector_class", [Collector, AsyncCollector])
+def test_collector_maps_actions_with_the_settings_of_each_agent(
+    collector_class: type[Collector], random: bool
+) -> None:
+    env_fns = [partial(TurnBasedEnv, agent_id) for agent_id in "BAB"]
+    wait_num = 2 if collector_class is AsyncCollector else None
+    env = BaseVectorEnv(env_fns, WaitNumDummyEnvWorker, wait_num=wait_num)
+    space = env.action_space[0]
+    policies: dict[str | int, Policy] = {
+        "A": ConstantActionPolicy(space, np.array([-0.75, 1.25]), action_scaling=True, noise=0.25),
+        "B": ConstantActionPolicy(space, np.array([3.0, 10.0])),
+    }
+    buffer = VectorReplayBuffer(total_size=30, buffer_num=3)
+    collector = collector_class(MultiAgentPolicy(policies), env, buffer, exploration_noise=True)
+    collector.reset()
+    collector.collect(n_step=6, random=random)
+
+    batch = buffer[:]
+    agent_ids = cast(Batch, batch.obs).agent_id
+    received_acts = cast(Batch, batch.info).received
+    assert set(agent_ids) == {"A", "B"}
+    for agent_id, stored, received in zip(agent_ids, batch.act, received_acts, strict=True):
+        if agent_id == "A":
+            np.testing.assert_allclose(stored, [-0.5, 0.5] if random else [-0.5, 1.5])
+            np.testing.assert_allclose(received, [3, 10 if random else 12.4])
+        else:
+            np.testing.assert_allclose(stored, [3, 10])
+            np.testing.assert_allclose(received, [3, 10])
+
+
+class FixedAgentEnv(TurnBasedEnv):
+    """The same agent acts in every step."""
+
+    def __init__(self, agent_id: str, action_space: gym.spaces.Box) -> None:
+        super().__init__(agent_id)
+        self.action_space = action_space
+
+    def step(self, action: np.ndarray) -> tuple[dict, np.ndarray, bool, bool, dict]:
+        agent_id = self.agent_id
+        _, *result = super().step(action)
+        self.agent_id = agent_id
+        return self._obs(), *result  # type: ignore[return-value]
+
+
+@pytest.mark.parametrize("collector_class", [Collector, AsyncCollector])
+def test_collector_keeps_the_action_dtype_of_each_agent(collector_class: type[Collector]) -> None:
+    """A float32 and a float64 worker both accept their actions when they are ready together."""
+    spaces: dict[str, gym.spaces.Box] = {
+        "A": gym.spaces.Box(-1, 1, (2,), np.float32),
+        "B": gym.spaces.Box(-1, 1, (2,), np.float64),
+    }
+    env_fns = [partial(FixedAgentEnv, agent_id, spaces[agent_id]) for agent_id in "BAB"]
+    wait_num = 2 if collector_class is AsyncCollector else None
+    env = BaseVectorEnv(env_fns, WaitNumDummyEnvWorker, wait_num=wait_num)
+    policies: dict[str | int, Policy] = {
+        agent_id: ConstantActionPolicy(space, np.array(0.5, np.float32), action_scaling=True)
+        for agent_id, space in spaces.items()
+    }
+    buffer = VectorReplayBuffer(total_size=30, buffer_num=3)
+    collector = collector_class(MultiAgentPolicy(policies), env, buffer)
+    collector.reset()
+    collector.collect(n_step=6)
+    assert buffer[:].act.dtype == np.float32
 
 
 @pytest.mark.parametrize("need_state", [False, True])

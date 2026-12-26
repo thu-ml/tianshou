@@ -78,6 +78,19 @@
   DQN agents use `eps_training`, and agents with `deterministic_eval` can still sample actions.
   Custom loops can use `with policy.within_training_step():`. The existing
   `policy_within_training_step(policy)` call has the same behavior.
+* `Collector` and `AsyncCollector` now apply the acting agent's action bounds and scaling
+  when stepping the environment, and its inverse mapping when storing random actions.
+  To reproduce an older run, set `action_scaling=False` and `action_bound_method=None`
+  on each agent where supported. If the mapping changes the actions your environment
+  receives, use a fresh replay buffer so each stored action has a consistent meaning.
+* `Policy.map_action_inverse` with `action_bound_method="tanh"` now returns finite values for
+  the normalized endpoints -1 and 1. With `collect(random=True)`, a scaled `Box` dimension with
+  `low == high` used to store `-inf`. Actions outside the `Box` bounds, or outside
+  `[-1, 1]` without action scaling, have no inverse and now raise a `ValueError`.
+  The inverse scaling now also supports `Box` spaces with shape `()` and no longer enlarges
+  positive widths below float32 epsilon.
+* `Policy.map_action` with action scaling no longer returns actions slightly outside the `Box`
+  bounds because of rounding. Bounded or scaled actions now have the dtype of a floating-point `Box`.
 * `TensorboardLogger` and `WandbLogger` now count `training_interval` and `test_interval` from
   the restored env step after `restore_data()`. When resuming with `resume_from_log=True`, they
   used to log the first training collection and the first test regardless of these intervals.
