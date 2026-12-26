@@ -280,10 +280,11 @@ class Policy(nn.Module, ABC):
             policy.forward.
 
         :return: action in the same form of input "act" but remap to the target action
-            space.
+            space. Bounded or scaled actions have the dtype of a floating-point `Box`.
         """
         act = self._action_to_numpy(act)
         if isinstance(self.action_space, gym.spaces.Box):
+            low, high = self.action_space.low, self.action_space.high
             if self.action_bound_method == "clip":
                 act = np.clip(act, -1.0, 1.0)
             elif self.action_bound_method == "tanh":
@@ -292,10 +293,13 @@ class Policy(nn.Module, ABC):
                 assert np.min(act) >= -1.0 and np.max(act) <= 1.0, (
                     f"action scaling only accepts raw action range = [-1, 1], but got: {act}"
                 )
-                low, high = self.action_space.low, self.action_space.high
                 scale = high - low
                 # Halve before multiplying, which could overflow
                 act = low + scale * ((act + 1.0) / 2.0)
+            is_mapped = self.action_scaling or self.action_bound_method is not None
+            if is_mapped and np.issubdtype(low.dtype, np.floating):
+                act = np.asarray(act, dtype=low.dtype)
+            if self.action_scaling:
                 # Rounding can exceed the bounds. If the width is infinite, clipping would hide it.
                 act = np.where(np.isfinite(scale), np.clip(act, low, high), act)
         return act

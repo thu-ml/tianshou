@@ -90,7 +90,7 @@
   The inverse scaling now also supports `Box` spaces with shape `()` and no longer enlarges
   positive widths below float32 epsilon.
 * `Policy.map_action` with action scaling no longer returns actions slightly outside the `Box`
-  bounds because of rounding.
+  bounds because of rounding. Bounded or scaled actions now have the dtype of a floating-point `Box`.
 * `TensorboardLogger` and `WandbLogger` now count `training_interval` and `test_interval` from
   the restored env step after `restore_data()`. When resuming with `resume_from_log=True`, they
   used to log the first training collection and the first test regardless of these intervals.

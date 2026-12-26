@@ -244,7 +244,9 @@ def test_map_action_inverse_is_finite_at_the_bounds(dtype: type[np.floating]) ->
     for legal_act in (act, act.astype(np.float64)):
         raw = policy.map_action_inverse(legal_act)
         assert np.isfinite(raw).all()
-        np.testing.assert_allclose(policy.map_action(raw), act, atol=1e-6)
+        sent = policy.map_action(raw)
+        np.testing.assert_allclose(sent, act, atol=1e-6)
+        assert all(space.contains(a) for a in sent)
 
 
 @pytest.mark.parametrize(
@@ -263,7 +265,9 @@ def test_map_action_inverse_scaling_round_trip(
     act = np.full((2, *space.shape), action, space.dtype)
     raw = policy.map_action_inverse(act)
     np.testing.assert_allclose(raw, expected_raw, atol=1e-6)
-    np.testing.assert_allclose(policy.map_action(raw), act, rtol=1e-6)
+    sent = policy.map_action(raw)
+    np.testing.assert_allclose(sent, act, rtol=1e-6)
+    assert all(space.contains(a) for a in sent)
 
 
 @pytest.mark.parametrize(
