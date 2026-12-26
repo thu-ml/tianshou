@@ -37,7 +37,7 @@ class TD3BC(OfflineAlgorithm[ContinuousDeterministicPolicy], TD3):  # type: igno
         :param critic: the first critic network. (s, a -> Q(s, a))
         :param critic_optim: the optimizer factory for the first critic network.
         :param critic2: the second critic network. (s, a -> Q(s, a)).
-            If None, copy the first critic (via deepcopy).
+            If None, copy the first critic (via deepcopy) and re-initialize the copy's parameters.
         :param critic2_optim: the optimizer factory for the second critic network.
             If None, use the first critic's factory.
         :param tau: the soft update coefficient for target networks, controlling the rate at which

@@ -1,5 +1,4 @@
 import math
-from copy import deepcopy
 from dataclasses import dataclass
 
 import numpy as np
@@ -17,7 +16,7 @@ from tianshou.data import Batch, ReplayBuffer, to_torch
 from tianshou.data.buffer.buffer_base import TBuffer
 from tianshou.data.types import RolloutBatchProtocol
 from tianshou.utils.conversion import to_optional_float
-from tianshou.utils.torch_utils import torch_device
+from tianshou.utils.torch_utils import deepcopy_with_reset_parameters, torch_device
 
 
 def _sample_uniform_actions(
@@ -88,7 +87,7 @@ class CQL(OfflineAlgorithm[SACPolicy], LaggedNetworkPolyakUpdateAlgorithmMixin):
         :param critic: the first critic network.
         :param critic_optim: the optimizer factory for the first critic network.
         :param critic2: the second critic network. (s, a -> Q(s, a)).
-            If None, use the same network as critic (via deepcopy).
+            If None, copy the first critic (via deepcopy) and re-initialize the copy's parameters.
         :param critic2_optim: the optimizer factory for the second critic network.
             If None, clone the first critic's optimizer factory.
         :param cql_alpha_lr: the learning rate for the Lagrange multiplier optimization.
@@ -185,7 +184,7 @@ class CQL(OfflineAlgorithm[SACPolicy], LaggedNetworkPolyakUpdateAlgorithmMixin):
         self.critic_optim = self._create_optimizer(
             self.critic, critic_optim, max_grad_norm=max_grad_norm
         )
-        self.critic2 = critic2 or deepcopy(critic)
+        self.critic2 = critic2 or deepcopy_with_reset_parameters(critic)
         self.critic2_optim = self._create_optimizer(
             self.critic2, critic2_optim or critic_optim, max_grad_norm=max_grad_norm
         )

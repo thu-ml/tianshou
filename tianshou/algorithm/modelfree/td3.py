@@ -1,5 +1,4 @@
 from abc import ABC
-from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any
 
@@ -20,6 +19,7 @@ from tianshou.data.types import (
     ActStateBatchProtocol,
     RolloutBatchProtocol,
 )
+from tianshou.utils.torch_utils import deepcopy_with_reset_parameters
 
 
 @dataclass(kw_only=True)
@@ -59,7 +59,7 @@ class ActorDualCriticsOffPolicyAlgorithm(
             a continuous action space; override this method if using discrete actions.
         :param critic_optim: the optimizer factory for the first critic network.
         :param critic2: the second critic network (analogous functionality to the first).
-            If None, copy the first critic (via deepcopy).
+            If None, copy the first critic (via deepcopy) and re-initialize the copy's parameters.
         :param critic2_optim: the optimizer factory for the second critic network.
             If None, use the first critic's factory.
         :param tau: the soft update coefficient for target networks, controlling the rate at which
@@ -87,7 +87,7 @@ class ActorDualCriticsOffPolicyAlgorithm(
             gamma=gamma,
             n_step_return_horizon=n_step_return_horizon,
         )
-        self.critic2 = critic2 or deepcopy(critic)
+        self.critic2 = critic2 or deepcopy_with_reset_parameters(critic)
         self.critic2_old = self._add_lagged_network(self.critic2)
         self.critic2_optim = self._create_optimizer(self.critic2, critic2_optim or critic_optim)
 
@@ -129,7 +129,7 @@ class TD3(
         :param critic: the first critic network. (s, a -> Q(s, a))
         :param critic_optim: the optimizer factory for the first critic network.
         :param critic2: the second critic network. (s, a -> Q(s, a)).
-            If None, copy the first critic (via deepcopy).
+            If None, copy the first critic (via deepcopy) and re-initialize the copy's parameters.
         :param critic2_optim: the optimizer factory for the second critic network.
             If None, use the first critic's factory.
         :param tau: the soft update coefficient for target networks, controlling the rate at which

@@ -1,5 +1,6 @@
 from collections.abc import Iterator
 from contextlib import contextmanager
+from copy import deepcopy
 from typing import TYPE_CHECKING, overload
 
 import torch
@@ -73,3 +74,18 @@ def torch_device(module: torch.nn.Module) -> torch.device:
         return next(module.parameters()).device
     except StopIteration:
         return torch.device("cpu")
+
+
+def deepcopy_with_reset_parameters(module: nn.Module) -> nn.Module:
+    """Copies a module and re-initializes every submodule that has a ``reset_parameters`` method.
+
+    Use this to create a second network of the same architecture that does not start with the
+    original's weights, e.g. the second critic of clipped double Q-learning.
+    The original module is left untouched.
+    """
+    copied = deepcopy(module)
+    for submodule in copied.modules():
+        reset_parameters = getattr(submodule, "reset_parameters", None)
+        if callable(reset_parameters):
+            reset_parameters()
+    return copied

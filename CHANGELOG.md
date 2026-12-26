@@ -169,6 +169,12 @@
   and make the optimizer ascend the loss. If you're resuming the same linear schedule from an
   older checkpoint, check its optimizer's parameter groups after loading. Set any negative
   learning rate to zero before the first update.
+* `SAC`, `DiscreteSAC`, `TD3`, `TD3BC`, `CQL` and `BCQ` now re-initialize the parameters of the
+  default second critic, which is created by copying the first critic when `critic2` is `None`.
+  Both critics used to start with identical weights and, receiving identical inputs and updates,
+  stayed identical, so the minimum over the two critics (clipped double Q-learning) had no effect.
+  Training runs that relied on the default `critic2` will change and use different random numbers.
+  Pass `critic2` explicitly to control its initialization.
 
 ## Replay and data collection
 
