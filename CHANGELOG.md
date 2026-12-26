@@ -2,6 +2,13 @@
 
 ## Algorithms and training
 
+* `ReplayBufferManager` (including `VectorReplayBuffer`, `PrioritizedVectorReplayBuffer`,
+  `HERVectorReplayBuffer`, and `CachedReplayBuffer`) now restores child subbuffer `_meta`
+  shallow views on unpickling and `load_hdf5()`, and `CachedReplayBuffer` restores
+  `main_buffer` and `cached_buffers` as references to `self.buffers`. Previously, reloaded
+  subbuffers held detached copies of `_meta`, causing stale `unfinished_index()` results,
+  silently disabling HER relabeling in `HERVectorReplayBuffer`, and crashing
+  `CachedReplayBuffer.sample()` after episode completion on HDF5-loaded buffers.
 * `C51Policy`, and thus `RainbowDQN`, now uses the noise of `NoisyLinear` layers when collecting
   training data. The collector computes actions in eval mode, in which these layers only use their
   mean weights, so noisy networks never explored: with `eps_training=0`, training data was collected
