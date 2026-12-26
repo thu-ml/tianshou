@@ -52,7 +52,7 @@ def make_dqn(optim: AdamOptimizerFactory | None = None) -> DQN:
     policy = DiscreteQLearningPolicy(
         model=Net(state_shape=1, action_shape=2), action_space=gym.spaces.Discrete(2)
     )
-    return DQN(policy=policy, optim=optim or scheduled_adam())
+    return DQN(policy=policy, optim=optim or scheduled_adam(), target_update_freq=3)
 
 
 def create_replay_buffer() -> ReplayBuffer:

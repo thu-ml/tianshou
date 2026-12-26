@@ -1,4 +1,3 @@
-from pathlib import Path
 from typing import Any
 
 import gymnasium as gym
@@ -28,28 +27,6 @@ def _make_dqn(**kwargs: Any) -> DQN:
     return DQN(policy=policy, optim=TorchOptimizerFactory(torch.optim.SGD, lr=1.0), **kwargs)
 
 
-def test_resume_preserves_target_update_schedule(tmp_path: Path) -> None:
-    def step(algo: DQN, reward: float) -> torch.Tensor:
-        obs = np.zeros((1, 3))
-        algo._update_with_batch(
-            Batch(obs=obs, act=np.array([0]), returns=torch.tensor([reward]), info={})
-        )
-        assert algo.model_old is not None
-        return algo.model_old(obs)[0]
-
-    original = _make_dqn(target_update_freq=3)
-    step(original, 1.0)
-    # Nest the algorithm so the state dict keys have a prefix.
-    path = tmp_path / "checkpoint.pt"
-    torch.save(torch.nn.ModuleList([original]).state_dict(), path)
-    resumed = _make_dqn(target_update_freq=3)
-    torch.nn.ModuleList([resumed]).load_state_dict(torch.load(path, weights_only=True))
-
-    # The next two updates keep the lagged weights. Only the third synchronizes.
-    for reward in (3.0, 6.0, 10.0):
-        torch.testing.assert_close(step(resumed, reward), step(original, reward))
-
-
 def test_target_update_step_backward_compatibility() -> None:
     key = DQN._STATE_DICT_KEY_TARGET_UPDATE_STEP
     assert key not in _make_dqn().state_dict()
@@ -62,6 +39,19 @@ def test_target_update_step_backward_compatibility() -> None:
     restored._periodically_update_lagged_network_weights()
     restored.load_state_dict({}, strict=False)
     assert restored._iter == 1
+
+
+def test_target_update_step_respects_load_pre_hook() -> None:
+    def load_policy_only(state: dict[str, Any], prefix: str, *_: Any) -> None:
+        for key in list(state):
+            if not key.startswith(prefix + "policy."):
+                del state[key]
+
+    active = _make_dqn(target_update_freq=3)
+    active._periodically_update_lagged_network_weights()
+    active._register_load_state_dict_pre_hook(load_policy_only)
+    active.load_state_dict(_make_dqn(target_update_freq=3).state_dict(), strict=False)
+    assert active._iter == 1
 
 
 @pytest.mark.parametrize(

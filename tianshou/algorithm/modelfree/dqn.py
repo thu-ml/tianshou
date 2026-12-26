@@ -269,14 +269,16 @@ class QLearningOffPolicyAlgorithm(
         unexpected_keys: list[str],
         error_msgs: list[str],
     ) -> None:
-        if self.use_target_network:
-            # Older and partial state dicts omit the counter.
-            self._iter = state_dict.pop(
-                prefix + self._STATE_DICT_KEY_TARGET_UPDATE_STEP, self._iter
-            )
         super()._load_from_state_dict(
             state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
         )
+        # Load pre-hooks may filter or rename the counter during a warm start.
+        step_key = prefix + self._STATE_DICT_KEY_TARGET_UPDATE_STEP
+        if self.use_target_network and step_key in state_dict:
+            self._iter = state_dict.pop(step_key)
+            # PyTorch doesn't recognize this key as a parameter or buffer.
+            if step_key in unexpected_keys:
+                unexpected_keys.remove(step_key)
 
     def _create_policy_optimizer(self, optim: OptimizerFactory) -> Algorithm.Optimizer:
         return self._create_optimizer(self.policy, optim)
