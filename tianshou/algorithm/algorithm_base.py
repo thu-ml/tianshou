@@ -28,6 +28,7 @@ from tianshou.data.types import (
     BatchWithReturnsProtocol,
     ObsBatchProtocol,
     RolloutBatchProtocol,
+    TObs,
 )
 from tianshou.data.utils.converter import _to_numba_array, _to_numba_scalar
 from tianshou.utils.determinism import TraceLogger
@@ -319,30 +320,20 @@ class Policy(nn.Module, ABC):
                 scale[scale < eps] += eps
                 act = (act - low) * 2.0 / scale - 1.0
             if self.action_bound_method == "tanh":
+                # The bounds have an infinite inverse, so use the closest value inside them.
+                act = np.where(np.abs(act) == 1.0, np.nextafter(act, 0.0), act)
                 act = (np.log(1.0 + act) - np.log(1.0 - act)) / 2.0
 
         return act
 
-    def map_action_for_obs(self, act: TArr, batch: ObsBatchProtocol) -> np.ndarray:
-        """Apply :meth:`map_action` to actions that belong to the given observations.
-
-        The collectors call this method, such that the mapping can depend on the observation.
-        The base implementation ignores the observations.
+    def _map_collected_actions(self, act: TArr, obs: TObs, *, inverse: bool) -> np.ndarray:
+        """Convert between policy and environment actions during collection.
 
         :param act: the actions to map, one per observation
-        :param batch: the batch containing the observations in `obs`
-        :return: the actions to send to the environment
+        :param obs: the observations the actions belong to
+        :param inverse: whether to apply :meth:`map_action_inverse` instead of :meth:`map_action`
         """
-        return self.map_action(act)
-
-    def map_action_inverse_for_obs(self, act: TArr, batch: ObsBatchProtocol) -> np.ndarray:
-        """Inverse operation to :meth:`map_action_for_obs`, see :meth:`map_action_inverse`.
-
-        :param act: the environment actions to map back, one per observation
-        :param batch: the batch containing the observations in `obs`
-        :return: the actions in the value range of the policy's output
-        """
-        return self.map_action_inverse(act)
+        return self.map_action_inverse(act) if inverse else self.map_action(act)
 
     def compute_action(
         self,

@@ -1,3 +1,5 @@
+from collections.abc import Callable
+from typing import Any
 from unittest.mock import patch
 
 import gymnasium as gym
@@ -9,6 +11,7 @@ from torch.distributions import Categorical, Distribution, Independent, Normal
 from test.base.env import MoveToRightEnv
 from tianshou.algorithm import PPO
 from tianshou.algorithm.algorithm_base import (
+    Policy,
     RandomActionPolicy,
     episode_mc_return_to_go,
 )
@@ -231,64 +234,101 @@ def test_multiagent_policy_inference_without_action_mask(
             assert "obs_next" not in agent_batch
 
 
-class _TwoAgentEnv(gym.Env):
-    """The agents act in turn. Observations have the format of :class:`PettingZooEnv`."""
-
-    observation_space = gym.spaces.Box(-1.0, 1.0, shape=(1,))
-
-    def __init__(self) -> None:
-        self.action_space = gym.spaces.Box(0.0, 10.0, shape=(2,))
-        self.received: list[np.ndarray] = []
-
-    def _obs(self) -> dict:
-        return {
-            "agent_id": f"agent_{len(self.received) % 2}",
-            "obs": np.zeros(1, dtype=np.float32),
-        }
-
-    def reset(self, *, seed: int | None = None, options: dict | None = None) -> tuple[dict, dict]:
-        super().reset(seed=seed)
-        return self._obs(), {}
-
-    def step(self, action: np.ndarray) -> tuple[dict, np.ndarray, bool, bool, dict]:
-        self.received.append(np.array(action))
-        return self._obs(), np.zeros(2), False, False, {}
+@pytest.mark.parametrize("dtype", [np.float32, np.float64])
+def test_map_action_inverse_is_finite_at_the_bounds(dtype: type[np.floating]) -> None:
+    # The second control is fixed: low == high
+    space = gym.spaces.Box(np.array([-1, 0], dtype), np.array([1, 0], dtype), dtype=dtype)
+    policy = SACPolicy(actor=torch.nn.Identity(), action_space=space)
+    policy.action_bound_method = "tanh"
+    act = np.array([[-1, 0], [1, 0], [0.5, 0]], dtype)
+    raw = policy.map_action_inverse(act)
+    assert np.isfinite(raw).all()
+    np.testing.assert_allclose(policy.map_action(raw), act, atol=1e-6)
 
 
-@pytest.mark.parametrize("random", [False, True])
-def test_collector_maps_actions_with_the_settings_of_each_agent(random: bool) -> None:
-    def create_policy(loc: float, action_scaling: bool) -> ProbabilisticActorPolicy:
-        class Actor(torch.nn.Module):
-            def forward(self, obs: Batch, state: None = None, info: None = None) -> tuple:
-                loc_B2 = torch.full((len(obs), 2), loc)
-                return (loc_B2, torch.ones_like(loc_B2)), state
+class _MappingPolicy(RandomActionPolicy):
+    """Uses the given function as `map_action` and `map_action_inverse`."""
 
-        return ProbabilisticActorPolicy(
-            actor=Actor(),  # type: ignore[arg-type]
-            dist_fn=lambda loc_scale: Independent(Normal(*loc_scale), 1),
-            deterministic_eval=True,
-            action_space=gym.spaces.Box(0.0, 10.0, shape=(2,)),
-            action_scaling=action_scaling,
-            action_bound_method="clip" if action_scaling else None,
+    def __init__(
+        self, action_space: gym.Space, mapping: Callable[[np.ndarray], np.ndarray]
+    ) -> None:
+        super().__init__(action_space)
+        self.mapping = mapping
+
+    def map_action(self, act: Any) -> np.ndarray:
+        return self.mapping(act)
+
+    map_action_inverse = map_action
+
+
+class TestMultiAgentActionMapping:
+    obs = Batch(agent_id=np.array(["B", "A"]), obs=np.zeros((2, 1)))
+
+    @pytest.mark.parametrize("inverse", [False, True])
+    def test_manager_override_takes_precedence(self, inverse: bool) -> None:
+        class ReversedControls(MultiAgentPolicy):
+            def map_action(self, act: Any) -> np.ndarray:
+                return act[:, ::-1]
+
+            map_action_inverse = map_action
+
+        agent = _MappingPolicy(gym.spaces.Box(0, 1, (2,)), np.zeros_like)
+        policy = ReversedControls({"A": agent, "B": agent})
+        act = np.array([[0.25, 0.75], [0.5, 1.0]])
+        mapped = policy._map_collected_actions(act, self.obs, inverse=inverse)
+        np.testing.assert_array_equal(mapped, act[:, ::-1])
+
+    @pytest.mark.parametrize("inverse", [False, True])
+    def test_nested_managers(self, inverse: bool) -> None:
+        space = gym.spaces.Box(2, 6, (1,))
+        team = MultiAgentPolicy(
+            {"A": _MappingPolicy(space, lambda a: a + 1), "B": _MappingPolicy(space, lambda a: -a)}
         )
+        obs = Batch(agent_id=np.array(["team", "team"]), obs=self.obs)
+        mapped = MultiAgentPolicy({"team": team})._map_collected_actions(
+            np.array([[3.0], [4.0]]), obs, inverse=inverse
+        )
+        np.testing.assert_array_equal(mapped, [[-3], [5]])
 
-    policy = MultiAgentPolicy(
-        {
-            "agent_0": create_policy(loc=-0.5, action_scaling=True),
-            "agent_1": create_policy(loc=7.0, action_scaling=False),
+    @pytest.mark.parametrize("inverse", [False, True])
+    def test_shared_policy_reuses_its_output_array(self, inverse: bool) -> None:
+        workspace = np.empty((1, 1))
+        agent = _MappingPolicy(
+            gym.spaces.Box(0, 1, (1,)), lambda act: np.subtract(1, act, out=workspace)
+        )
+        mapped = MultiAgentPolicy({"A": agent, "B": agent})._map_collected_actions(
+            np.array([[0.25], [0.75]]), self.obs, inverse=inverse
+        )
+        np.testing.assert_array_equal(mapped, [[0.75], [0.25]])
+
+    @pytest.mark.parametrize("inverse", [False, True])
+    def test_mapping_changes_the_shape(self, inverse: bool) -> None:
+        agent = _MappingPolicy(gym.spaces.Box(0, 1, (2, 2)), lambda act: act.reshape(-1, 2, 2))
+        act = np.arange(8.0).reshape(2, 4)
+        mapped = MultiAgentPolicy({"A": agent, "B": agent})._map_collected_actions(
+            act, self.obs, inverse=inverse
+        )
+        np.testing.assert_array_equal(mapped, act.reshape(2, 2, 2))
+
+    @pytest.mark.parametrize(
+        ("act_b", "act_a", "dtype"),
+        [(1, 0, np.int64), (2**53 + 1, 2**53 + 2, np.int64), (2**63 + 1, 1, np.uint64)],
+    )
+    def test_integers_stay_exact(self, act_b: int, act_a: int, dtype: type) -> None:
+        mapped = self._map_mixed_integers(act_b, act_a)
+        assert mapped.dtype == dtype
+        assert mapped.tolist() == [act_b, act_a]
+
+    def test_integers_without_common_dtype(self) -> None:
+        with pytest.raises(ValueError, match="No integer dtype"):
+            self._map_mixed_integers(2**63 + 1, -1)
+
+    def _map_mixed_integers(self, act_b: int, act_a: int) -> np.ndarray:
+        space = gym.spaces.Discrete(2)
+        policies: dict[str | int, Policy] = {
+            "A": _MappingPolicy(space, lambda _: np.array([act_a], np.int64)),
+            "B": _MappingPolicy(space, lambda _: np.array([act_b], np.uint64)),
         }
-    )
-    env = _TwoAgentEnv()
-    collector = Collector[CollectStats](
-        policy, DummyVectorEnv([lambda: env]), VectorReplayBuffer(10, 1)
-    )
-    collector.reset()
-    collector.collect(n_step=4, random=random)
-
-    received = np.stack(env.received)
-    stored = collector.buffer[:].act
-    if not random:
-        np.testing.assert_allclose(received[:, 0], [2.5, 7.0, 2.5, 7.0])
-    # agent_0 stores its actions in [-1, 1], agent_1 in the range of the action space
-    np.testing.assert_allclose(stored[::2], received[::2] / 5.0 - 1.0, atol=1e-5)
-    np.testing.assert_allclose(stored[1::2], received[1::2], atol=1e-5)
+        return MultiAgentPolicy(policies)._map_collected_actions(
+            np.zeros(2, np.int64), self.obs, inverse=False
+        )

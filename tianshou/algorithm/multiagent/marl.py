@@ -15,7 +15,7 @@ from tianshou.algorithm.algorithm_base import (
 )
 from tianshou.data import Batch, ReplayBuffer
 from tianshou.data.batch import BatchProtocol, IndexType, TArr
-from tianshou.data.types import ActBatchProtocol, ObsBatchProtocol, RolloutBatchProtocol
+from tianshou.data.types import ActBatchProtocol, ObsBatchProtocol, RolloutBatchProtocol, TObs
 
 try:
     from tianshou.env.pettingzoo_env import PettingZooEnv
@@ -71,6 +71,19 @@ class MAPRolloutBatchProtocol(RolloutBatchProtocol, Protocol):
     def __getitem__(self, index: str | IndexType) -> Any: ...
 
 
+def _common_dtype(arrays: list[np.ndarray]) -> np.dtype:
+    """The dtype for concatenating the arrays, which keeps integers exact."""
+    dtype = np.result_type(*(a.dtype for a in arrays))
+    if dtype.kind != "f" or any(a.dtype.kind not in "iu" for a in arrays):
+        return dtype
+    # NumPy promotes int64 and uint64 to float64
+    low, high = min(int(a.min()) for a in arrays), max(int(a.max()) for a in arrays)
+    for int_dtype in (np.dtype(np.int64), np.dtype(np.uint64)):
+        if np.iinfo(int_dtype).min <= low and high <= np.iinfo(int_dtype).max:
+            return int_dtype
+    raise ValueError(f"No integer dtype can hold the actions of all agents, from {low} to {high}")
+
+
 class MultiAgentPolicy(Policy):
     def __init__(self, policies: dict[str | int, Policy]):
         p0 = next(iter(policies.values()))
@@ -103,39 +116,37 @@ class MultiAgentPolicy(Policy):
         return act
 
     @override
-    def map_action_for_obs(self, act: TArr, batch: ObsBatchProtocol) -> np.ndarray:
-        """Map each action with the `map_action` method of the agent it belongs to."""
-        return self._map_by_agent(
-            act, batch, lambda policy, agent_act: policy.map_action(agent_act)
-        )
+    def _map_collected_actions(self, act: TArr, obs: TObs, *, inverse: bool) -> np.ndarray:
+        """Map each action with the policy of the agent it belongs to.
 
-    @override
-    def map_action_inverse_for_obs(self, act: TArr, batch: ObsBatchProtocol) -> np.ndarray:
-        """Map each action with the `map_action_inverse` method of the agent it belongs to."""
-        return self._map_by_agent(
-            act, batch, lambda policy, agent_act: policy.map_action_inverse(agent_act)
-        )
-
-    def _map_by_agent(
-        self,
-        act: TArr,
-        batch: ObsBatchProtocol,
-        map_fn: Callable[[Policy, np.ndarray], np.ndarray],
-    ) -> np.ndarray:
-        act = self._action_to_numpy(act)
-        if not isinstance(batch.obs, Batch):
+        If a subclass overrides `map_action` or `map_action_inverse`, its method is used instead.
+        """
+        method_name = "map_action_inverse" if inverse else "map_action"
+        method = getattr(self, method_name)
+        if getattr(method, "__func__", None) is not getattr(Policy, method_name):
+            return method(act)
+        if not isinstance(obs, Batch):
             raise TypeError(
-                f"here only observations of type Batch are permitted, but got {type(batch.obs)}",
+                f"here only observations of type Batch are permitted, but got {type(obs)}",
             )
-        mapped = []
+        act = self._action_to_numpy(act)
+        indices, mapped = [], []
         for agent_id, policy in self.policies.items():
-            agent_index = np.nonzero(batch.obs.agent_id == agent_id)[0]
-            if len(agent_index) > 0:
-                mapped.append((agent_index, map_fn(policy, act[agent_index])))
-        # The agents' mappings can return different dtypes, e.g. if only some of them scale actions
-        result = act.astype(np.result_type(*(agent_act for _, agent_act in mapped)))
-        for agent_index, agent_act in mapped:
-            result[agent_index] = agent_act
+            agent_index = np.nonzero(obs.agent_id == agent_id)[0]
+            if len(agent_index) == 0:
+                continue
+            agent_obs = obs[agent_index]
+            if not hasattr(agent_obs, "mask") and hasattr(agent_obs, "obs"):  # as in `forward`
+                agent_obs = agent_obs.obs
+            agent_act = policy._map_collected_actions(act[agent_index], agent_obs, inverse=inverse)
+            indices.append(agent_index)
+            # Copy, because a policy shared by several agents may reuse its output array
+            mapped.append(np.array(agent_act))
+        if sum(map(len, indices)) != len(act):
+            raise ValueError(f"No policy for some of the agents {np.unique(obs.agent_id)}")
+        grouped = np.concatenate(mapped, dtype=_common_dtype(mapped), casting="unsafe")
+        result = np.empty_like(grouped)
+        result[np.concatenate(indices)] = grouped
         return result
 
     def forward(  # type: ignore
