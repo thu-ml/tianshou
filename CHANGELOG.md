@@ -2,6 +2,11 @@
 
 ## Algorithms and training
 
+* DQN and other algorithms based on `QLearningOffPolicyAlgorithm` now preserve
+  the target network update schedule when resuming from a checkpoint. Previously,
+  the first update after loading could overwrite the saved target network too early.
+  Older checkpoints still load. The new `_target_update_step` key is only saved
+  when a target network is enabled. Older versions require `strict=False` to load it.
 * `C51Policy`, and thus `RainbowDQN`, now uses the noise of `NoisyLinear` layers when collecting
   training data. The collector computes actions in eval mode, in which these layers only use their
   mean weights, so noisy networks never explored: with `eps_training=0`, training data was collected
