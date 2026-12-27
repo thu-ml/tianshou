@@ -1230,8 +1230,10 @@ def test_async_collector_with_stateless_policy(wait_num: int) -> None:
     assert step_stats.n_collected_steps >= 10
     assert episode_stats.n_collected_episodes >= 4
     assert len(buffer) == step_stats.n_collected_steps + episode_stats.n_collected_steps
+    assert collector.collect_time == step_stats.collect_time + episode_stats.collect_time
     # Some envs are still stepping here, and the reset has to wait for all of them.
-    collector.collect(n_step=3, reset_before_collect=True)
+    last_stats = collector.collect(n_step=3, reset_before_collect=True)
+    assert collector.collect_time == last_stats.collect_time
     # Every action moves right by one, also for envs that waited between two calls.
     batch = buffer[buffer.sample_indices(0)]
     obs, obs_next = np.asarray(batch.obs), np.asarray(batch.obs_next)
@@ -1411,8 +1413,8 @@ class TestCollectStatsAndHooks:
 
 class _ClockWithBackwardWallTime:
     def __init__(self) -> None:
-        self.wall_times = iter([10.0, 9.0])
-        self.monotonic_times = iter([20.0, 21.5])
+        self.wall_times = iter([10.0, 9.0, 8.0, 7.0])
+        self.monotonic_times = iter([20.0, 21.5, 30.0, 32.5])
 
     def time(self) -> float:
         return next(self.wall_times)
@@ -1436,18 +1438,7 @@ def test_collector_uses_monotonic_time_for_collect_duration(
     assert collect_stats.collect_time == 1.5
     assert collect_stats.collect_speed == 2.0
 
-
-@pytest.mark.parametrize("collector_cls", [Collector, AsyncCollector])
-def test_collector_accumulates_collect_time(collector_cls: type[Collector]) -> None:
-    env = DummyVectorEnv([lambda: MoveToRightEnv(size=5, sleep=0.01) for _ in range(2)])
-    collector = collector_cls(MaxActionPolicy(), env, VectorReplayBuffer(100, 2))
-    collector.reset()
-    assert collector.collect_time == 0.0
-
-    collect_times = [collector.collect(n_step=4).collect_time for _ in range(2)]
-
-    assert min(collect_times) > 0.0
-    assert collector.collect_time == pytest.approx(sum(collect_times))
-
-    collector.reset_stat()
-    assert collector.collect_time == 0.0
+    assert collector_with_single_env.collect(n_step=3).collect_time == 2.5
+    assert collector_with_single_env.collect_time == 4.0
+    collector_with_single_env.reset_stat()
+    assert collector_with_single_env.collect_time == 0.0
