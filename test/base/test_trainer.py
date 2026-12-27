@@ -1,3 +1,5 @@
+from typing import Any
+
 import gymnasium as gym
 import pytest
 import torch
@@ -15,8 +17,29 @@ from tianshou.utils.net.common import Net
 from tianshou.utils.net.discrete import DiscreteActor, DiscreteCritic
 
 
+class _FakeClock:
+    """Only advances with the steps of a collector, while its wall time goes backwards."""
+
+    def __init__(self) -> None:
+        self.now = 0.0
+
+    def time(self) -> float:
+        return -self.now
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def on_step_hook(self, *_: Any) -> None:
+        self.now += 0.25
+
+
 @pytest.mark.parametrize("on_policy", [False, True])
-def test_execute_epoch_returns_training_collect_stats(on_policy: bool) -> None:
+def test_training_collect_stats_and_timing(
+    on_policy: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    clock = _FakeClock()
+    monkeypatch.setattr("tianshou.trainer.time", clock)
+    monkeypatch.setattr("tianshou.data.collector.time", clock)
     algorithm: Algorithm
     if on_policy:
         net = Net(state_shape=1, hidden_sizes=[4])
@@ -40,7 +63,12 @@ def test_execute_epoch_returns_training_collect_stats(on_policy: bool) -> None:
             optim=AdamOptimizerFactory(lr=1e-3),
         )
     envs = DummyVectorEnv([lambda: MoveToRightEnv(size=3) for _ in range(2)])
-    collector = Collector[CollectStats](algorithm, envs, VectorReplayBuffer(100, len(envs)))
+    collector = Collector[CollectStats](
+        algorithm, envs, VectorReplayBuffer(100, len(envs)), on_step_hook=clock.on_step_hook
+    )
+    # the time limit ends each test episode after one step, whatever the untrained policy does
+    test_env = DummyVectorEnv([lambda: gym.wrappers.TimeLimit(MoveToRightEnv(size=3), 1)])
+    test_collector = Collector[CollectStats](algorithm, test_env, on_step_hook=clock.on_step_hook)
     collected: list[CollectStats] = []
     collect = collector.collect
 
@@ -51,73 +79,34 @@ def test_execute_epoch_returns_training_collect_stats(on_policy: bool) -> None:
 
     collector.collect = recording_collect  # type: ignore[method-assign]
     params_cls = OnPolicyTrainerParams if on_policy else OffPolicyTrainerParams
-    trainer = algorithm.create_trainer(
-        params_cls(
-            training_collector=collector,
-            max_epochs=1,
-            epoch_num_steps=8,
-            collection_step_num_env_steps=4,
-            batch_size=4,
-            show_progress=False,
-            verbose=False,
-        )
+    params = params_cls(
+        training_collector=collector,
+        test_collector=test_collector,
+        max_epochs=1,
+        epoch_num_steps=8,
+        collection_step_num_env_steps=4,
+        test_step_num_episodes=1,
+        batch_size=4,
+        show_progress=False,
+        verbose=False,
     )
+    trainer = algorithm.create_trainer(params)
     trainer.reset()
     epoch_stats = trainer.execute_epoch()
 
     assert len(collected) == 2
     assert epoch_stats.train_collect_stat is collected[-1]
 
-
-def test_info_stats_separate_collection_and_test_time() -> None:
-    algorithm = DQN(
-        policy=DiscreteQLearningPolicy(
-            model=Net(state_shape=1, action_shape=2),
-            action_space=gym.spaces.Discrete(2),
-            eps_inference=1.0,
-        ),
-        optim=AdamOptimizerFactory(lr=1e-3),
-    )
-
-    def create_envs() -> DummyVectorEnv:
-        return DummyVectorEnv([lambda: MoveToRightEnv(size=3, sleep=0.01) for _ in range(2)])
-
-    training_collector = Collector[CollectStats](
-        algorithm, create_envs(), VectorReplayBuffer(100, 2)
-    )
-    # random test actions, since the untrained greedy policy may never finish an episode
-    test_collector = Collector[CollectStats](algorithm, create_envs(), exploration_noise=True)
-
-    params = OffPolicyTrainerParams(
-        training_collector=training_collector,
-        test_collector=test_collector,
-        max_epochs=2,
-        epoch_num_steps=8,
-        collection_step_num_env_steps=4,
-        test_step_num_episodes=2,
-        batch_size=4,
-        show_progress=False,
-        verbose=False,
-    )
-    timing = algorithm.run_training(params).timing
-
-    # each environment step sleeps for 10 ms
-    assert timing.train_time_collect >= 0.01 * training_collector.collect_step / 2
-    assert timing.test_time >= 0.01 * test_collector.collect_step / 2
-    assert timing.train_time == pytest.approx(timing.total_time - timing.test_time)
-    assert timing.update_speed == pytest.approx(training_collector.collect_step / timing.train_time)
-
-    # a run that does not reset the collectors only reports its own time
-    first_test_time = test_collector.collect_time
-    first_collect_time = training_collector.collect_time
-    first_collect_step = training_collector.collect_step
-    timing = algorithm.create_trainer(params).run(reset_collectors=False).timing
-
-    assert timing.test_time == pytest.approx(test_collector.collect_time - first_test_time)
-    assert timing.train_time_collect == pytest.approx(
-        training_collector.collect_time - first_collect_time
-    )
-    assert timing.train_time == pytest.approx(timing.total_time - timing.test_time)
-    assert timing.update_speed == pytest.approx(
-        (training_collector.collect_step - first_collect_step) / timing.train_time
-    )
+    # the last run keeps the totals of the collectors, but only reports its own time
+    for info_stats in (
+        epoch_stats.info_stat,
+        algorithm.run_training(params),
+        trainer.run(reset_collectors=False),
+    ):
+        timing = info_stats.timing
+        # 4 steps of the training environments, and one test step before and after the epoch
+        assert timing.total_time == 1.5
+        assert timing.train_time == 1.0
+        assert timing.train_time_collect == 1.0
+        assert timing.test_time == 0.5
+        assert timing.update_speed == 8.0

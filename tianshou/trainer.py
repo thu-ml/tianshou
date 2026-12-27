@@ -369,7 +369,7 @@ class Trainer(Generic[TAlgorithm, TTrainerParams], ABC):
 
         self._logger = params.logger or LazyLogger()
 
-        self._start_time = time.time()
+        self._start_time = time.monotonic()
         self._initial_test_time = 0.0
         self._initial_train_collect_time = 0.0
         self._initial_train_collect_step = 0
@@ -456,7 +456,7 @@ class Trainer(Generic[TAlgorithm, TTrainerParams], ABC):
 
         self._epoch = self._start_epoch
 
-        self._start_time = time.time()
+        self._start_time = time.monotonic()
 
         if reset_collectors:
             self._reset_collectors(reset_buffer=reset_collector_buffers)
@@ -547,7 +547,7 @@ class Trainer(Generic[TAlgorithm, TTrainerParams], ABC):
         else:
             training_collector = None
 
-        duration = max(0.0, time.time() - self._start_time)
+        duration = max(0.0, time.monotonic() - self._start_time)
         test_time = 0.0
         update_speed = 0.0
         train_time_collect = 0.0
