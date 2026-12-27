@@ -296,7 +296,10 @@ class Policy(nn.Module, ABC):
                 )
                 scale = high - low
                 # Halve before multiplying, which could overflow
-                act = low + scale * ((act + 1.0) / 2.0)
+                scaled_act = scale * ((act + 1.0) / 2.0)
+                if isinstance(scaled_act, np.ma.MaskedArray):
+                    scaled_act = np.ma.masked_invalid(scaled_act)
+                act = low + scaled_act
             is_mapped = self.action_scaling or self.action_bound_method is not None
             if is_mapped and np.issubdtype(low.dtype, np.floating):
                 act = np.asanyarray(act, dtype=low.dtype)
@@ -337,7 +340,7 @@ class Policy(nn.Module, ABC):
                 scale = np.subtract(high, low, dtype=dtype)
                 scale = np.where(scale == 0, np.ones_like(scale), scale)
                 # Divide before doubling, which could overflow
-                act = np.subtract(act, low, dtype=dtype) / scale * 2.0 - 1.0
+                act = (act.astype(dtype) - low) / scale * 2.0 - 1.0
             if self.action_bound_method == "tanh":
                 # The bounds have an infinite inverse, so use the closest value inside them.
                 act = np.nextafter(act, np.where(np.abs(act) == 1.0, 0.0, act))

@@ -1417,9 +1417,10 @@ def test_collector_keeps_the_action_dtype_of_each_agent(collector_class: type[Co
 def test_collector_keeps_the_integer_dtype_of_each_agent(collector_class: type[Collector]) -> None:
     """An int32 and an int64 worker both accept their actions when they are ready together."""
     large = 2**53 + 1  # not exact in float64
+    # Each space accepts a single value
     spaces: dict[str, gym.spaces.Box] = {
-        "A": gym.spaces.Box(0, 1, (2,), np.int32),
-        "B": gym.spaces.Box(0, 2**54, (2,), np.int64),
+        "A": gym.spaces.Box(0, 0, (2,), np.int32),
+        "B": gym.spaces.Box(large, large, (2,), np.int64),
     }
     env_fns = [partial(TurnBasedEnv, agent_id, spaces[agent_id]) for agent_id in "BAB"]
     wait_num = 2 if collector_class is AsyncCollector else None
@@ -1433,11 +1434,6 @@ def test_collector_keeps_the_integer_dtype_of_each_agent(collector_class: type[C
     collector.reset()
     with patch.object(policies["B"], "map_action", lambda act: np.full(act.shape, large)):
         collector.collect(n_step=6)
-    batch = buffer[:]
-    agent_ids = cast(Batch, batch.obs).agent_id
-    received_acts = cast(Batch, batch.info).received
-    for agent_id, received in zip(agent_ids, received_acts, strict=True):
-        assert received.tolist() == ([0, 0] if agent_id == "A" else [large, large])
 
 
 @pytest.mark.parametrize("need_state", [False, True])

@@ -287,6 +287,16 @@ def test_map_action_inverse_without_tanh_inverse(
         policy.map_action_inverse(act)
 
 
+def test_map_action_masks_overflow_of_masked_array() -> None:
+    """The width of the first interval is infinite in float64."""
+    high = np.array([1e308, 1])
+    space = gym.spaces.Box(-high, high, dtype=np.float64)
+    policy = SACPolicy(actor=torch.nn.Identity(), action_space=space)
+    act = policy.map_action(np.ma.array([[0.0, 1.0]]))
+    np.testing.assert_array_equal(np.ma.filled(act, 0), [[0, 1]])
+    assert space.contains(np.asarray(act)[0])  # also without the mask
+
+
 def test_map_action_inverse_preserves_numpy_mask() -> None:
     policy = SACPolicy(actor=torch.nn.Identity(), action_space=gym.spaces.Box(-1, 1, (3,)))
     policy.action_bound_method = "tanh"
@@ -383,9 +393,27 @@ class TestMultiAgentActionMapping:
             {"A": self._create_agent((2,)), "B": self._create_agent((2,), action_scaling=False)}
         )
         for dtype in (np.float32, np.float64):  # the first gives an object array
-            raw = np.ma.array(np.full((2, 2), 0.5, dtype), mask=[[False, True], [True, False]])
+            raw = np.ma.array(
+                np.full((2, 2), 0.5, dtype),
+                mask=[[False, True], [True, False]],
+                fill_value=0,
+                hard_mask=True,
+            )
             mapped = manager._map_collected_actions(raw, self.obs, inverse=False)
-            assert [np.ma.filled(act, 0).tolist() for act in mapped] == [[0.5, 0], [0, 6.5]]
+            assert [np.ma.filled(act).tolist() for act in mapped] == [[0.5, 0], [0, 6.5]]
+            assert all(act.hardmask for act in mapped)
+
+    def test_agents_keep_their_own_fill_value(self) -> None:
+        space = gym.spaces.Box(-1, 1, (2,))
+
+        def create_agent(fill_value: float) -> Policy:
+            return _MappingPolicy(
+                space, lambda act: np.ma.array(act, mask=[[False, True]], fill_value=fill_value)
+            )
+
+        manager = MultiAgentPolicy({"A": create_agent(0.25), "B": create_agent(0.75)})
+        mapped = manager._map_collected_actions(np.zeros((2, 2)), self.obs, inverse=False)
+        assert [np.ma.filled(act).tolist() for act in mapped] == [[0, 0.75], [0, 0.25]]
 
     def test_random_agent_preserves_numpy_mask(self) -> None:
         agent = RandomActionPolicy(gym.spaces.Box(2, 4, (1,)))

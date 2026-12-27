@@ -151,13 +151,19 @@ class MultiAgentPolicy(Policy):
             mapped.append(np.array(agent_act, subok=isinstance(agent_act, np.ma.MaskedArray)))
         if sum(map(len, indices)) != len(act):
             raise ValueError(f"No policy for some of the agents {np.unique(obs.agent_id)}")
-        if not inverse and any(a.dtype != mapped[0].dtype for a in mapped):
+        masked = [a for a in mapped if isinstance(a, np.ma.MaskedArray)]
+        mask_settings = {(str(a.fill_value), a.hardmask) for a in masked}
+        if not inverse and (len({a.dtype for a in mapped}) > 1 or len(mask_settings) > 1):
             # A common dtype may not fit the action space of every agent, so keep the rows as they are
             mapped = [np.fromiter(agent_act, object) for agent_act in mapped]
         result = np.concatenate(mapped, dtype=_common_dtype(mapped), casting="unsafe")
         # Write the original rows, because concatenating drops the mask of a masked array
         for agent_index, agent_act in zip(indices, mapped, strict=True):
             result[agent_index] = agent_act
+        if not inverse and isinstance(result, np.ma.MaskedArray):
+            result.fill_value = masked[0].fill_value
+            if masked[0].hardmask:
+                result.harden_mask()
         return result
 
     def forward(  # type: ignore
