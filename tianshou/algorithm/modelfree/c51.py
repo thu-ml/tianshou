@@ -26,7 +26,7 @@ from tianshou.utils.torch_utils import torch_train_mode
 
 def _rows_with_legal_actions(obs: TObs) -> torch.Tensor | None:
     # A masked NumPy array's mask describes features, not actions.
-    mask = None if isinstance(obs, np.ndarray | torch.Tensor) else obs.get("mask")
+    mask = None if isinstance(obs, np.ndarray | torch.Tensor) else getattr(obs, "mask", None)
     return None if mask is None else torch.as_tensor(mask != 0).any(-1)
 
 
@@ -143,7 +143,7 @@ class C51(QLearningOffPolicyAlgorithm[C51Policy]):
         self.delta_z = (policy.v_max - policy.v_min) / (policy.num_atoms - 1)
 
     def _target_q(self, buffer: ReplayBuffer, indices: np.ndarray) -> torch.Tensor:
-        return self.policy.support.expand(len(indices), -1)  # shape: [bsz, num_atoms]
+        return self.policy.support.repeat(len(indices), 1)  # shape: [bsz, num_atoms]
 
     def _preprocess_batch(
         self,
@@ -166,19 +166,10 @@ class C51(QLearningOffPolicyAlgorithm[C51Policy]):
             batch, buffer, indices, target_q, gamma=self.gamma, n_step=self.n_step
         )
 
-    def _next_action_dist(self, obs_next: TObs) -> torch.Tensor:
-        if isinstance(obs_next, np.ma.MaskedArray):
-            # Give the model the array intact without treating its feature mask as an action mask.
-            obs_next = Batch(obs=obs_next)
-        obs_next_batch = Batch(obs=obs_next, info=[None] * len(obs_next))
-        if self.use_target_network:
-            act = self.policy(obs_next_batch).act
-            next_dist = self.policy(obs_next_batch, model=self.model_old).logits
-        else:
-            next_batch = self.policy(obs_next_batch)
-            act = next_batch.act
-            next_dist = next_batch.logits
-        return next_dist[np.arange(len(act)), act, :]
+    def _next_action_dist(self, inputs: ObsBatchProtocol) -> torch.Tensor:
+        online = self.policy(inputs)
+        target = self.policy(inputs, model=self.model_old) if self.use_target_network else online
+        return target.logits[np.arange(len(online.act)), online.act]
 
     def _target_dist(self, batch: RolloutBatchProtocol) -> torch.Tensor:
         target_support = batch.returns.clamp(self.policy.v_min, self.policy.v_max)
@@ -189,9 +180,15 @@ class C51(QLearningOffPolicyAlgorithm[C51Policy]):
             - (target_support.unsqueeze(1) - self.policy.support.view(1, -1, 1)).abs()
             / self.delta_z
         ).clamp(0, 1)
-        has_action = _rows_with_legal_actions(batch.obs_next)
+        obs_next = batch.obs_next
+        has_action = _rows_with_legal_actions(obs_next)
+        if isinstance(obs_next, np.ma.MaskedArray):
+            # Keep the feature mask on the model input, away from the policy's action mask.
+            obs_next = Batch(obs=obs_next)
+        # An empty Dict observation has no fields from which to infer the batch size.
+        inputs = Batch(obs=obs_next, info=[None] * len(batch))
         if has_action is None or has_action.all():
-            next_dist = self._next_action_dist(batch.obs_next)
+            next_dist = self._next_action_dist(inputs)
             return (projection * next_dist.unsqueeze(1)).sum(-1)
 
         # All atoms of a fully masked row project to the same reward. Do not forward
@@ -201,8 +198,8 @@ class C51(QLearningOffPolicyAlgorithm[C51Policy]):
             return projection[:, :, 0]
 
         # Training-mode BatchNorm needs more than one example.
-        inputs = rows * 2 if len(rows) == 1 else rows
-        next_dist = self._next_action_dist(batch.obs_next[inputs])[: len(rows)]
+        forward_rows = rows * 2 if len(rows) == 1 else rows
+        next_dist = self._next_action_dist(inputs[forward_rows])[: len(rows)]
         projected = (projection[rows] * next_dist.unsqueeze(1)).sum(-1)
         target_dist = projection[:, :, 0].to(projected, copy=True)
         target_dist[rows] = projected

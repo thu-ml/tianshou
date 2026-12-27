@@ -259,3 +259,46 @@ def test_categorical_target_ignores_box_feature_mask() -> None:
         np.testing.assert_allclose(
             algorithm._target_dist(batch).numpy(), [[0, 0.25, 0.75]], atol=1e-7
         )
+
+
+@pytest.mark.parametrize("obs", [Batch(), Batch(obs=[1], get=[1])], ids=["empty", "get-field"])
+def test_categorical_target_dict_observations(obs: Batch) -> None:
+    class Bandit(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.logits = torch.nn.Parameter(torch.zeros(2, 3))
+
+        def forward(
+            self, obs: Any, state: Any = None, info: Any = None
+        ) -> tuple[torch.Tensor, Any]:
+            # A stateless bandit has no observation fields to count.
+            return self.logits.softmax(-1).expand(len(info), -1, -1), state
+
+    policy = C51Policy(model=Bandit(), action_space=gym.spaces.Discrete(2), num_atoms=3)
+    algorithm = C51(policy=policy, optim=AdamOptimizerFactory(lr=0))
+    buffer = ReplayBuffer(2)
+    for i in range(2):
+        buffer.add(
+            Batch(
+                obs=obs,
+                act=0,
+                rew=1.0,
+                terminated=False,
+                truncated=True,
+                obs_next=obs,
+                info={"id": i},
+            )
+        )
+    with policy_within_training_step(policy):
+        stats = algorithm.update(buffer=buffer, sample_size=0)
+    assert isinstance(stats, LossSequenceTrainingStats)
+    assert stats.loss == pytest.approx(np.log(3))
+
+
+def test_categorical_target_support_is_independent() -> None:
+    algorithm, _ = _make_algorithm(C51, 1, 0, 1, 3)
+    support = algorithm._target_q(ReplayBuffer(2), np.arange(2))
+    # A subclass may zero a row of the tensor returned by super()._target_q.
+    support[0].zero_()
+    torch.testing.assert_close(support[1], torch.tensor([1.0, 2.0, 3.0]))
+    torch.testing.assert_close(algorithm.policy.support, support[1])
