@@ -205,11 +205,16 @@ def test_categorical_target_without_legal_action(
     assert stats.loss == pytest.approx(-(expected * log_probs).sum(axis=1).mean(), abs=1e-6)
 
 
-def test_fully_masked_successor_does_not_affect_batch_norm() -> None:
+@pytest.mark.parametrize("algorithm_class", [C51, RainbowDQN])
+@pytest.mark.parametrize("target_update_freq", [0, 100])
+@pytest.mark.parametrize("track_running_stats", [True, False])
+def test_fully_masked_successor_does_not_affect_batch_norm(
+    algorithm_class: type[C51], target_update_freq: int, track_running_stats: bool
+) -> None:
     class Model(torch.nn.Module):
         def __init__(self) -> None:
             super().__init__()
-            self.norm = torch.nn.BatchNorm1d(1)
+            self.norm = torch.nn.BatchNorm1d(1, track_running_stats=track_running_stats)
 
         def forward(
             self, obs: np.ndarray, state: Any = None, info: Any = None
@@ -221,26 +226,54 @@ def test_fully_masked_successor_does_not_affect_batch_norm() -> None:
             return logits.softmax(-1).unsqueeze(1).expand(-1, 2, -1), state
 
     model = Model()
-    policy = C51Policy(model=model, action_space=gym.spaces.Discrete(2), num_atoms=3)
-    algorithm = C51(policy=policy, optim=AdamOptimizerFactory(lr=0))
+    policy = C51Policy(
+        model=model, action_space=gym.spaces.Discrete(2), num_atoms=3, v_min=-1, v_max=1
+    )
+    algorithm = algorithm_class(
+        policy=policy,
+        optim=AdamOptimizerFactory(lr=0),
+        gamma=1.0,
+        target_update_freq=target_update_freq,
+    )
     buffer = ReplayBuffer(2)
     for terminal in (False, True):
         buffer.add(
             Batch(
                 obs=Batch(obs=[1, 1], mask=[1, 0]),
                 act=0,
-                rew=1.0,
+                rew=1.0 if terminal else 0.0,
                 terminated=terminal,
                 truncated=not terminal,
                 obs_next=Batch(obs=[0, 0] if terminal else [3, 1], mask=[not terminal, False]),
             )
         )
+    # Zero reward and unit discount leave the legal row's distribution unchanged.
+    # Duplicating it in training mode would normalize every cost to zero.
+    algorithm.train()
+    batch, indices = buffer.sample(0)
+    with torch.no_grad():
+        target = algorithm._target_dist(algorithm._preprocess_batch(batch, buffer, indices))
+    x = 3 / (1 + model.norm.eps) ** 0.5 if track_running_stats else 0.0
+    torch.testing.assert_close(target[0], torch.tensor([x, -x, 0.0]).softmax(-1))
+    torch.testing.assert_close(target[1], torch.tensor([0.0, 0.0, 1.0]))
+    assert model.norm.training
+    if algorithm.model_old is not None:
+        target_norm = next(
+            m for m in algorithm.model_old.modules() if isinstance(m, torch.nn.BatchNorm1d)
+        )
+        assert target_norm.training == (algorithm_class is RainbowDQN)
+        if track_running_stats:
+            assert target_norm.num_batches_tracked == 0
+    if track_running_stats:
+        assert model.norm.num_batches_tracked == 0
     with policy_within_training_step(policy):
         stats = algorithm.update(buffer=buffer, sample_size=0)
     assert isinstance(stats, LossSequenceTrainingStats)
     # Both current states have the same cost, giving a uniform distribution.
     assert stats.loss == pytest.approx(np.log(3))
-    assert model.norm.running_mean is not None and model.norm.running_mean.isfinite().all()
+    if track_running_stats:
+        assert model.norm.num_batches_tracked == 1
+        assert model.norm.running_mean is not None and model.norm.running_mean.isfinite().all()
 
 
 def test_categorical_target_ignores_box_feature_mask() -> None:

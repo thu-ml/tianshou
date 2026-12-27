@@ -197,9 +197,21 @@ class C51(QLearningOffPolicyAlgorithm[C51Policy]):
         if not rows:
             return projection[:, :, 0]
 
-        # Training-mode BatchNorm needs more than one example.
-        forward_rows = rows * 2 if len(rows) == 1 else rows
-        next_dist = self._next_action_dist(inputs[forward_rows])[: len(rows)]
+        with ExitStack() as stack:
+            forward_rows = rows
+            if len(rows) == 1:
+                # BatchNorm without running statistics needs a second example. Where
+                # available, use running statistics instead of learning zero variance
+                # from the duplicate. Rainbow's target network can also be in train mode.
+                forward_rows = rows * 2
+                for layer in self.modules():
+                    if (
+                        isinstance(layer, torch.nn.modules.batchnorm._BatchNorm)
+                        and layer.training
+                        and layer.track_running_stats
+                    ):
+                        stack.enter_context(torch_train_mode(layer, enabled=False))
+            next_dist = self._next_action_dist(inputs[forward_rows])[: len(rows)]
         projected = (projection[rows] * next_dist.unsqueeze(1)).sum(-1)
         target_dist = projection[:, :, 0].to(projected, copy=True)
         target_dist[rows] = projected
