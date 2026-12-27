@@ -289,24 +289,27 @@ def test_filtered_target_avoids_singleton_replicas(
 ) -> None:
     class ShardedNorm(torch.nn.DataParallel):
         def __init__(self) -> None:
-            # Emulate DataParallel splitting and gathering on CPU.
+            # Run DataParallel.forward on CPU, replacing the device operations.
             torch.nn.Module.__init__(self)
             self.device_ids = [0, 1]
             self.output_device = output_device
             self.dim = dim
+            self.src_device_obj = torch.device("cpu")
             self.module = torch.nn.BatchNorm1d(1, track_running_stats=track_running_stats)
-            self.splits: list[list[int]] = []
-            self.gathers: list[int] = []
+            self.gathers: list[tuple[list[int], int]] = []
 
-        def forward(self, x: torch.Tensor) -> torch.Tensor:
-            chunks = x.chunk(len(self.device_ids), dim=self.dim)
-            self.splits.append([len(chunk) for chunk in chunks])
-            if len(self.device_ids) == 1:
-                return self.module(chunks[0])
-            return self.gather([self.module(chunk) for chunk in chunks], self.output_device)
+        def scatter(self, inputs: Any, kwargs: Any, device_ids: Any) -> Any:
+            chunks = inputs[0].chunk(len(device_ids), dim=self.dim)
+            return [(chunk,) for chunk in chunks], [kwargs] * len(chunks)
+
+        def replicate(self, module: Any, device_ids: Any) -> list[Any]:
+            return [module] * len(device_ids)
+
+        def parallel_apply(self, replicas: Any, inputs: Any, kwargs: Any) -> list[Any]:
+            return [replica(*args) for replica, args in zip(replicas, inputs, strict=True)]
 
         def gather(self, outputs: Any, output_device: Any) -> torch.Tensor:
-            self.gathers.append(output_device)
+            self.gathers.append(([len(x) for x in outputs], output_device))
             return torch.cat(outputs, dim=self.dim)
 
     norm = ShardedNorm()
@@ -319,15 +322,14 @@ def test_filtered_target_avoids_singleton_replicas(
     assert stats.loss == pytest.approx(np.log(3))
     # Four legal successors can still split 2+2. Current states always split 3+3.
     target_split = [2, 2] if legal == 4 else [max(2, legal)]
-    target_gathers = [output_device] if legal == 4 or output_device == 1 else []
-    assert norm.splits == [target_split, [3, 3]]
-    assert norm.gathers == target_gathers + [output_device]
+    target_gather = (target_split, output_device)
+    assert norm.gathers == [target_gather, ([3, 3], output_device)]
     assert isinstance(algorithm.model_old, _CostModel)
     old_norm = algorithm.model_old.norm
     assert isinstance(old_norm, ShardedNorm)
-    assert old_norm.splits == [target_split]
-    assert old_norm.gathers == target_gathers
+    assert old_norm.gathers == [target_gather]
     assert old_norm.device_ids == norm.device_ids == [0, 1]
+    assert "scatter" not in vars(norm) and "scatter" not in vars(old_norm)
 
 
 def test_categorical_target_ignores_box_feature_mask() -> None:

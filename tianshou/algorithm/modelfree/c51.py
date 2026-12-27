@@ -41,11 +41,23 @@ def _needs_single_device(layer: torch.nn.DataParallel, batch_size: int) -> bool:
     return batch_size - (devices - 1) * chunk <= 1
 
 
-def _gather_single_output(module: torch.nn.Module, _args: tuple[Any, ...], output: Any) -> Any:
-    # DataParallel skips gather on a single device. Preserve its output placement
-    # for downstream layers, including when the module returns nested tensors.
-    assert isinstance(module, torch.nn.DataParallel)
-    return module.gather([output], module.output_device)
+def _scatter_on_primary(layer: torch.nn.DataParallel, stack: ExitStack) -> None:
+    # Keep device_ids intact so DataParallel.forward still gathers the one replica.
+    # Gather also turns scalar outputs into vectors on the primary device.
+    scatter = layer.scatter
+
+    def scatter_to_primary(
+        inputs: tuple[Any, ...], kwargs: dict[str, Any] | None, device_ids: list[int]
+    ) -> Any:
+        return scatter(inputs, kwargs, device_ids[:1])
+
+    # Restore a custom instance method, or expose the class method again.
+    attrs = vars(layer)
+    if "scatter" in attrs:
+        stack.callback(attrs.update, {"scatter": attrs["scatter"]})
+    else:
+        stack.callback(attrs.pop, "scatter", None)
+    attrs["scatter"] = scatter_to_primary
 
 
 class C51Policy(DiscreteQLearningPolicy):
@@ -211,12 +223,7 @@ class C51(QLearningOffPolicyAlgorithm[C51Policy]):
                     if isinstance(layer, torch.nn.DataParallel) and _needs_single_device(
                         layer, len(forward_rows)
                     ):
-                        stack.callback(setattr, layer, "device_ids", layer.device_ids)
-                        layer.device_ids = layer.device_ids[:1]
-                        if layer.output_device != layer.device_ids[0]:
-                            stack.enter_context(
-                                layer.register_forward_hook(_gather_single_output, prepend=True)
-                            )
+                        _scatter_on_primary(layer, stack)
                     if (
                         len(rows) == 1
                         and not isinstance(model, EvalModeModuleWrapper)
