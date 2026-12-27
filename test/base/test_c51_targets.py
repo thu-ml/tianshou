@@ -241,3 +241,21 @@ def test_fully_masked_successor_does_not_affect_batch_norm() -> None:
     # Both current states have the same cost, giving a uniform distribution.
     assert stats.loss == pytest.approx(np.log(3))
     assert model.norm.running_mean is not None and model.norm.running_mean.isfinite().all()
+
+
+def test_categorical_target_ignores_box_feature_mask() -> None:
+    algorithm, _ = _make_algorithm(C51, 1, 0, 1, 3)
+    buffer = ReplayBuffer(1)
+    buffer.add(Batch(obs=[0], act=0, rew=1.5, terminated=False, truncated=True, obs_next=[3]))
+    replay = buffer[:]
+    replay.obs_next = np.ma.array(replay.obs_next, mask=False)
+    buffer.set_batch(replay)
+
+    batch, indices = buffer.sample(0)
+    assert np.ma.isMaskedArray(batch.obs_next)
+    batch = algorithm._preprocess_batch(batch, buffer, indices)
+    # State 3 prefers action 1. Its probabilities [0.1, 0.3, 0.6] land at [2, 2.5, 3].
+    with torch.no_grad():
+        np.testing.assert_allclose(
+            algorithm._target_dist(batch).numpy(), [[0, 0.25, 0.75]], atol=1e-7
+        )

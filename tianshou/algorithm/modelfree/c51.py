@@ -167,6 +167,9 @@ class C51(QLearningOffPolicyAlgorithm[C51Policy]):
         )
 
     def _next_action_dist(self, obs_next: TObs) -> torch.Tensor:
+        if isinstance(obs_next, np.ma.MaskedArray):
+            # Give the model the array intact without treating its feature mask as an action mask.
+            obs_next = Batch(obs=obs_next)
         obs_next_batch = Batch(obs=obs_next, info=[None] * len(obs_next))
         if self.use_target_network:
             act = self.policy(obs_next_batch).act
