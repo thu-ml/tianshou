@@ -553,15 +553,19 @@ class Trainer(Generic[TAlgorithm, TTrainerParams], ABC):
         train_time_collect = 0.0
         if test_collector is not None:
             test_time = test_collector.collect_time - self._initial_test_time
+        train_time = duration - test_time
 
         if training_collector is not None:
             train_time_collect = training_collector.collect_time - self._initial_train_collect_time
             collected_steps = training_collector.collect_step - self._initial_train_collect_step
-            update_speed = collected_steps / (duration - test_time)
+            # The training time of a short run can be 0 on a clock with a coarse resolution,
+            # e.g. 16 ms on Windows before Python 3.13.
+            if train_time > 0:
+                update_speed = collected_steps / train_time
 
         timing_stat = TimingStats(
             total_time=duration,
-            train_time=duration - test_time,
+            train_time=train_time,
             train_time_collect=train_time_collect,
             train_time_update=self._policy_update_time,
             test_time=test_time,

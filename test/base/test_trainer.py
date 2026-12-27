@@ -1,4 +1,4 @@
-from typing import Any
+from collections.abc import Callable
 
 import gymnasium as gym
 import pytest
@@ -18,7 +18,7 @@ from tianshou.utils.net.discrete import DiscreteActor, DiscreteCritic
 
 
 class _FakeClock:
-    """Only advances with the steps of a collector, while its wall time goes backwards."""
+    """Only advances with the steps of the collectors, while its wall time goes backwards."""
 
     def __init__(self) -> None:
         self.now = 0.0
@@ -29,13 +29,21 @@ class _FakeClock:
     def monotonic(self) -> float:
         return self.now
 
-    def on_step_hook(self, *_: Any) -> None:
-        self.now += 0.25
+    def create_on_step_hook(self, seconds: float) -> Callable[..., None]:
+        def advance(*_: object) -> None:
+            self.now += seconds
+
+        return advance
 
 
+# A coarse clock may not advance at all during training. The update speed is unknown then.
+@pytest.mark.parametrize("training_step_time, update_speed", [(0.25, 8.0), (0.0, 0.0)])
 @pytest.mark.parametrize("on_policy", [False, True])
 def test_training_collect_stats_and_timing(
-    on_policy: bool, monkeypatch: pytest.MonkeyPatch
+    on_policy: bool,
+    training_step_time: float,
+    update_speed: float,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     clock = _FakeClock()
     monkeypatch.setattr("tianshou.trainer.time", clock)
@@ -64,11 +72,16 @@ def test_training_collect_stats_and_timing(
         )
     envs = DummyVectorEnv([lambda: MoveToRightEnv(size=3) for _ in range(2)])
     collector = Collector[CollectStats](
-        algorithm, envs, VectorReplayBuffer(100, len(envs)), on_step_hook=clock.on_step_hook
+        algorithm,
+        envs,
+        VectorReplayBuffer(100, len(envs)),
+        on_step_hook=clock.create_on_step_hook(training_step_time),
     )
     # the time limit ends each test episode after one step, whatever the untrained policy does
     test_env = DummyVectorEnv([lambda: gym.wrappers.TimeLimit(MoveToRightEnv(size=3), 1)])
-    test_collector = Collector[CollectStats](algorithm, test_env, on_step_hook=clock.on_step_hook)
+    test_collector = Collector[CollectStats](
+        algorithm, test_env, on_step_hook=clock.create_on_step_hook(0.25)
+    )
     collected: list[CollectStats] = []
     collect = collector.collect
 
@@ -105,8 +118,8 @@ def test_training_collect_stats_and_timing(
     ):
         timing = info_stats.timing
         # 4 steps of the training environments, and one test step before and after the epoch
-        assert timing.total_time == 1.5
-        assert timing.train_time == 1.0
-        assert timing.train_time_collect == 1.0
+        assert timing.total_time == 4 * training_step_time + 0.5
+        assert timing.train_time == 4 * training_step_time
+        assert timing.train_time_collect == 4 * training_step_time
         assert timing.test_time == 0.5
-        assert timing.update_speed == 8.0
+        assert timing.update_speed == update_speed
