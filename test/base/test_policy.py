@@ -397,7 +397,7 @@ class TestMultiAgentActionMapping:
         raw = np.ma.array([[0.5], [0.5]], mask=[[True], [False]])
         manager = MultiAgentPolicy({"A": self._create_agent(), "B": self._create_agent()})
         mapped = manager._map_collected_actions(raw, self.obs, inverse=False)
-        np.testing.assert_array_equal(np.ma.filled(mapped, 0), [[0], [6.5]])
+        np.testing.assert_array_equal(np.ma.filled(mapped, 0), [[0.0], [6.5]])
 
         space = gym.spaces.Discrete(2)
         manager = MultiAgentPolicy(
