@@ -298,10 +298,11 @@ class Policy(nn.Module, ABC):
                 act = low + scale * ((act + 1.0) / 2.0)
             is_mapped = self.action_scaling or self.action_bound_method is not None
             if is_mapped and np.issubdtype(low.dtype, np.floating):
-                act = np.asarray(act, dtype=low.dtype)
+                act = np.asanyarray(act, dtype=low.dtype)
             if self.action_scaling:
                 # Rounding can exceed the bounds. If the width is infinite, clipping would hide it.
-                act = np.where(np.isfinite(scale), np.clip(act, low, high), act)
+                is_finite = np.isfinite(scale)
+                act = np.clip(act, np.where(is_finite, low, act), np.where(is_finite, high, act))
         return act
 
     def map_action_inverse(

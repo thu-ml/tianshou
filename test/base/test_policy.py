@@ -370,6 +370,23 @@ class TestMultiAgentActionMapping:
         np.testing.assert_array_equal(mapped, expected, strict=True)
         assert not np.shares_memory(agent.map_action(expected), expected)
 
+    def test_mapping_preserves_numpy_mask(self) -> None:
+        manager = MultiAgentPolicy(
+            {"A": self._create_agent((2,)), "B": self._create_agent((2,), action_scaling=False)}
+        )
+        for dtype in (np.float32, np.float64):  # the first gives an object array
+            raw = np.ma.array(np.full((2, 2), 0.5, dtype), mask=[[False, True], [True, False]])
+            mapped = manager._map_collected_actions(raw, self.obs, inverse=False)
+            assert [np.ma.filled(act, 0).tolist() for act in mapped] == [[0.5, 0], [0, 6.5]]
+
+    def test_forward_preserves_numpy_mask(self) -> None:
+        agent = self._create_agent()
+        manager = MultiAgentPolicy({"B": agent})
+        masked = np.ma.array([[7]], mask=True, dtype=np.float32)
+        with patch.object(agent, "forward", return_value=Batch(act=masked)):
+            result = manager(Batch(obs=self.obs[:1]))
+        np.testing.assert_array_equal(np.ma.filled(result.act, 0), [[0]])
+
     def test_forward_rejects_lossy_tensor_mix(self) -> None:
         agent = RandomActionPolicy(gym.spaces.Box(2048, 2050, (1,), np.float32))
         actions = [

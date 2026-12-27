@@ -148,17 +148,20 @@ class MultiAgentPolicy(Policy):
             agent_act = policy._map_collected_actions(act[agent_index], agent_obs, inverse=inverse)
             indices.append(agent_index)
             # Copy, because a policy shared by several agents may reuse its output array
-            mapped.append(np.array(agent_act))
+            mapped.append(np.array(agent_act, subok=True))
         if sum(map(len, indices)) != len(act):
             raise ValueError(f"No policy for some of the agents {np.unique(obs.agent_id)}")
         dtype = _common_dtype(mapped)
         if not inverse and dtype.kind in "fO" and any(a.dtype != dtype for a in mapped):
             # The common dtype may not fit the action space of every agent, so keep the rows as they are
             grouped = np.fromiter(chain.from_iterable(mapped), object)
+            result = np.empty_like(grouped)
+            result[np.concatenate(indices)] = grouped
         else:
-            grouped = np.concatenate(mapped, dtype=dtype, casting="unsafe")
-        result = np.empty_like(grouped)
-        result[np.concatenate(indices)] = grouped
+            result = np.concatenate(mapped, dtype=dtype, casting="unsafe")
+            # Write the original rows, because concatenating drops the mask of a masked array
+            for agent_index, agent_act in zip(indices, mapped, strict=True):
+                result[agent_index] = agent_act
         return result
 
     def forward(  # type: ignore
@@ -226,22 +229,19 @@ class MultiAgentPolicy(Policy):
         holder: Batch = Batch.cat(
             [{"act": act} for (has_data, agent_index, out, act, each_state) in results if has_data],
         )
-        active_indices = [agent_index for (has_data, agent_index, *_) in results if has_data]
-        if active_indices:
-            if torch.is_tensor(holder.act) and holder.act.is_floating_point():
-                # torch may promote e.g. int16 and float16 to float16, which can't hold every int16
-                for has_data, _, _, act, _ in results:
-                    if has_data and torch.is_tensor(act) and not act.is_floating_point():
-                        raise ValueError("Cannot combine integer and floating-point agent actions")
-            # The actions are grouped by agent. Put them back in the order of the input.
-            env_ids = np.concatenate(active_indices)
-            order = np.empty_like(env_ids)
-            order[env_ids] = np.arange(len(env_ids))
-            holder = holder[order]
         state_dict, out_dict = {}, {}
-        for agent_id, (_, _, out, _, state) in zip(self.policies, results, strict=True):
+        for agent_id, (active, rows, out, act, state) in zip(self.policies, results, strict=True):
             state_dict[agent_id] = state
             out_dict[agent_id] = out
+            if not active:
+                continue
+            actions = holder.act
+            if torch.is_tensor(actions) and torch.is_tensor(act) and actions.dtype != act.dtype:
+                # An integer action can lose precision in a float or complex tensor.
+                if actions.real.is_floating_point() and not act.real.is_floating_point():
+                    raise ValueError("Cannot combine integer and floating-point agent actions")
+                act = act.to(actions)
+            actions[rows] = act
         holder["out"] = out_dict
         holder["state"] = state_dict
         return holder
