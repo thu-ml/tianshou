@@ -148,7 +148,13 @@ class C51(QLearningOffPolicyAlgorithm[C51Policy]):
             # Use the same endpoint for the categorical probabilities and the shifted support.
             if self.n_step > 1:
                 batch.obs_next = replay[end_indices].obs_next
-            return self._target_q(replay, end_indices)
+            support = self._target_q(replay, end_indices)
+            mask = getattr(batch.obs_next, "mask", None)
+            if mask is not None:
+                # With no legal successor, project the accumulated reward alone.
+                has_action = torch.as_tensor(mask.any(-1), dtype=torch.bool, device=support.device)
+                support.masked_fill_(~has_action.unsqueeze(-1), 0.0)
+            return support
 
         return self.compute_nstep_return(
             batch, buffer, indices, target_q, gamma=self.gamma, n_step=self.n_step
@@ -167,12 +173,19 @@ class C51(QLearningOffPolicyAlgorithm[C51Policy]):
         target_support = batch.returns.clamp(self.policy.v_min, self.policy.v_max)
         # An amazing trick for calculating the projection gracefully.
         # ref: https://github.com/ShangtongZhang/DeepRL
-        target_dist = (
+        projection = (
             1
             - (target_support.unsqueeze(1) - self.policy.support.view(1, -1, 1)).abs()
             / self.delta_z
-        ).clamp(0, 1) * next_dist.unsqueeze(1)
-        return target_dist.sum(-1)
+        ).clamp(0, 1)
+        target_dist = (projection * next_dist.unsqueeze(1)).sum(-1)
+        mask = getattr(batch.obs_next, "mask", None)
+        if mask is not None:
+            # Without a legal action all atoms project to the same reward. Use its
+            # unit mass, not the potentially undefined distribution of action 0.
+            has_action = torch.as_tensor(mask.any(-1), dtype=torch.bool, device=next_dist.device)
+            target_dist = torch.where(has_action.unsqueeze(-1), target_dist, projection[:, :, 0])
+        return target_dist
 
     def _update_with_batch(
         self,

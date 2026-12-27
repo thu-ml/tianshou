@@ -149,3 +149,52 @@ def test_categorical_nstep_target(
     replayed_obs_next = buffer[indices].obs_next
     assert isinstance(replayed_obs_next, np.ndarray)
     np.testing.assert_array_equal(replayed_obs_next[:, 0], next_states)
+
+
+@pytest.mark.parametrize("algorithm_class", [C51, RainbowDQN])
+@pytest.mark.parametrize("target_update_freq", [0, 100])
+@pytest.mark.parametrize("terminated", [False, True])
+def test_categorical_target_without_legal_action(
+    algorithm_class: type[C51], target_update_freq: int, terminated: bool
+) -> None:
+    model = _CategoricalTable()
+    if terminated:
+        # A terminal observation need not define a probability distribution for any action.
+        with torch.no_grad():
+            model.logits[2].fill_(-torch.inf)
+    policy = C51Policy(
+        model=model, action_space=gym.spaces.Discrete(2), num_atoms=3, v_min=1, v_max=3
+    )
+    algorithm = algorithm_class(
+        policy=policy,
+        optim=AdamOptimizerFactory(lr=0),
+        gamma=0.5,
+        n_step_return_horizon=2,
+        target_update_freq=target_update_freq,
+    )
+    buffer = ReplayBuffer(3)
+    for state, reward, mask in [(0, 1.0, [1, 1]), (1, 1.5, [0, 0]), (3, 0.5, [0, 1])]:
+        buffer.add(
+            Batch(
+                obs=Batch(obs=[state], mask=[1, 1]),
+                act=0,
+                rew=reward,
+                terminated=state == 1 and terminated,
+                truncated=(state == 1 and not terminated) or state == 3,
+                obs_next=Batch(obs=[state + 1], mask=mask),
+            )
+        )
+
+    batch, indices = buffer.sample(0)
+    batch = algorithm._preprocess_batch(batch, buffer, indices)
+    with torch.no_grad():
+        actual = algorithm._target_dist(batch).numpy()
+    # Both starts in the first episode end at the empty mask. Project just 1.75 and 1.5
+    # onto [1, 2, 3]. The other time limit still bootstraps from its sole legal action.
+    expected = np.array([[0.25, 0.75, 0], [0.5, 0.5, 0], [0.65, 0.35, 0]])
+    np.testing.assert_allclose(actual, expected, atol=1e-7)
+    log_probs = model.logits.detach().numpy()[[0, 1, 3], 0]
+    with policy_within_training_step(policy):
+        stats = algorithm.update(buffer=buffer, sample_size=0)
+    assert isinstance(stats, LossSequenceTrainingStats)
+    assert stats.loss == pytest.approx(-(expected * log_probs).sum(axis=1).mean(), abs=1e-6)
