@@ -169,14 +169,12 @@
   and make the optimizer ascend the loss. If you're resuming the same linear schedule from an
   older checkpoint, check its optimizer's parameter groups after loading. Set any negative
   learning rate to zero before the first update.
-* `OptimizerFactoryFactoryTorch` now passes its keyword arguments, e.g. `momentum` or
-  `weight_decay`, to the optimizer. They used to be dropped, so the optimizer was created
-  with its defaults. Passing `lr` to `OptimizerFactoryFactoryTorch` now raises a `ValueError`
-  instead of being ignored; set the learning rate in the algorithm parameters instead.
-  Saved experiments created before this change with `lr` in `kwargs` still load using the
-  algorithm's learning rate; to reproduce an older run that saved other previously ignored
-  options, clear `experiment.algorithm_factory.optim_factory.kwargs` before creating the
-  experiment world.
+* `OptimizerFactoryFactoryTorch` now forwards previously ignored options such as `momentum`.
+  Set learning rates where you configure the algorithm or component (e.g. `PPOParams.lr`).
+  Passing `lr` to this factory raises `ValueError`. In old pickles that option stays ignored.
+  To reproduce an old run, clear `kwargs` on each of these factories before creating the world.
+  With `af = experiment.algorithm_factory`, call `af.optim_factory.kwargs.clear()` for
+  `with_optim_default` and `af.params.optim.kwargs.clear()` for a `PPOParams.optim` override.
 
 ## Replay and data collection
 
