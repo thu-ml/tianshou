@@ -3,6 +3,7 @@ from itertools import chain
 from typing import Any, Generic, Literal, Protocol, Self, TypeVar, cast, overload
 
 import numpy as np
+import torch
 from overrides import override
 from sensai.util.helper import mark_used
 from torch.nn import ModuleList
@@ -191,7 +192,7 @@ class MultiAgentPolicy(Policy):
                     "agent_n": xxx}
             }
         """
-        results: list[tuple[bool, np.ndarray, Batch, np.ndarray | Batch, Batch]] = []
+        results: list[tuple[bool, np.ndarray, Batch, np.ndarray | torch.Tensor | Batch, Batch]] = []
         for agent_id, policy in self.policies.items():
             # This part of code is difficult to understand.
             # Let's follow an example with two agents
@@ -227,6 +228,11 @@ class MultiAgentPolicy(Policy):
         )
         active_indices = [agent_index for (has_data, agent_index, *_) in results if has_data]
         if active_indices:
+            if torch.is_tensor(holder.act) and holder.act.is_floating_point():
+                # torch may promote e.g. int16 and float16 to float16, which can't hold every int16
+                for has_data, _, _, act, _ in results:
+                    if has_data and torch.is_tensor(act) and not act.is_floating_point():
+                        raise ValueError("Cannot combine integer and floating-point agent actions")
             # The actions are grouped by agent. Put them back in the order of the input.
             env_ids = np.concatenate(active_indices)
             order = np.empty_like(env_ids)

@@ -85,8 +85,9 @@
   receives, use a fresh replay buffer so each stored action has a consistent meaning.
 * `RandomActionPolicy` no longer clips its `Box` samples to `[-1, 1]`, and the environment gets
   its own copy of each action in the dtype of the action space.
-* `MultiAgentPolicy.forward` now supports agents whose actions have different dtypes. It used to
-  raise an error, e.g. for `float32` and `float64` tensors.
+* `MultiAgentPolicy.forward` can now combine `float32` and `float64` tensor actions in one call.
+  Replay allocates its action column on the first write. To preserve precision across calls,
+  have all agents return raw actions in a common dtype from the first step.
 * `Policy.map_action_inverse` with `action_bound_method="tanh"` now returns finite values for
   the normalized endpoints -1 and 1. With `collect(random=True)`, a scaled `Box` dimension with
   `low == high` used to store `-inf`. Actions outside the `Box` bounds, or outside

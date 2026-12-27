@@ -363,22 +363,33 @@ class TestMultiAgentActionMapping:
     def test_random_agent_keeps_its_samples(self) -> None:
         space = gym.spaces.Box(2, 4, (1,), dtype=np.float64)
         agent = RandomActionPolicy(space)
-        raw = np.array([[3.0], [2.5]])
+        expected = np.array([[3.0], [2.5]])
         mapped = MultiAgentPolicy({"A": agent, "B": agent})._map_collected_actions(
-            raw, self.obs, inverse=False
+            expected.astype(np.float32), self.obs, inverse=False
         )
-        np.testing.assert_array_equal(mapped, raw, strict=True)
-        env_act = agent.map_action(raw)
-        assert not np.shares_memory(env_act, raw)
-        assert agent.map_action(raw.astype(np.float32)).dtype == space.dtype
+        np.testing.assert_array_equal(mapped, expected, strict=True)
+        assert not np.shares_memory(agent.map_action(expected), expected)
+
+    def test_forward_rejects_lossy_tensor_mix(self) -> None:
+        agent = RandomActionPolicy(gym.spaces.Box(2048, 2050, (1,), np.float32))
+        actions = [
+            torch.tensor([[2048]], dtype=torch.float16),
+            torch.tensor([[2049]], dtype=torch.int16),
+        ]
+        with (
+            patch.object(agent.actor, "compute_action_batch", side_effect=actions),
+            pytest.raises(ValueError, match="integer and floating-point"),
+        ):
+            MultiAgentPolicy({"A": agent, "B": agent})(Batch(obs=self.obs))
 
     def test_forward_with_different_action_dtypes(self) -> None:
         """Interleaved rows keep their order and gradients, also if an agent is not active."""
+        scale = 1 + 2**-40  # 1 in float32
 
         class ScalingPolicy(_MappingPolicy):
             def __init__(self, dtype: torch.dtype) -> None:
                 super().__init__(gym.spaces.Box(-9, 9, (1,)), lambda act: act)
-                self.weight = torch.nn.Parameter(torch.ones(1, dtype=dtype))
+                self.weight = torch.nn.Parameter(torch.tensor([scale], dtype=dtype))
 
             def forward(self, batch: Any, state: Any = None, **kwargs: Any) -> Any:
                 return Batch(act=self.weight * torch.as_tensor(batch.obs), state=batch.obs + 1)
@@ -388,11 +399,11 @@ class TestMultiAgentActionMapping:
         obs = np.arange(1, 6, dtype=np.float32)[:, None]
         batch = Batch(obs=Batch(agent_id=np.array(list("BABBA")), obs=obs), info=Batch())
         result = MultiAgentPolicy(agents)(batch)
-        assert result.act.dtype == torch.float64
-        np.testing.assert_array_equal(result.act.detach(), obs)
-        (result.act * torch.tensor([[1], [10], [100], [1000], [10000]])).sum().backward()
-        assert agents["A"].weight.grad == 2 * 10 + 5 * 10000
-        assert agents["B"].weight.grad == 1 + 3 * 100 + 4 * 1000
+        expected = np.array([scale, 2, 3 * scale, 4 * scale, 5])[:, None]
+        np.testing.assert_array_equal(result.act.detach().numpy(), expected, strict=True)
+        (result.act * torch.as_tensor(obs)).sum().backward()
+        assert agents["A"].weight.grad == 2**2 + 5**2
+        assert agents["B"].weight.grad == 1**2 + 3**2 + 4**2
         assert agents["C"].weight.grad is None
         np.testing.assert_array_equal(result.state["A"], [[3], [6]])
         np.testing.assert_array_equal(result.state["B"], [[2], [4], [5]])
