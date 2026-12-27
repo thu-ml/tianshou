@@ -42,7 +42,7 @@ def scheduled_adam() -> AdamOptimizerFactory:
     )
 
 
-def make_ppo() -> PPO:
+def make_ppo_policy_and_critic() -> tuple[ProbabilisticActorPolicy, DiscreteCritic]:
     net = Net(state_shape=1, hidden_sizes=[4])
     policy = ProbabilisticActorPolicy(
         actor=DiscreteActor(preprocess_net=net, action_shape=2),
@@ -50,7 +50,12 @@ def make_ppo() -> PPO:
         action_space=gym.spaces.Discrete(2),
         action_scaling=False,
     )
-    return PPO(policy=policy, critic=DiscreteCritic(preprocess_net=net), optim=scheduled_adam())
+    return policy, DiscreteCritic(preprocess_net=net)
+
+
+def make_ppo() -> PPO:
+    policy, critic = make_ppo_policy_and_critic()
+    return PPO(policy=policy, critic=critic, optim=scheduled_adam())
 
 
 def make_dqn(optim: AdamOptimizerFactory | None = None) -> DQN:
@@ -72,17 +77,12 @@ def create_replay_buffer() -> ReplayBuffer:
 @pytest.mark.parametrize("value_clip", [False, True])
 @pytest.mark.parametrize("recompute_advantage", [False, True])
 def test_ppo_value_clipping_across_repeats(value_clip: bool, recompute_advantage: bool) -> None:
-    net = Net(state_shape=1, hidden_sizes=[4])
-    policy = ProbabilisticActorPolicy(
-        actor=DiscreteActor(preprocess_net=net, action_shape=2),
-        dist_fn=torch.distributions.Categorical,
-        action_space=gym.spaces.Discrete(2),
-        action_scaling=False,
-    )
+    policy, critic = make_ppo_policy_and_critic()
     ppo = PPO(
         policy=policy,
-        critic=DiscreteCritic(preprocess_net=net),
+        critic=critic,
         optim=TorchOptimizerFactory(torch.optim.SGD, lr=0.5),
+        gamma=0.5,
         advantage_normalization=False,
         recompute_advantage=recompute_advantage,
         value_clip=value_clip,
@@ -92,17 +92,24 @@ def test_ppo_value_clipping_across_repeats(value_clip: bool, recompute_advantage
     for parameter in ppo.parameters():
         torch.nn.init.zeros_(parameter)
 
-    # Opposite actions with equal returns keep the actor uniform. Only the critic bias moves.
+    # Opposite actions keep the actor uniform. At a time limit, GAE bootstraps from the critic.
     buffer = ReplayBuffer(size=2)
     for act in (0, 1):
-        buffer.add(Batch(obs=[0], obs_next=[0], act=act, rew=2.0, terminated=True, truncated=False))
+        buffer.add(Batch(obs=[0], obs_next=[0], act=act, rew=2.0, terminated=False, truncated=True))
     with policy_within_training_step(ppo.policy):
         stats = ppo.update(buffer, batch_size=None, repeat=2)
 
-    # The first step moves the value from 0 to 1. GAE can use 1, but clipping stays around 0.
+    # The first step moves the value from 0 to 1. Recomputing adds gamma * 1 to the return,
+    # but the clipped prediction still uses the initial value of 0 as its reference.
+    second_return = 2.5 if recompute_advantage else 2.0
+    second_loss = (second_return - (0.2 if value_clip else 1.0)) ** 2
     assert isinstance(stats, A2CTrainingStats)
-    assert stats.actor_loss.max == pytest.approx(-1.0 if recompute_advantage else -2.0)
-    assert stats.vf_loss.min == pytest.approx((2.0 - 0.2) ** 2 if value_clip else 1.0)
+    assert stats.actor_loss.max == pytest.approx(-1.5 if recompute_advantage else -2.0)
+    assert stats.vf_loss.mean == pytest.approx((4.0 + second_loss) / 2)
+
+    # A saturated clip stops the gradient from the second critic loss.
+    final_value = 1.0 if value_clip else 1.0 + 0.5 * (second_return - 1.0)
+    assert critic(torch.zeros(1, 1)).item() == pytest.approx(final_value)
 
 
 def test_linear_lr_scheduler_stays_at_zero_after_the_last_update() -> None:
