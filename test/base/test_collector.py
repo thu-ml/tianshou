@@ -1435,3 +1435,19 @@ def test_collector_uses_monotonic_time_for_collect_duration(
 
     assert collect_stats.collect_time == 1.5
     assert collect_stats.collect_speed == 2.0
+
+
+@pytest.mark.parametrize("collector_cls", [Collector, AsyncCollector])
+def test_collector_accumulates_collect_time(collector_cls: type[Collector]) -> None:
+    env = DummyVectorEnv([lambda: MoveToRightEnv(size=5, sleep=0.01) for _ in range(2)])
+    collector = collector_cls(MaxActionPolicy(), env, VectorReplayBuffer(100, 2))
+    collector.reset()
+    assert collector.collect_time == 0.0
+
+    collect_times = [collector.collect(n_step=4).collect_time for _ in range(2)]
+
+    assert min(collect_times) > 0.0
+    assert collector.collect_time == pytest.approx(sum(collect_times))
+
+    collector.reset_stat()
+    assert collector.collect_time == 0.0

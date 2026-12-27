@@ -176,6 +176,10 @@
   sampling. Pass `random_seed` when creating a buffer to choose its sampling sequence.
   Training traces may change. Older vector checkpoints retain the manager's saved RNG,
   which may still be at the default seed (42).
+* `Collector.collect_time` now adds up the duration of all `collect()` calls. It used to stay
+  at 0, so the `timing` that a trainer returns and logs reported a `test_time` and
+  `train_time_collect` of 0, counted test time as `train_time` and gave an `update_speed` that
+  was too low. `AsyncCollector` already recorded its collection time.
 
 ## Documentation
 
