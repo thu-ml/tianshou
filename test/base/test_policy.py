@@ -419,12 +419,15 @@ class TestMultiAgentActionMapping:
             mapped = manager._map_collected_actions(act, self.obs, inverse=False)
         assert [np.ma.filled(act).tolist() for act in mapped] == [[0, 1_000_001], [0, 1_000_000]]
 
-    def test_default_fill_value_does_not_overflow(self) -> None:
-        """The default fill value 1e20 is too large for float16."""
-        agent = _MappingPolicy(gym.spaces.Box(0, 1, (1,), np.float16), np.ma.asarray)
-        act = np.ones((2, 1), np.float16)
+    @pytest.mark.parametrize(("dtype", "fill_value"), [(np.float16, None), (np.longdouble, 1e20)])
+    def test_default_fill_value(self, dtype: type[np.floating], fill_value: float | None) -> None:
+        """The default 1e20 is too large for float16, and equal to an explicit 1e20."""
+        space = gym.spaces.Box(0, 1, (1,), dtype)
+        agent_a = _MappingPolicy(space, np.ma.asarray)
+        agent_b = _MappingPolicy(space, lambda act: np.ma.array(act, fill_value=fill_value))
+        act = np.ones((2, 1), dtype)
         with np.errstate(over="raise"):
-            mapped = MultiAgentPolicy({"A": agent, "B": agent})._map_collected_actions(
+            mapped = MultiAgentPolicy({"A": agent_a, "B": agent_b})._map_collected_actions(
                 act, self.obs, inverse=False
             )
         np.testing.assert_array_equal(np.asarray(mapped), act, strict=True)

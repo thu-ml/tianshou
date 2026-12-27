@@ -86,6 +86,15 @@ def _common_dtype(arrays: list[np.ndarray]) -> np.dtype:
     raise ValueError(f"No integer dtype can hold the actions of all agents, from {low} to {high}")
 
 
+def _fill_value_key(fill_value: Any) -> Any:
+    """A key that is equal for equal fill values, also if their types differ."""
+    value = np.asarray(fill_value)
+    if value.dtype.kind == "f":
+        return None if np.isnan(value) else (value[()], bool(np.signbit(value)))
+    # The `repr` of Python scalars is exact, while NumPy's depends on the print options
+    return repr(value.tolist())
+
+
 class MultiAgentPolicy(Policy):
     def __init__(self, policies: dict[str | int, Policy]):
         p0 = next(iter(policies.values()))
@@ -152,8 +161,7 @@ class MultiAgentPolicy(Policy):
         if sum(map(len, indices)) != len(act):
             raise ValueError(f"No policy for some of the agents {np.unique(obs.agent_id)}")
         masked = [a for a in mapped if isinstance(a, np.ma.MaskedArray)]
-        # The `repr` of Python scalars is exact, while NumPy's depends on the print options
-        mask_settings = {(repr(np.asarray(a.fill_value).tolist()), a.hardmask) for a in masked}
+        mask_settings = {(_fill_value_key(a.fill_value), a.hardmask) for a in masked}
         if not inverse and (len({a.dtype for a in mapped}) > 1 or len(mask_settings) > 1):
             # A common dtype may not fit the action space of every agent, so keep the rows as they are
             mapped = [np.fromiter(agent_act, object) for agent_act in mapped]
