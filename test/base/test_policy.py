@@ -287,6 +287,14 @@ def test_map_action_inverse_without_tanh_inverse(
         policy.map_action_inverse(act)
 
 
+def test_map_action_inverse_preserves_numpy_mask() -> None:
+    policy = SACPolicy(actor=torch.nn.Identity(), action_space=gym.spaces.Box(-1, 1, (3,)))
+    policy.action_bound_method = "tanh"
+    raw = policy.map_action_inverse(np.ma.masked_equal(np.array([[0, 0.5, 1]], np.float32), 0))
+    np.testing.assert_array_equal(np.ma.getmaskarray(raw), [[True, False, False]])
+    assert np.isfinite(np.ma.filled(raw, 0)).all()
+
+
 class _MappingPolicy(RandomActionPolicy):
     """Uses the given function as `map_action` and `map_action_inverse`."""
 
@@ -379,6 +387,37 @@ class TestMultiAgentActionMapping:
             mapped = manager._map_collected_actions(raw, self.obs, inverse=False)
             assert [np.ma.filled(act, 0).tolist() for act in mapped] == [[0.5, 0], [0, 6.5]]
 
+    def test_random_agent_preserves_numpy_mask(self) -> None:
+        agent = RandomActionPolicy(gym.spaces.Box(2, 4, (1,)))
+        mapped = agent.map_action(np.ma.array([[3.0], [3.0]], mask=[[True], [False]]))
+        np.testing.assert_array_equal(np.ma.filled(mapped, 0), [[0], [3]])
+
+    def test_group_can_be_fully_masked(self) -> None:
+        """Neither the check of the raw range nor the one of the integer range fails."""
+        raw = np.ma.array([[0.5], [0.5]], mask=[[True], [False]])
+        manager = MultiAgentPolicy({"A": self._create_agent(), "B": self._create_agent()})
+        mapped = manager._map_collected_actions(raw, self.obs, inverse=False)
+        np.testing.assert_array_equal(np.ma.filled(mapped, 0), [[0], [6.5]])
+
+        space = gym.spaces.Discrete(2)
+        manager = MultiAgentPolicy(
+            {
+                "A": _MappingPolicy(space, lambda act: np.ma.array(act, np.int64, mask=True)),
+                "B": _MappingPolicy(space, lambda act: act.astype(np.uint64)),
+            }
+        )
+        stored = manager._map_collected_actions(np.array([1, 1]), self.obs, inverse=True)
+        np.testing.assert_array_equal(np.ma.filled(stored, 0), [1, 0])
+
+    def test_matrix_of_one_agent_keeps_the_row_shape(self) -> None:
+        space = gym.spaces.Box(-1, 1, (2,))
+        manager = MultiAgentPolicy(
+            {"A": _MappingPolicy(space, np.asarray), "B": _MappingPolicy(space, np.asmatrix)}
+        )
+        act = np.zeros((2, 2), np.float32)
+        mapped = manager._map_collected_actions(act, self.obs, inverse=False)
+        assert all(space.contains(row) for row in mapped)
+
     def test_forward_preserves_numpy_mask(self) -> None:
         agent = self._create_agent()
         manager = MultiAgentPolicy({"B": agent})
@@ -447,13 +486,15 @@ class TestMultiAgentActionMapping:
             (2**63 + 1, 1, np.uint64),
         ],
     )
-    def test_integers_stay_exact(self, act_b: int, act_a: int, dtype: type, agents: str) -> None:
+    def test_stored_integers_stay_exact(
+        self, act_b: int, act_a: int, dtype: type, agents: str
+    ) -> None:
         mapped = self._map_mixed_integers(act_b, act_a, agents)
         assert mapped.dtype == dtype
         assert mapped.tolist() == [{"A": act_a, "B": act_b, "C": 1}[agent] for agent in agents]
 
     @pytest.mark.parametrize("agents", ["BA", "ACB"])
-    def test_integers_without_common_dtype(self, agents: str) -> None:
+    def test_stored_integers_without_common_dtype(self, agents: str) -> None:
         with pytest.raises(ValueError, match="No integer dtype"):
             self._map_mixed_integers(2**63 + 1, -1, agents)
 
@@ -466,5 +507,5 @@ class TestMultiAgentActionMapping:
             "C": _MappingPolicy(space, lambda _: np.array([True])),
         }
         return MultiAgentPolicy(policies)._map_collected_actions(
-            np.zeros(len(agents), np.int64), Batch(agent_id=np.array(list(agents))), inverse=False
+            np.zeros(len(agents), np.int64), Batch(agent_id=np.array(list(agents))), inverse=True
         )

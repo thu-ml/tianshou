@@ -290,7 +290,8 @@ class Policy(nn.Module, ABC):
             elif self.action_bound_method == "tanh":
                 act = np.tanh(act)
             if self.action_scaling:
-                assert np.min(act) >= -1.0 and np.max(act) <= 1.0, (
+                visible_act = np.ma.filled(act, 0)
+                assert np.min(visible_act) >= -1.0 and np.max(visible_act) <= 1.0, (
                     f"action scaling only accepts raw action range = [-1, 1], but got: {act}"
                 )
                 scale = high - low
@@ -339,7 +340,7 @@ class Policy(nn.Module, ABC):
                 act = np.subtract(act, low, dtype=dtype) / scale * 2.0 - 1.0
             if self.action_bound_method == "tanh":
                 # The bounds have an infinite inverse, so use the closest value inside them.
-                act = np.where(np.abs(act) == 1.0, np.nextafter(act, 0.0), act)
+                act = np.nextafter(act, np.where(np.abs(act) == 1.0, 0.0, act))
                 act = (np.log(1.0 + act) - np.log(1.0 - act)) / 2.0
 
         return act
@@ -1169,7 +1170,7 @@ class RandomActionPolicy(Policy):
 
     def map_action(self, act: TArr) -> np.ndarray:
         """Gives the environment its own copy of the action, in the dtype of the action space."""
-        return np.array(super().map_action(act), dtype=self.action_space.dtype, copy=True)
+        return super().map_action(act).astype(self.action_space.dtype)
 
 
 @njit

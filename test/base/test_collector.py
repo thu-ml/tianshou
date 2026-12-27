@@ -1413,6 +1413,33 @@ def test_collector_keeps_the_action_dtype_of_each_agent(collector_class: type[Co
     np.testing.assert_array_equal(buffer[:].act, np.full((6, 2), 0.5, np.float32), strict=True)
 
 
+@pytest.mark.parametrize("collector_class", [Collector, AsyncCollector])
+def test_collector_keeps_the_integer_dtype_of_each_agent(collector_class: type[Collector]) -> None:
+    """An int32 and an int64 worker both accept their actions when they are ready together."""
+    large = 2**53 + 1  # not exact in float64
+    spaces: dict[str, gym.spaces.Box] = {
+        "A": gym.spaces.Box(0, 1, (2,), np.int32),
+        "B": gym.spaces.Box(0, 2**54, (2,), np.int64),
+    }
+    env_fns = [partial(TurnBasedEnv, agent_id, spaces[agent_id]) for agent_id in "BAB"]
+    wait_num = 2 if collector_class is AsyncCollector else None
+    env = BaseVectorEnv(env_fns, WaitNumDummyEnvWorker, wait_num=wait_num)
+    policies: dict[str | int, Policy] = {
+        agent_id: ConstantActionPolicy(space, np.zeros(2, np.int32))
+        for agent_id, space in spaces.items()
+    }
+    buffer = VectorReplayBuffer(total_size=30, buffer_num=3)
+    collector = collector_class(MultiAgentPolicy(policies), env, buffer)
+    collector.reset()
+    with patch.object(policies["B"], "map_action", lambda act: np.full(act.shape, large)):
+        collector.collect(n_step=6)
+    batch = buffer[:]
+    agent_ids = cast(Batch, batch.obs).agent_id
+    received_acts = cast(Batch, batch.info).received
+    for agent_id, received in zip(agent_ids, received_acts, strict=True):
+        assert received.tolist() == ([0, 0] if agent_id == "A" else [large, large])
+
+
 @pytest.mark.parametrize("need_state", [False, True])
 def test_async_collector_reset_env_with_pending_workers(need_state: bool) -> None:
     """`reset_env` alone starts all envs anew, also those that were still stepping."""

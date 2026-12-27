@@ -53,8 +53,8 @@ class CollectActionBatchProtocol(Protocol):
     All fields all have length R (the dist is a Distribution of batch size R),
     where R is the number of ready envs.
 
-    When policy mapping returns actions with different floating-point dtypes, `act_normalized` is a
-    1-D object array. Each element is one environment's action.
+    When policy mapping returns actions with different dtypes, `act_normalized` is a 1-D object
+    array. Each element is one environment's action.
     """
 
     act: np.ndarray | torch.Tensor

@@ -1,5 +1,4 @@
 from collections.abc import Callable
-from itertools import chain
 from typing import Any, Generic, Literal, Protocol, Self, TypeVar, cast, overload
 
 import numpy as np
@@ -79,6 +78,7 @@ def _common_dtype(arrays: list[np.ndarray]) -> np.dtype:
     if dtype.kind != "f" or any(a.dtype.kind not in "biu" for a in arrays):
         return dtype
     # NumPy promotes int64 and uint64 to float64
+    arrays = [np.ma.filled(a, 0) for a in arrays]
     low, high = min(int(a.min()) for a in arrays), max(int(a.max()) for a in arrays)
     for int_dtype in (np.dtype(np.int64), np.dtype(np.uint64)):
         if np.iinfo(int_dtype).min <= low and high <= np.iinfo(int_dtype).max:
@@ -148,20 +148,16 @@ class MultiAgentPolicy(Policy):
             agent_act = policy._map_collected_actions(act[agent_index], agent_obs, inverse=inverse)
             indices.append(agent_index)
             # Copy, because a policy shared by several agents may reuse its output array
-            mapped.append(np.array(agent_act, subok=True))
+            mapped.append(np.array(agent_act, subok=isinstance(agent_act, np.ma.MaskedArray)))
         if sum(map(len, indices)) != len(act):
             raise ValueError(f"No policy for some of the agents {np.unique(obs.agent_id)}")
-        dtype = _common_dtype(mapped)
-        if not inverse and dtype.kind in "fO" and any(a.dtype != dtype for a in mapped):
-            # The common dtype may not fit the action space of every agent, so keep the rows as they are
-            grouped = np.fromiter(chain.from_iterable(mapped), object)
-            result = np.empty_like(grouped)
-            result[np.concatenate(indices)] = grouped
-        else:
-            result = np.concatenate(mapped, dtype=dtype, casting="unsafe")
-            # Write the original rows, because concatenating drops the mask of a masked array
-            for agent_index, agent_act in zip(indices, mapped, strict=True):
-                result[agent_index] = agent_act
+        if not inverse and any(a.dtype != mapped[0].dtype for a in mapped):
+            # A common dtype may not fit the action space of every agent, so keep the rows as they are
+            mapped = [np.fromiter(agent_act, object) for agent_act in mapped]
+        result = np.concatenate(mapped, dtype=_common_dtype(mapped), casting="unsafe")
+        # Write the original rows, because concatenating drops the mask of a masked array
+        for agent_index, agent_act in zip(indices, mapped, strict=True):
+            result[agent_index] = agent_act
         return result
 
     def forward(  # type: ignore
