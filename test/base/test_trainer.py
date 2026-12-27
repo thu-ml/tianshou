@@ -1,4 +1,6 @@
 from collections.abc import Callable
+from itertools import count
+from types import SimpleNamespace
 
 import gymnasium as gym
 import pytest
@@ -48,6 +50,9 @@ def test_training_collect_stats_and_timing(
     clock = _FakeClock()
     monkeypatch.setattr("tianshou.trainer.time", clock)
     monkeypatch.setattr("tianshou.data.collector.time", clock)
+    # each update reads this clock when it starts and when it ends, so it takes 0.125 s
+    update_clock = SimpleNamespace(time=count(0.0, 0.125).__next__)
+    monkeypatch.setattr("tianshou.algorithm.algorithm_base.time", update_clock)
     algorithm: Algorithm
     if on_policy:
         net = Net(state_shape=1, hidden_sizes=[4])
@@ -121,5 +126,13 @@ def test_training_collect_stats_and_timing(
         assert timing.total_time == 4 * training_step_time + 0.5
         assert timing.train_time == 4 * training_step_time
         assert timing.train_time_collect == 4 * training_step_time
+        # PPO updates once per collection, DQN once per collected environment step
+        assert timing.train_time_update == (0.25 if on_policy else 1.0)
         assert timing.test_time == 0.5
         assert timing.update_speed == update_speed
+
+    # without reset(), there is no test step before the epoch
+    timing = algorithm.create_trainer(params).execute_epoch().info_stat.timing
+    assert timing.train_time == timing.train_time_collect == 4 * training_step_time
+    assert timing.test_time == 0.25
+    assert timing.update_speed == update_speed

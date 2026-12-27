@@ -370,9 +370,7 @@ class Trainer(Generic[TAlgorithm, TTrainerParams], ABC):
         self._logger = params.logger or LazyLogger()
 
         self._start_time = time.monotonic()
-        self._initial_test_time = 0.0
-        self._initial_train_collect_time = 0.0
-        self._initial_train_collect_step = 0
+        self._set_initial_collector_totals()
         self._stat: defaultdict[str, MovAvg] = defaultdict(MovAvg)
         self._start_epoch = 0
 
@@ -432,6 +430,17 @@ class Trainer(Generic[TAlgorithm, TTrainerParams], ABC):
         if self.params.test_collector is not None:
             self.params.test_collector.reset(reset_buffer=reset_buffer)
 
+    def _set_initial_collector_totals(self) -> None:
+        """Remembers what the collectors have recorded before the run, which its timing leaves out."""
+        self._initial_test_time = 0.0
+        self._initial_train_collect_time = 0.0
+        self._initial_train_collect_step = 0
+        if self.params.test_collector is not None:
+            self._initial_test_time = self.params.test_collector.collect_time
+        if isinstance(self.params, OnlineTrainerParams):
+            self._initial_train_collect_time = self.params.training_collector.collect_time
+            self._initial_train_collect_step = self.params.training_collector.collect_step
+
     def reset(self, reset_collectors: bool = True, reset_collector_buffers: bool = False) -> None:
         """Initializes the training process.
 
@@ -461,13 +470,8 @@ class Trainer(Generic[TAlgorithm, TTrainerParams], ABC):
         if reset_collectors:
             self._reset_collectors(reset_buffer=reset_collector_buffers)
 
-        # collectors that are not reset still hold the totals of earlier runs
-        test_collector = self.params.test_collector
-        if test_collector is not None:
-            self._initial_test_time = test_collector.collect_time
-        if isinstance(self.params, OnlineTrainerParams):
-            self._initial_train_collect_time = self.params.training_collector.collect_time
-            self._initial_train_collect_step = self.params.training_collector.collect_step
+        self._set_initial_collector_totals()
+        self._policy_update_time = 0.0
 
         # make an initial test step to determine the initial best model
         if self.params.test_collector is not None:
