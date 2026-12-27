@@ -16,6 +16,7 @@ from tianshou.algorithm.algorithm_base import (
     OnPolicyWrapperAlgorithm,
     TrainingStats,
 )
+from tianshou.algorithm.modelfree.a2c import A2CTrainingStats
 from tianshou.algorithm.modelfree.dqn import DiscreteQLearningPolicy
 from tianshou.algorithm.modelfree.reinforce import ProbabilisticActorPolicy
 from tianshou.algorithm.multiagent.marl import (
@@ -23,7 +24,11 @@ from tianshou.algorithm.multiagent.marl import (
     MultiAgentOnPolicyAlgorithm,
     MultiAgentPolicy,
 )
-from tianshou.algorithm.optim import AdamOptimizerFactory, LRSchedulerFactoryLinear
+from tianshou.algorithm.optim import (
+    AdamOptimizerFactory,
+    LRSchedulerFactoryLinear,
+    TorchOptimizerFactory,
+)
 from tianshou.data import Batch, ReplayBuffer
 from tianshou.data.types import RolloutBatchProtocol
 from tianshou.utils.net.common import Net
@@ -62,6 +67,42 @@ def create_replay_buffer() -> ReplayBuffer:
             Batch(obs=[i], obs_next=[i + 1], act=i % 2, rew=1.0, terminated=i == 3, truncated=False)
         )
     return buffer
+
+
+@pytest.mark.parametrize("value_clip", [False, True])
+@pytest.mark.parametrize("recompute_advantage", [False, True])
+def test_ppo_value_clipping_across_repeats(value_clip: bool, recompute_advantage: bool) -> None:
+    net = Net(state_shape=1, hidden_sizes=[4])
+    policy = ProbabilisticActorPolicy(
+        actor=DiscreteActor(preprocess_net=net, action_shape=2),
+        dist_fn=torch.distributions.Categorical,
+        action_space=gym.spaces.Discrete(2),
+        action_scaling=False,
+    )
+    ppo = PPO(
+        policy=policy,
+        critic=DiscreteCritic(preprocess_net=net),
+        optim=TorchOptimizerFactory(torch.optim.SGD, lr=0.5),
+        advantage_normalization=False,
+        recompute_advantage=recompute_advantage,
+        value_clip=value_clip,
+        eps_clip=0.2,
+        vf_coef=0.5,
+    )
+    for parameter in ppo.parameters():
+        torch.nn.init.zeros_(parameter)
+
+    # Opposite actions with equal returns keep the actor uniform. Only the critic bias moves.
+    buffer = ReplayBuffer(size=2)
+    for act in (0, 1):
+        buffer.add(Batch(obs=[0], obs_next=[0], act=act, rew=2.0, terminated=True, truncated=False))
+    with policy_within_training_step(ppo.policy):
+        stats = ppo.update(buffer, batch_size=None, repeat=2)
+
+    # The first step moves the value from 0 to 1. GAE can use 1, but clipping stays around 0.
+    assert isinstance(stats, A2CTrainingStats)
+    assert stats.actor_loss.max == pytest.approx(-1.0 if recompute_advantage else -2.0)
+    assert stats.vf_loss.min == pytest.approx((2.0 - 0.2) ** 2 if value_clip else 1.0)
 
 
 def test_linear_lr_scheduler_stays_at_zero_after_the_last_update() -> None:

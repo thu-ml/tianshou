@@ -2,6 +2,10 @@
 
 ## Algorithms and training
 
+* `PPO` now clips value predictions against the values from before the first update
+  even when `recompute_advantage=True`. Previously, each repeat reset the clipping
+  range around the latest predictions. With a deterministic critic and one minibatch
+  per repeat, clipping had no effect.
 * `C51Policy`, and thus `RainbowDQN`, now uses the noise of `NoisyLinear` layers when collecting
   training data. The collector computes actions in eval mode, in which these layers only use their
   mean weights, so noisy networks never explored: with `eps_training=0`, training data was collected

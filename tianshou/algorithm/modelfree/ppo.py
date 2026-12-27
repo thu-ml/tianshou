@@ -63,7 +63,8 @@ class PPO(A2C):
             See Eq. 5 of Ye et al. (AAAI 2020), https://arxiv.org/abs/1912.09729.
         :param value_clip: flag indicating whether to enable clipping for value function updates.
             When enabled, restricts how much the value function estimate can change from its
-            previous prediction, using the same clipping range as the policy updates (eps_clip).
+            prediction before the first update, using the same clipping range as the policy
+            updates (eps_clip). Recomputing advantages does not change this reference.
             This stabilizes training by preventing large fluctuations in value estimates,
             particularly useful in environments with high reward variance.
             The clipped value loss uses a pessimistic approach, taking the maximum of the
@@ -172,12 +173,16 @@ class PPO(A2C):
         losses, clip_losses, vf_losses, ent_losses = [], [], [], []
         gradient_steps = 0
         split_batch_size = batch_size or -1
+        clip_reference = batch.v_s if self.value_clip else None
         for step in range(repeat):
             if self.recompute_adv and step > 0:
                 batch = cast(
                     LogpOldProtocol,
                     self._add_returns_and_advantages(batch, self._buffer, self._indices),
                 )
+                # GAE uses the current critic, but clipping compares against the original values.
+                if clip_reference is not None:
+                    batch.v_s = clip_reference
             for minibatch in batch.split(split_batch_size, merge_last=True):
                 gradient_steps += 1
                 # calculate loss for actor
