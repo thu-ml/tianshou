@@ -1,6 +1,6 @@
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable
-from typing import Any, TypeAlias
+from typing import Any, Protocol, TypeAlias
 
 import torch
 from sensai.util.string import ToStringMixin
@@ -13,6 +13,11 @@ from tianshou.algorithm.optim import (
 )
 
 TParams: TypeAlias = Iterable[torch.Tensor] | Iterable[dict[str, Any]]
+
+
+class OptimizerWithLearningRateProtocol(Protocol):
+    def __call__(self, parameters: Any, lr: float, **kwargs: Any) -> torch.optim.Optimizer:
+        pass
 
 
 class OptimizerFactoryFactory(ABC, ToStringMixin):
@@ -34,11 +39,16 @@ class OptimizerFactoryFactoryTorch(OptimizerFactoryFactory):
             kwargs provided.
         :param kwargs: keyword arguments to provide at optimizer construction
         """
+        if "lr" in kwargs:
+            raise ValueError(
+                "Do not pass `lr` to OptimizerFactoryFactoryTorch; set the learning rate "
+                "in the algorithm parameters instead."
+            )
         self.optim_class = optim_class
         self.kwargs = kwargs
 
     def create_optimizer_factory(self, lr: float) -> OptimizerFactory:
-        return TorchOptimizerFactory(optim_class=self.optim_class, lr=lr, **self.kwargs)
+        return TorchOptimizerFactory(self.optim_class, **dict(self.kwargs, lr=lr))
 
 
 class OptimizerFactoryFactoryAdam(OptimizerFactoryFactory):

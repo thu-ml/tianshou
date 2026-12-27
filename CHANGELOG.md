@@ -171,7 +171,12 @@
   learning rate to zero before the first update.
 * `OptimizerFactoryFactoryTorch` now passes its keyword arguments, e.g. `momentum` or
   `weight_decay`, to the optimizer. They used to be dropped, so the optimizer was created
-  with its defaults.
+  with its defaults. Passing `lr` to `OptimizerFactoryFactoryTorch` now raises a `ValueError`
+  instead of being ignored; set the learning rate in the algorithm parameters instead.
+  Saved experiments created before this change with `lr` in `kwargs` still load using the
+  algorithm's learning rate; to reproduce an older run that saved other previously ignored
+  options, clear `experiment.algorithm_factory.optim_factory.kwargs` before creating the
+  experiment world.
 
 ## Replay and data collection
 
