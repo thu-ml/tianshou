@@ -1,6 +1,8 @@
 import os
 import pickle
 import tempfile
+from collections.abc import Callable
+from types import ModuleType
 from typing import Any, cast
 
 import h5py
@@ -1790,36 +1792,96 @@ def test_custom_key() -> None:
             assert len(sampled_batch.__dict__[key].get_keys()) == 0
 
 
-def test_buffer_dropnull() -> None:
-    size = 10
-    buf = ReplayBuffer(size, ignore_obs_next=True)
+@pytest.mark.parametrize(("size", "ignore_obs_next"), [(10, True), (4, False)])
+def test_buffer_dropnull(size: int, ignore_obs_next: bool) -> None:
+    buf = ReplayBuffer(size, ignore_obs_next=ignore_obs_next)
     for i in range(4):
+        x = np.array([i, i + 0.5])
         buf.add(
             cast(
                 RolloutBatchProtocol,
                 Batch(
-                    obs={
-                        "mask1": i + 1,
-                        "mask2": i + 4,
-                        "mask": i,
-                    },
-                    act={"act_id": i, "position_id": i + 3},
+                    obs={"vec": x, "id": i},
+                    obs_next={"vec": x + 1, "id": i + 1},
+                    act={"move": x * 2},
                     rew=i,
                     terminated=i % 3 == 0,
                     truncated=False,
-                    info={"if": i},
+                    info={"id": i},
                 ),
             ),
         )
 
-    assert len(buf[:3]) == 3
-
-    buf.set_array_at_key(np.array([1, 2, 3], float), "newkey", [0, 1, 2])
-    assert np.array_equal(buf.newkey[:3], np.array([1, 2, 3], float))
+    buf.set_array_at_key(np.arange(3.0), "newkey", [0, 1, 3])
+    np.testing.assert_array_equal(buf.newkey[[0, 1, 3]], [0, 1, 2])
+    buf.rew[1] = np.nan
     assert buf.hasnull()
+    expected = buf[[0, 3]]
+
     buf.dropnull()
-    assert len(buf[:3]) == 3
+    assert buf.sample(0)[0] == expected
     assert not buf.hasnull()
+
+
+@pytest.mark.parametrize("xp", [np, torch])
+def test_dropnull_object_cells(dummy_rollout_batch: RolloutBatchProtocol, xp: ModuleType) -> None:
+    ids = [xp.asarray(11), None, xp.asarray(12), xp.asarray([13])]
+    scores = [xp.asarray(100_000), xp.asarray(5), None, xp.asarray(1, dtype=xp.float16)]
+    batch = Batch.stack([dummy_rollout_batch] * 4)
+    batch["info"] = Batch(id=np.fromiter(ids, object), score=np.fromiter(scores, object))
+    buf = ReplayBuffer(4)
+    for row in batch.split(1, shuffle=False):
+        buf.add(row, buffer_ids=[0])
+    sample = buf.sample(0)[0]
+
+    with pytest.warns(UserWarning, match="different shapes"):
+        results = [batch.dropnull(), sample.dropnull()]
+        buf.dropnull()
+    for result in [*results, buf.sample(0)[0]]:
+        info = cast(Batch, result.info)
+        np.testing.assert_array_equal(info.score, [100_000, 1])
+        assert [cell.tolist() for cell in info.id] == [11, [13]]
+        for cell in info.id:
+            cell.fill(0)
+    # the result does not share its cells with the source
+    for source in (batch, sample):
+        info = cast(Batch, source.info)
+        assert [info.id[i].tolist() for i in (0, 3)] == [11, [13]]
+
+
+@pytest.mark.parametrize("wrap", [dict, np.asarray])
+def test_dropnull_rejects_different_records(
+    dummy_rollout_batch: RolloutBatchProtocol,
+    wrap: Callable[[dict], Any],
+) -> None:
+    batch = Batch.stack([dummy_rollout_batch] * 3)
+    records = [wrap({"a": "A"}), None, wrap({"b": "B"})]
+    batch["info"] = Batch(record=np.fromiter(records, object, count=3))
+    buf = ReplayBuffer(3)
+    for row in batch.split(1, shuffle=False):
+        buf.add(row, buffer_ids=[0])
+
+    with pytest.raises(ValueError, match="same structure"):
+        buf.dropnull()
+    assert len(buf) == 3
+    cast(Batch, buf.info).record[2] = wrap({"a": "B"})
+    buf.dropnull()
+    assert cast(Batch, buf[:].info).record.a.tolist() == ["A", "B"]
+
+
+def test_dropnull_copies_image_cells(dummy_rollout_batch: RolloutBatchProtocol) -> None:
+    Image = pytest.importorskip("PIL.Image")
+    batch = Batch.stack([dummy_rollout_batch] * 3)
+    frames = [Image.new("L", (2, 1), 11), None, Image.new("L", (2, 2), 13)]
+    batch["info"] = Batch(frame=np.fromiter(frames, object, count=3))
+    buf = ReplayBuffer(3)
+    for row in batch.split(1, shuffle=False):
+        buf.add(row, buffer_ids=[0])
+
+    with pytest.warns(UserWarning, match="different shapes"):
+        frame = cast(Batch, buf.sample(0)[0].dropnull().info).frame[0]
+    np.asarray(frame).flat[0] = 99
+    assert np.asarray(cast(Batch, buf.sample(0)[0].info).frame[0])[0, 0] == 11
 
 
 @pytest.fixture

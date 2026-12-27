@@ -1,5 +1,6 @@
 import copy
 import pickle
+from collections.abc import Callable
 from itertools import starmap
 from typing import Any, cast
 
@@ -996,6 +997,54 @@ class TestAssignment:
         assert batch2.dropnull() == Batch(a=[5, 7], b=[8, 10], c={"d": np.array([2, 4])})
         batch_no_nan = Batch(a=[4, 5, 6], b=[7, 8, 9], c={"d": np.array([1, 2, 3])})
         assert batch_no_nan.dropnull() == batch_no_nan
+
+    @staticmethod
+    def test_dropnull_keeps_row_shapes() -> None:
+        batch = Batch(
+            obs=np.array([[1.0, 2.0], [np.nan, 4.0], [5.0, 6.0]]),
+            rew=np.array([1.0, 2.0, 3.0]),
+            info={
+                "frames": np.arange(12).reshape(3, 2, 2),
+                "id": np.fromiter([11, 12, np.array([13])], object),
+            },
+        )
+        with pytest.warns(UserWarning, match="different shapes"):
+            result = batch.dropnull()
+        assert result == batch[[0, 2]]
+        assert result.info.id.dtype == object
+        assert isinstance(result.info.id[0], int)
+
+    @staticmethod
+    def test_dropnull_records() -> None:
+        records = np.fromiter([[{"id": 11}], None, [{"id": 13}]], object)
+        assert Batch(info=records).dropnull().info.id.tolist() == [[11], [13]]
+
+    @staticmethod
+    @pytest.mark.parametrize("leaf", [np.asarray, torch.as_tensor])
+    def test_dropnull_event_groups(leaf: Callable[[int], Any]) -> None:
+        def event(i: int) -> dict:
+            return {"id": leaf(i)}
+
+        same = np.fromiter([[event(1), event(2)], None, [event(3), event(4)]], object)
+        assert Batch(events=same).dropnull().events.id.tolist() == [[1, 2], [3, 4]]
+        ragged = np.fromiter([[event(1), event(2)], None, [event(3)]], object)
+        with pytest.warns(UserWarning, match="different shapes"):
+            kept = Batch(events=ragged).dropnull()
+        assert [group.tolist() for group in kept.events.id] == [[1, 2], [3]]
+
+    @staticmethod
+    def test_dropnull_copies_cells_but_not_opaque_objects() -> None:
+        key, frame = object(), np.array([[11]])
+        batch = Batch(
+            tag=np.array([[key], [None], [key]], object),
+            frames=np.fromiter([(frame,), None, (frame, frame)], object),
+        )
+        with pytest.warns(UserWarning, match="different shapes"):
+            result = batch.dropnull()
+        result.frames[0][0][0] = 99
+        assert frame.item() == 11
+        assert result.tag.shape == (2, 1)
+        assert result.tag[0, 0] is key
 
 
 class TestSlicing:
