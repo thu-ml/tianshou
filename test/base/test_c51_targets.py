@@ -54,6 +54,34 @@ def _project_distribution(
     return projected
 
 
+def _make_algorithm(
+    algorithm_class: type[C51],
+    n_step: int,
+    target_update_freq: int | None,
+    v_min: float,
+    v_max: float,
+) -> tuple[C51, _CategoricalTable]:
+    model = _CategoricalTable()
+    policy = C51Policy(
+        model=model, action_space=gym.spaces.Discrete(2), num_atoms=3, v_min=v_min, v_max=v_max
+    )
+    algorithm = algorithm_class(
+        policy=policy,
+        optim=AdamOptimizerFactory(lr=0),
+        gamma=0.5,
+        n_step_return_horizon=n_step,
+        target_update_freq=target_update_freq,
+    )
+    if algorithm.model_old is not None:
+        # The target network prefers the opposite action. Double Q must still select
+        # the action using the online network, at the same n-step observation.
+        with torch.no_grad():
+            next(algorithm.model_old.parameters()).copy_(model.logits.flip(-1))
+        algorithm._iter = 1  # keep the distinct target network for this update
+
+    return algorithm, model
+
+
 @pytest.mark.parametrize("algorithm_class", [C51, RainbowDQN])
 @pytest.mark.parametrize("n_step", [1, 3])
 @pytest.mark.parametrize("target_update_freq", [None, 0, 100])
@@ -66,26 +94,9 @@ def test_categorical_nstep_target(
     ending: str,
     wrapped: bool,
 ) -> None:
-    model = _CategoricalTable()
-    policy = C51Policy(
-        model=model, action_space=gym.spaces.Discrete(2), num_atoms=3, v_min=-1, v_max=1
-    )
-    algorithm = algorithm_class(
-        policy=policy,
-        optim=AdamOptimizerFactory(lr=0),
-        gamma=0.5,
-        n_step_return_horizon=n_step,
-        target_update_freq=target_update_freq,
-    )
+    algorithm, model = _make_algorithm(algorithm_class, n_step, target_update_freq, -1, 1)
     online = model.logits.detach().softmax(-1).numpy()
     target = online[..., ::-1] if target_update_freq else online
-    if algorithm.model_old is not None:
-        # The target network prefers the opposite action. Double Q must still select
-        # the action using the online network, at the same n-step observation.
-        with torch.no_grad():
-            next(algorithm.model_old.parameters()).copy_(model.logits.flip(-1))
-        algorithm._iter = 1  # keep the distinct target network for this update
-
     states = [0, 1, 2, 3]
     next_states = [1, 2, 3, 4]
     rewards = [0.2, 0.4, -0.3, 0.1]
@@ -141,7 +152,7 @@ def test_categorical_nstep_target(
     # those targets, including when the replay ring wraps or an episode ends early.
     log_probs = np.log(online[states, actions] + 1e-8)
     expected_loss = -(np.stack(expected) * log_probs).sum(axis=1).mean()
-    with policy_within_training_step(policy):
+    with policy_within_training_step(algorithm.policy):
         stats = algorithm.update(buffer=buffer, sample_size=0)
     assert isinstance(stats, LossSequenceTrainingStats)
     assert stats.loss == pytest.approx(expected_loss, abs=1e-6)
@@ -157,23 +168,11 @@ def test_categorical_nstep_target(
 def test_categorical_target_without_legal_action(
     algorithm_class: type[C51], target_update_freq: int, terminated: bool
 ) -> None:
-    model = _CategoricalTable()
-    if terminated:
-        # A terminal observation need not define a probability distribution for any action.
-        with torch.no_grad():
-            model.logits[2].fill_(-torch.inf)
-    policy = C51Policy(
-        model=model, action_space=gym.spaces.Discrete(2), num_atoms=3, v_min=1, v_max=3
-    )
-    algorithm = algorithm_class(
-        policy=policy,
-        optim=AdamOptimizerFactory(lr=0),
-        gamma=0.5,
-        n_step_return_horizon=2,
-        target_update_freq=target_update_freq,
-    )
+    algorithm, model = _make_algorithm(algorithm_class, 2, target_update_freq, 1, 3)
     buffer = ReplayBuffer(3)
     for state, reward, mask in [(0, 1.0, [1, 1]), (1, 1.5, [0, 0]), (3, 0.5, [0, 1])]:
+        # The absorbing state has no table entry and must not be evaluated.
+        next_state = len(model.logits) if state == 1 and terminated else state + 1
         buffer.add(
             Batch(
                 obs=Batch(obs=[state], mask=[1, 1]),
@@ -181,7 +180,7 @@ def test_categorical_target_without_legal_action(
                 rew=reward,
                 terminated=state == 1 and terminated,
                 truncated=(state == 1 and not terminated) or state == 3,
-                obs_next=Batch(obs=[state + 1], mask=mask),
+                obs_next=Batch(obs=[next_state], mask=np.array(mask, dtype=object)),
             )
         )
 
@@ -191,10 +190,54 @@ def test_categorical_target_without_legal_action(
         actual = algorithm._target_dist(batch).numpy()
     # Both starts in the first episode end at the empty mask. Project just 1.75 and 1.5
     # onto [1, 2, 3]. The other time limit still bootstraps from its sole legal action.
-    expected = np.array([[0.25, 0.75, 0], [0.5, 0.5, 0], [0.65, 0.35, 0]])
+    legal = [0.35, 0.65, 0] if target_update_freq else [0.65, 0.35, 0]
+    expected = np.array([[0.25, 0.75, 0], [0.5, 0.5, 0], legal])
     np.testing.assert_allclose(actual, expected, atol=1e-7)
+    # No policy forward is needed when the whole batch ends at the empty mask.
+    with torch.no_grad():
+        np.testing.assert_allclose(
+            algorithm._target_dist(batch[:2]).numpy(), expected[:2], atol=1e-7
+        )
     log_probs = model.logits.detach().numpy()[[0, 1, 3], 0]
-    with policy_within_training_step(policy):
+    with policy_within_training_step(algorithm.policy):
         stats = algorithm.update(buffer=buffer, sample_size=0)
     assert isinstance(stats, LossSequenceTrainingStats)
     assert stats.loss == pytest.approx(-(expected * log_probs).sum(axis=1).mean(), abs=1e-6)
+
+
+def test_fully_masked_successor_does_not_affect_batch_norm() -> None:
+    class Model(torch.nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.norm = torch.nn.BatchNorm1d(1)
+
+        def forward(
+            self, obs: np.ndarray, state: Any = None, info: Any = None
+        ) -> tuple[torch.Tensor, Any]:
+            # Average cost of available moves is undefined for the terminal row.
+            cost, count = torch.as_tensor(obs, dtype=torch.float32).split(1, dim=1)
+            x = self.norm(cost / count)
+            logits = torch.cat([x, -x, torch.zeros_like(x)], dim=1)
+            return logits.softmax(-1).unsqueeze(1).expand(-1, 2, -1), state
+
+    model = Model()
+    policy = C51Policy(model=model, action_space=gym.spaces.Discrete(2), num_atoms=3)
+    algorithm = C51(policy=policy, optim=AdamOptimizerFactory(lr=0))
+    buffer = ReplayBuffer(2)
+    for terminal in (False, True):
+        buffer.add(
+            Batch(
+                obs=Batch(obs=[1, 1], mask=[1, 0]),
+                act=0,
+                rew=1.0,
+                terminated=terminal,
+                truncated=not terminal,
+                obs_next=Batch(obs=[0, 0] if terminal else [3, 1], mask=[not terminal, False]),
+            )
+        )
+    with policy_within_training_step(policy):
+        stats = algorithm.update(buffer=buffer, sample_size=0)
+    assert isinstance(stats, LossSequenceTrainingStats)
+    # Both current states have the same cost, giving a uniform distribution.
+    assert stats.loss == pytest.approx(np.log(3))
+    assert model.norm.running_mean is not None and model.norm.running_mean.isfinite().all()

@@ -17,10 +17,17 @@ from tianshou.data.types import (
     ModelOutputBatchProtocol,
     ObsBatchProtocol,
     RolloutBatchProtocol,
+    TObs,
 )
 from tianshou.utils.net.common import Net
 from tianshou.utils.net.discrete import NoisyLinear
 from tianshou.utils.torch_utils import torch_train_mode
+
+
+def _rows_with_legal_actions(obs: TObs) -> torch.Tensor | None:
+    # A masked NumPy array's mask describes features, not actions.
+    mask = None if isinstance(obs, np.ndarray | torch.Tensor) else obs.get("mask")
+    return None if mask is None else torch.as_tensor(mask != 0).any(-1)
 
 
 class C51Policy(DiscreteQLearningPolicy):
@@ -136,7 +143,7 @@ class C51(QLearningOffPolicyAlgorithm[C51Policy]):
         self.delta_z = (policy.v_max - policy.v_min) / (policy.num_atoms - 1)
 
     def _target_q(self, buffer: ReplayBuffer, indices: np.ndarray) -> torch.Tensor:
-        return self.policy.support.repeat(len(indices), 1)  # shape: [bsz, num_atoms]
+        return self.policy.support.expand(len(indices), -1)  # shape: [bsz, num_atoms]
 
     def _preprocess_batch(
         self,
@@ -149,19 +156,18 @@ class C51(QLearningOffPolicyAlgorithm[C51Policy]):
             if self.n_step > 1:
                 batch.obs_next = replay[end_indices].obs_next
             support = self._target_q(replay, end_indices)
-            mask = getattr(batch.obs_next, "mask", None)
-            if mask is not None:
-                # With no legal successor, project the accumulated reward alone.
-                has_action = torch.as_tensor(mask.any(-1), dtype=torch.bool, device=support.device)
-                support.masked_fill_(~has_action.unsqueeze(-1), 0.0)
-            return support
+            has_action = _rows_with_legal_actions(batch.obs_next)
+            if has_action is None:
+                return support
+            # With no legal successor, project the accumulated reward alone.
+            return support.masked_fill(~has_action.to(support.device).unsqueeze(-1), 0.0)
 
         return self.compute_nstep_return(
             batch, buffer, indices, target_q, gamma=self.gamma, n_step=self.n_step
         )
 
-    def _target_dist(self, batch: RolloutBatchProtocol) -> torch.Tensor:
-        obs_next_batch = Batch(obs=batch.obs_next, info=[None] * len(batch))
+    def _next_action_dist(self, obs_next: TObs) -> torch.Tensor:
+        obs_next_batch = Batch(obs=obs_next, info=[None] * len(obs_next))
         if self.use_target_network:
             act = self.policy(obs_next_batch).act
             next_dist = self.policy(obs_next_batch, model=self.model_old).logits
@@ -169,7 +175,9 @@ class C51(QLearningOffPolicyAlgorithm[C51Policy]):
             next_batch = self.policy(obs_next_batch)
             act = next_batch.act
             next_dist = next_batch.logits
-        next_dist = next_dist[np.arange(len(act)), act, :]
+        return next_dist[np.arange(len(act)), act, :]
+
+    def _target_dist(self, batch: RolloutBatchProtocol) -> torch.Tensor:
         target_support = batch.returns.clamp(self.policy.v_min, self.policy.v_max)
         # An amazing trick for calculating the projection gracefully.
         # ref: https://github.com/ShangtongZhang/DeepRL
@@ -178,13 +186,23 @@ class C51(QLearningOffPolicyAlgorithm[C51Policy]):
             - (target_support.unsqueeze(1) - self.policy.support.view(1, -1, 1)).abs()
             / self.delta_z
         ).clamp(0, 1)
-        target_dist = (projection * next_dist.unsqueeze(1)).sum(-1)
-        mask = getattr(batch.obs_next, "mask", None)
-        if mask is not None:
-            # Without a legal action all atoms project to the same reward. Use its
-            # unit mass, not the potentially undefined distribution of action 0.
-            has_action = torch.as_tensor(mask.any(-1), dtype=torch.bool, device=next_dist.device)
-            target_dist = torch.where(has_action.unsqueeze(-1), target_dist, projection[:, :, 0])
+        has_action = _rows_with_legal_actions(batch.obs_next)
+        if has_action is None or has_action.all():
+            next_dist = self._next_action_dist(batch.obs_next)
+            return (projection * next_dist.unsqueeze(1)).sum(-1)
+
+        # All atoms of a fully masked row project to the same reward. Do not forward
+        # these observations: undefined features can contaminate other rows via BatchNorm.
+        rows: list[int] = has_action.nonzero().flatten().tolist()
+        if not rows:
+            return projection[:, :, 0]
+
+        # Training-mode BatchNorm needs more than one example.
+        inputs = rows * 2 if len(rows) == 1 else rows
+        next_dist = self._next_action_dist(batch.obs_next[inputs])[: len(rows)]
+        projected = (projection[rows] * next_dist.unsqueeze(1)).sum(-1)
+        target_dist = projection[:, :, 0].to(projected, copy=True)
+        target_dist[rows] = projected
         return target_dist
 
     def _update_with_batch(
