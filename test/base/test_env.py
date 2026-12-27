@@ -240,9 +240,19 @@ def test_vecenv(size: int = 10, num: int = 8, sleep: float = 0.001) -> None:
         v.close()
 
 
-def test_attr_unwrapped() -> None:
+class DelegatingWrapper(gym.Wrapper):
+    @property
+    def get_wrapper_attr(self) -> Callable[[str], Any]:
+        env: Any = self.env
+        return env.get_wrapper_attr
+
+
+@pytest.mark.parametrize("delegate", [False, True])
+def test_attr_unwrapped(delegate: bool) -> None:
     env = gym.wrappers.TimeAwareObservation(gym.make("CartPole-v1"))
-    with closing(DummyVectorEnv([lambda: env])) as training_envs:
+    outer = DelegatingWrapper(env) if delegate else env
+    with closing(DummyVectorEnv([lambda: outer])) as training_envs:
+        assert training_envs.action_space == [env.action_space]
         assert training_envs.observation_space == [env.observation_space]
         training_envs.reset(seed=0)
         training_envs.step(np.array([0]))
@@ -252,18 +262,6 @@ def test_attr_unwrapped() -> None:
             training_envs.set_env_attr(key, 7)
             assert getattr(env.unwrapped, key) == 7
             assert training_envs.get_env_attr(key) == [expected]
-
-
-def test_attr_delegated_lookup() -> None:
-    class DelegatingWrapper(gym.Wrapper):
-        @property
-        def get_wrapper_attr(self) -> Callable[[str], Any]:
-            env: Any = self.env
-            return env.get_wrapper_attr
-
-    env = DelegatingWrapper(gym.make("CartPole-v1"))
-    with closing(DummyVectorEnv([lambda: env])) as training_envs:
-        assert training_envs.action_space == [env.action_space]
 
 
 def test_env_obs_dtype() -> None:
