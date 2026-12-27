@@ -405,7 +405,8 @@ class TestMultiAgentActionMapping:
             assert [np.ma.filled(act).tolist() for act in mapped] == [[0.5, 0], [0, 6.5]]
             assert all(act.hardmask for act in mapped)
 
-    def test_agents_keep_their_own_fill_value(self) -> None:
+    @pytest.mark.parametrize(("fill_a", "fill_b"), [(1_000_000, 1_000_001), (0.0, -0.0)])
+    def test_agents_keep_their_own_fill_value(self, fill_a: float, fill_b: float) -> None:
         space = gym.spaces.Box(0, 2_000_000, (2,))
 
         def create_agent(fill_value: float) -> Policy:
@@ -413,11 +414,14 @@ class TestMultiAgentActionMapping:
                 space, lambda act: np.ma.array(act, mask=[[False, True]], fill_value=fill_value)
             )
 
-        manager = MultiAgentPolicy({"A": create_agent(1_000_000), "B": create_agent(1_000_001)})
+        manager = MultiAgentPolicy({"A": create_agent(fill_a), "B": create_agent(fill_b)})
         act = np.zeros((2, 2), space.dtype)
         with np.printoptions(legacy="1.13"):  # prints both fill values as 1000000.0
             mapped = manager._map_collected_actions(act, self.obs, inverse=False)
-        assert [np.ma.filled(act).tolist() for act in mapped] == [[0, 1_000_001], [0, 1_000_000]]
+        # `==` ignores the sign of zeros
+        np.testing.assert_equal(
+            [np.ma.filled(act).tolist() for act in mapped], [[0, fill_b], [0, fill_a]]
+        )
 
     @pytest.mark.parametrize(("dtype", "fill_value"), [(np.float16, None), (np.longdouble, 1e20)])
     def test_default_fill_value(self, dtype: type[np.floating], fill_value: float | None) -> None:

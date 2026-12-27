@@ -87,7 +87,7 @@ def _common_dtype(arrays: list[np.ndarray]) -> np.dtype:
 
 
 def _fill_value_key(fill_value: Any) -> Any:
-    """A key that is equal for equal fill values, also if their types differ."""
+    """Group floating fills by value, treating NaNs as equal and signed zeros as distinct."""
     value = np.asarray(fill_value)
     if value.dtype.kind == "f":
         return None if np.isnan(value) else (value[()], bool(np.signbit(value)))
