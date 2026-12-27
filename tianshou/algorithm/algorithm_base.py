@@ -337,15 +337,15 @@ class Policy(nn.Module, ABC):
         :return: action as int (for discrete env's) or array (for continuous ones).
         """
         obs = np.array(obs)  # convert array-like to array (e.g. LazyFrames)
-        obs = obs[None, :]  # add batch dimension
+        obs = obs[None]  # add batch dimension
         obs_batch = cast(ObsBatchProtocol, Batch(obs=obs, info=info))
-        act = self.forward(obs_batch, state=state).act.squeeze()
+        act = self.forward(obs_batch, state=state).act[0]  # remove batch dimension only
         if isinstance(act, torch.Tensor):
             act = act.detach().cpu().numpy()
         act = self.map_action(act)
         if isinstance(self.action_space, Discrete):
             # could be an array of shape (), easier to just convert to int
-            act = int(act)  # type: ignore
+            act = int(act.item())  # type: ignore
         return act
 
     @staticmethod

@@ -12,6 +12,8 @@ from tianshou.algorithm.algorithm_base import (
     RandomActionPolicy,
     episode_mc_return_to_go,
 )
+from tianshou.algorithm.modelbased.psrl import PSRLPolicy
+from tianshou.algorithm.modelfree.bdqn import BDQNPolicy
 from tianshou.algorithm.modelfree.c51 import C51Policy
 from tianshou.algorithm.modelfree.reinforce import ProbabilisticActorPolicy
 from tianshou.algorithm.modelfree.sac import SACPolicy
@@ -20,7 +22,7 @@ from tianshou.algorithm.optim import AdamOptimizerFactory
 from tianshou.data import Batch, Collector, CollectStats, VectorReplayBuffer
 from tianshou.env import DummyVectorEnv
 from tianshou.exploration import GaussianNoise
-from tianshou.utils.net.common import Net
+from tianshou.utils.net.common import BranchingNet, Net
 from tianshou.utils.net.continuous import ContinuousActorProbabilistic, ContinuousCritic
 from tianshou.utils.net.discrete import DiscreteActor, NoisyLinear
 from tianshou.utils.torch_utils import policy_within_training_step
@@ -154,6 +156,46 @@ class TestPolicyBasics:
         action_batch = policy(Batch(obs=np.zeros((10, 2))))
         assert action_batch.act.shape == (10, 3)
         assert len(set(map(_to_hashable, action_batch.act))) > 1
+
+
+@pytest.mark.parametrize("action_scaling", [True, False])
+def test_compute_action_keeps_box_shape(action_scaling: bool) -> None:
+    env = gym.make("Pendulum-v1")
+    assert isinstance(env.action_space, gym.spaces.Box)
+    actor = ContinuousActorProbabilistic(
+        preprocess_net=Net(state_shape=3), action_shape=1, unbounded=True
+    )
+    policy = ProbabilisticActorPolicy(
+        actor=actor,
+        dist_fn=lambda loc_scale: Independent(Normal(*loc_scale), 1),
+        action_space=env.action_space,
+        action_scaling=action_scaling,
+    )
+    obs, _ = env.reset(seed=0)
+    action = policy.compute_action(obs)
+    assert isinstance(action, np.ndarray)
+    assert action.shape == (1,)
+    env.step(action)
+
+
+def test_compute_action_keeps_single_branch() -> None:
+    action_space = gym.spaces.MultiDiscrete([3])
+    policy = BDQNPolicy(
+        model=BranchingNet(state_shape=2, action_per_branch=3), action_space=action_space
+    )
+    assert action_space.contains(policy.compute_action(np.zeros(2)))
+
+
+def test_compute_action_with_discrete_observation() -> None:
+    n_state, n_action = 4, 2
+    policy = PSRLPolicy(
+        trans_count_prior=np.ones((n_state, n_action, n_state)),
+        rew_mean_prior=np.tile([0.0, 1.0], (n_state, 1)),
+        rew_std_prior=np.zeros((n_state, n_action)),
+        action_space=gym.spaces.Discrete(n_action),
+    )
+    # A Discrete observation space yields scalar observations. Action 1 has the higher reward.
+    assert policy.compute_action(np.int64(3)) == 1
 
 
 @pytest.mark.parametrize("action_scaling", [True, False])
