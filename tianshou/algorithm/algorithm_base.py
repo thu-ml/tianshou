@@ -340,7 +340,7 @@ class Policy(nn.Module, ABC):
                 scale = np.subtract(high, low, dtype=dtype)
                 scale = np.where(scale == 0, np.ones_like(scale), scale)
                 # Divide before doubling, which could overflow
-                act = (act.astype(dtype) - low) / scale * 2.0 - 1.0
+                act = (np.asanyarray(act, dtype) - low) / scale * 2.0 - 1.0
             if self.action_bound_method == "tanh":
                 # The bounds have an infinite inverse, so use the closest value inside them.
                 act = np.nextafter(act, np.where(np.abs(act) == 1.0, 0.0, act))

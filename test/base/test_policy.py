@@ -293,8 +293,10 @@ def test_map_action_masks_overflow_of_masked_array() -> None:
     space = gym.spaces.Box(-high, high, dtype=np.float64)
     policy = SACPolicy(actor=torch.nn.Identity(), action_space=space)
     act = policy.map_action(np.ma.array([[0.0, 1.0]]))
-    np.testing.assert_array_equal(np.ma.filled(act, 0), [[0, 1]])
-    assert space.contains(np.asarray(act)[0])  # also without the mask
+    for result in (act, policy.map_action_inverse(act)):
+        np.testing.assert_array_equal(np.ma.getmaskarray(result), [[True, False]])
+        # Also valid for an environment that ignores the mask
+        np.testing.assert_array_equal(np.asarray(result), [[space.low[0], 1.0]], strict=True)
 
 
 def test_map_action_inverse_preserves_numpy_mask() -> None:
@@ -404,16 +406,28 @@ class TestMultiAgentActionMapping:
             assert all(act.hardmask for act in mapped)
 
     def test_agents_keep_their_own_fill_value(self) -> None:
-        space = gym.spaces.Box(-1, 1, (2,))
+        space = gym.spaces.Box(0, 2_000_000, (2,))
 
         def create_agent(fill_value: float) -> Policy:
             return _MappingPolicy(
                 space, lambda act: np.ma.array(act, mask=[[False, True]], fill_value=fill_value)
             )
 
-        manager = MultiAgentPolicy({"A": create_agent(0.25), "B": create_agent(0.75)})
-        mapped = manager._map_collected_actions(np.zeros((2, 2)), self.obs, inverse=False)
-        assert [np.ma.filled(act).tolist() for act in mapped] == [[0, 0.75], [0, 0.25]]
+        manager = MultiAgentPolicy({"A": create_agent(1_000_000), "B": create_agent(1_000_001)})
+        act = np.zeros((2, 2), space.dtype)
+        with np.printoptions(legacy="1.13"):  # prints both fill values as 1000000.0
+            mapped = manager._map_collected_actions(act, self.obs, inverse=False)
+        assert [np.ma.filled(act).tolist() for act in mapped] == [[0, 1_000_001], [0, 1_000_000]]
+
+    def test_default_fill_value_does_not_overflow(self) -> None:
+        """The default fill value 1e20 is too large for float16."""
+        agent = _MappingPolicy(gym.spaces.Box(0, 1, (1,), np.float16), np.ma.asarray)
+        act = np.ones((2, 1), np.float16)
+        with np.errstate(over="raise"):
+            mapped = MultiAgentPolicy({"A": agent, "B": agent})._map_collected_actions(
+                act, self.obs, inverse=False
+            )
+        np.testing.assert_array_equal(np.asarray(mapped), act, strict=True)
 
     def test_random_agent_preserves_numpy_mask(self) -> None:
         agent = RandomActionPolicy(gym.spaces.Box(2, 4, (1,)))

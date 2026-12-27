@@ -83,6 +83,8 @@
   To reproduce an older run, set `action_scaling=False` and `action_bound_method=None`
   on each agent where supported. If the mapping changes the actions your environment
   receives, use a fresh replay buffer so each stored action has a consistent meaning.
+  Rows of an `np.matrix` are now 1-D arrays. If a custom multi-agent policy returns a `(batch, n)`
+  matrix for a `Box` with shape `(1, n)`, return an array with shape `(batch, 1, n)` instead.
 * `RandomActionPolicy` no longer clips its `Box` samples to `[-1, 1]`, and the environment gets
   its own copy of each action in the dtype of the action space.
 * `MultiAgentPolicy.forward` can now combine `float32` and `float64` tensor actions in one call.

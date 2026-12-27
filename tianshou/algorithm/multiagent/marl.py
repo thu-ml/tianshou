@@ -152,7 +152,8 @@ class MultiAgentPolicy(Policy):
         if sum(map(len, indices)) != len(act):
             raise ValueError(f"No policy for some of the agents {np.unique(obs.agent_id)}")
         masked = [a for a in mapped if isinstance(a, np.ma.MaskedArray)]
-        mask_settings = {(str(a.fill_value), a.hardmask) for a in masked}
+        # The `repr` of Python scalars is exact, while NumPy's depends on the print options
+        mask_settings = {(repr(np.asarray(a.fill_value).tolist()), a.hardmask) for a in masked}
         if not inverse and (len({a.dtype for a in mapped}) > 1 or len(mask_settings) > 1):
             # A common dtype may not fit the action space of every agent, so keep the rows as they are
             mapped = [np.fromiter(agent_act, object) for agent_act in mapped]
@@ -161,7 +162,10 @@ class MultiAgentPolicy(Policy):
         for agent_index, agent_act in zip(indices, mapped, strict=True):
             result[agent_index] = agent_act
         if not inverse and isinstance(result, np.ma.MaskedArray):
-            result.fill_value = masked[0].fill_value
+            fill_value = masked[0].fill_value
+            # Setting the default again would cast it, which overflows for float16
+            if not np.array_equal(fill_value, np.ma.default_fill_value(result)):
+                result.fill_value = fill_value
             if masked[0].hardmask:
                 result.harden_mask()
         return result
