@@ -16,7 +16,6 @@ from tianshou.algorithm.algorithm_base import (
     OnPolicyWrapperAlgorithm,
     TrainingStats,
 )
-from tianshou.algorithm.modelfree.a2c import A2CTrainingStats
 from tianshou.algorithm.modelfree.dqn import DiscreteQLearningPolicy
 from tianshou.algorithm.modelfree.reinforce import ProbabilisticActorPolicy
 from tianshou.algorithm.multiagent.marl import (
@@ -103,9 +102,9 @@ def test_ppo_value_clipping_across_repeats(value_clip: bool, recompute_advantage
     # but the clipped prediction still uses the initial value of 0 as its reference.
     second_return = 2.5 if recompute_advantage else 2.0
     second_loss = (second_return - (0.2 if value_clip else 1.0)) ** 2
-    assert isinstance(stats, A2CTrainingStats)
-    assert stats.actor_loss.max == pytest.approx(-1.5 if recompute_advantage else -2.0)
-    assert stats.vf_loss.mean == pytest.approx((4.0 + second_loss) / 2)
+    losses = stats.get_loss_stats_dict()
+    assert losses["actor_loss"] == pytest.approx(-1.75 if recompute_advantage else -2.0)
+    assert losses["vf_loss"] == pytest.approx((4.0 + second_loss) / 2)
 
     # A saturated clip stops the gradient from the second critic loss.
     final_value = 1.0 if value_clip else 1.0 + 0.5 * (second_return - 1.0)

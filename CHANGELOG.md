@@ -2,10 +2,8 @@
 
 ## Algorithms and training
 
-* `PPO` and `GAIL` now use the initial critic predictions as the reference for
-  the clipped value loss even when `recompute_advantage=True`. Previously, each repeat
-  reset the reference to the latest predictions, making clipping ineffective for a
-  deterministic critic with one minibatch per repeat.
+* `PPO` and `GAIL` used to reset the value-clipping reference when recomputing
+  advantages. It now stays fixed at the critic predictions from the start of each update.
 * `C51Policy`, and thus `RainbowDQN`, now uses the noise of `NoisyLinear` layers when collecting
   training data. The collector computes actions in eval mode, in which these layers only use their
   mean weights, so noisy networks never explored: with `eps_training=0`, training data was collected
