@@ -179,7 +179,7 @@
 * `Batch.dropnull()` and `ReplayBuffer.dropnull()` now preserve the shapes of stored fields.
   With `ignore_obs_next=True`, deleting an intermediate row can still change the inferred next
   observation. Rows of different shapes are kept as the cells of an object array, with the usual
-  `Batch.stack` warning. Integers too large for `int64` stay exact instead of being rounded to floats.
+  `Batch.stack` warning. Integer-only columns now keep large IDs exact across signed and unsigned rows.
 
 ## Documentation
 

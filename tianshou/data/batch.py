@@ -1300,9 +1300,16 @@ class Batch(BatchProtocol):
         return is_any_true(is_any_null_batch)
 
     def dropnull(self) -> Self:
-        # torch.stack promotes to the smallest common float dtype and rejects different shapes,
-        # so tensors are converted before stacking.
-        return Batch.stack([_tensors_to_numpy(row, self) for row in self if not row.hasnull()])
+        rows = [_copy_row(row, self) for row in self if not row.hasnull()]
+        # Batch.stack would pad keys that are missing in some rows, i.e. add new null values.
+        structures = [_key_structure(row) for row in rows]
+        for structure in structures:
+            if structure != structures[0]:
+                raise ValueError(
+                    "Batch.dropnull only supports rows with the same structure "
+                    f"but got {structures[0]} and {structure}.",
+                )
+        return Batch.stack(rows)
 
     def replace_empty_batches_by_none(self) -> None:
         """Goes through the batch-tree" recursively and replaces empty batches by None.
@@ -1340,24 +1347,48 @@ def _key_structure(batch: Batch) -> dict[str, Any]:
     }
 
 
-def _tensors_to_numpy(row: TBatch, source: Batch) -> TBatch:
-    """Return a row of `source` with tensors as arrays and all other values, e.g. Python scalars, as they are.
+def _copy_row(row: TBatch, source: Batch | np.ndarray) -> TBatch:
+    """Prepare a row of `source` for stacking, so that the result does not share memory with it.
 
-    Containers from object columns are copied, since stacking can keep them as cells of the result.
+    Tensors are converted to arrays, since torch.stack promotes to the smallest common float
+    dtype and rejects different shapes. Records in object columns, i.e. dicts and sequences of
+    dicts or batches, become batches and keep their tensors. Other values, e.g. Python scalars,
+    stay as they are.
     """
     result = Batch()
     for key, val in row.items():
-        column = source.__dict__[key]
-        if isinstance(val, Batch):
-            val = _tensors_to_numpy(val, column if isinstance(column, Batch) else val)
+        column = source.__dict__[key] if isinstance(source, Batch) else source
+        if isinstance(val, dict):
+            val = Batch([val])[0] if val else Batch()
+        elif _is_batch_set(val):
+            val = Batch(val)
+        elif isinstance(val, Batch):
+            val = _copy_row(val, column)
+        elif isinstance(column, np.ndarray) and column.dtype == object and column.ndim == 1:
+            # stacking can keep these cells, while it copies the rows of all other columns
+            val = _copy_cell(val)
         elif isinstance(val, torch.Tensor):
             val = val.detach().cpu().numpy()
-        is_cell = isinstance(column, np.ndarray) and column.dtype == object
-        if is_cell and isinstance(val, np.ndarray | list | Batch):
-            val = deepcopy(val)
         # assigning by key would convert scalars to arrays
         result.__dict__[key] = val
     return result  # type: ignore
+
+
+def _copy_cell(value: Any) -> Any:
+    """Copy arrays, sequences and their elements, and keep all other objects by reference."""
+    if isinstance(value, torch.Tensor):
+        value = value.detach().cpu().numpy()
+    if isinstance(value, np.ndarray):
+        return value.copy()
+    if isinstance(value, list):
+        return [_copy_cell(element) for element in value]
+    if isinstance(value, tuple):
+        return tuple(_copy_cell(element) for element in value)
+    if isinstance(value, Collection) and not isinstance(value, Batch | dict | str | bytes):
+        # other array-likes, e.g. a bytearray
+        array = np.asanyarray(value)
+        return array.copy() if array.ndim else value
+    return value
 
 
 def _apply_batch_values_func_recursively(

@@ -1013,6 +1013,25 @@ class TestAssignment:
         assert result.info.id.dtype == object
         assert isinstance(result.info.id[0], int)
 
+    @staticmethod
+    def test_dropnull_records() -> None:
+        records = np.fromiter([[{"id": 11}], None, [{"id": 13}]], object)
+        assert Batch(info=records).dropnull().info.id.tolist() == [[11], [13]]
+
+    @staticmethod
+    def test_dropnull_copies_cells_but_not_opaque_objects() -> None:
+        key, frame = object(), np.array([[11]])
+        batch = Batch(
+            tag=np.array([[key], [None], [key]], object),
+            frames=np.fromiter([(frame,), None, (frame, frame)], object),
+        )
+        with pytest.warns(UserWarning, match="different shapes"):
+            result = batch.dropnull()
+        result.frames[0][0][0] = 99
+        assert frame.item() == 11
+        assert result.tag.shape == (2, 1)
+        assert result.tag[0, 0] is key
+
 
 class TestSlicing:
     # TODO: parametrize with other dists
