@@ -33,12 +33,19 @@ def _rows_with_legal_actions(obs: TObs) -> torch.Tensor | None:
 
 def _needs_single_device(layer: torch.nn.DataParallel, batch_size: int) -> bool:
     devices = len(layer.device_ids)
-    if devices < 2 or layer.dim != 0:
+    if devices < 2:
         return False
-    # DataParallel uses ceil-sized chunks. The last replica can get zero or one
-    # row even when there are at least two examples per device on average.
+    # The model may have moved the batch axis before DataParallel. Regardless
+    # of that axis, ceil-sized chunks can leave the last replica zero or one row.
     chunk = (batch_size + devices - 1) // devices
     return batch_size - (devices - 1) * chunk <= 1
+
+
+def _gather_single_output(module: torch.nn.Module, _args: tuple[Any, ...], output: Any) -> Any:
+    # DataParallel skips gather on a single device. Preserve its output placement
+    # for downstream layers, including when the module returns nested tensors.
+    assert isinstance(module, torch.nn.DataParallel)
+    return module.gather([output], module.output_device)
 
 
 class C51Policy(DiscreteQLearningPolicy):
@@ -206,6 +213,10 @@ class C51(QLearningOffPolicyAlgorithm[C51Policy]):
                     ):
                         stack.callback(setattr, layer, "device_ids", layer.device_ids)
                         layer.device_ids = layer.device_ids[:1]
+                        if layer.output_device != layer.device_ids[0]:
+                            stack.enter_context(
+                                layer.register_forward_hook(_gather_single_output, prepend=True)
+                            )
                     if (
                         len(rows) == 1
                         and not isinstance(model, EvalModeModuleWrapper)

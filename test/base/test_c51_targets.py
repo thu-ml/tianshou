@@ -205,32 +205,49 @@ def test_categorical_target_without_legal_action(
     assert stats.loss == pytest.approx(-(expected * log_probs).sum(axis=1).mean(), abs=1e-6)
 
 
+class _CostModel(torch.nn.Module):
+    def __init__(self, norm: torch.nn.Module) -> None:
+        super().__init__()
+        self.norm = norm
+
+    def forward(
+        self, obs: np.ndarray, state: Any = None, info: Any = None
+    ) -> tuple[torch.Tensor, Any]:
+        # Average cost of available moves is undefined for the terminal rows.
+        cost, count = torch.as_tensor(obs, dtype=torch.float32).split(1, dim=1)
+        x = self.norm(cost / count)
+        logits = torch.cat([x, -x, torch.zeros_like(x)], dim=1)
+        return logits.softmax(-1).unsqueeze(1).expand(-1, 2, -1), state
+
+
+def _cost_buffer(size: int, legal: int) -> ReplayBuffer:
+    buffer = ReplayBuffer(size)
+    for i in range(size):
+        terminal = i >= legal
+        buffer.add(
+            Batch(
+                obs=Batch(obs=[1, 1], mask=[1, 0]),
+                act=0,
+                rew=1.0 if terminal else 0.0,
+                terminated=terminal,
+                truncated=not terminal,
+                obs_next=Batch(obs=[0, 0] if terminal else [3 + i, 1], mask=[not terminal, False]),
+            )
+        )
+    return buffer
+
+
 @pytest.mark.parametrize("algorithm_class", [C51, RainbowDQN])
 @pytest.mark.parametrize("target_update_freq, drop_gain", [(0, False), (100, False), (0, True)])
 @pytest.mark.parametrize("track_running_stats", [True, False])
 def test_fully_masked_successor_does_not_affect_batch_norm(
     algorithm_class: type[C51], target_update_freq: int, drop_gain: bool, track_running_stats: bool
 ) -> None:
-    class Model(torch.nn.Module):
-        def __init__(self) -> None:
-            super().__init__()
-            self.norm = torch.nn.BatchNorm1d(1, track_running_stats=track_running_stats)
-
-        def forward(
-            self, obs: np.ndarray, state: Any = None, info: Any = None
-        ) -> tuple[torch.Tensor, Any]:
-            # Average cost of available moves is undefined for the terminal row.
-            cost, count = torch.as_tensor(obs, dtype=torch.float32).split(1, dim=1)
-            x = self.norm(cost / count)
-            logits = torch.cat([x, -x, torch.zeros_like(x)], dim=1)
-            return logits.softmax(-1).unsqueeze(1).expand(-1, 2, -1), state
-
-    model = Model()
+    norm = torch.nn.BatchNorm1d(1, track_running_stats=track_running_stats)
+    model = _CostModel(norm)
     if drop_gain:
         # Only BatchNorm should use its running statistics, not switch its children to eval.
-        torch.nn.utils.parametrize.register_parametrization(
-            model.norm, "weight", torch.nn.Dropout(p=1.0)
-        )
+        torch.nn.utils.parametrize.register_parametrization(norm, "weight", torch.nn.Dropout(p=1.0))
     policy = C51Policy(
         model=model, action_space=gym.spaces.Discrete(2), num_atoms=3, v_min=-1, v_max=1
     )
@@ -240,18 +257,7 @@ def test_fully_masked_successor_does_not_affect_batch_norm(
         gamma=1.0,
         target_update_freq=target_update_freq,
     )
-    buffer = ReplayBuffer(2)
-    for terminal in (False, True):
-        buffer.add(
-            Batch(
-                obs=Batch(obs=[1, 1], mask=[1, 0]),
-                act=0,
-                rew=1.0 if terminal else 0.0,
-                terminated=terminal,
-                truncated=not terminal,
-                obs_next=Batch(obs=[0, 0] if terminal else [3, 1], mask=[not terminal, False]),
-            )
-        )
+    buffer = _cost_buffer(2, 1)
     # Zero reward and unit discount leave the legal row's distribution unchanged.
     # Duplicating it in training mode would normalize every cost to zero.
     algorithm.train()
@@ -260,7 +266,7 @@ def test_fully_masked_successor_does_not_affect_batch_norm(
     batch, indices = buffer.sample(0)
     with torch.no_grad():
         target = algorithm._target_dist(algorithm._preprocess_batch(batch, buffer, indices))
-    x = 3 / (1 + model.norm.eps) ** 0.5 if track_running_stats and not drop_gain else 0.0
+    x = 3 / (1 + norm.eps) ** 0.5 if track_running_stats and not drop_gain else 0.0
     torch.testing.assert_close(target[0], torch.tensor([x, -x, 0.0]).softmax(-1))
     torch.testing.assert_close(target[1], torch.tensor([0.0, 0.0, 1.0]))
     assert [m.training for m in algorithm.modules()] == modes
@@ -271,56 +277,57 @@ def test_fully_masked_successor_does_not_affect_batch_norm(
     # Both current states have the same cost, giving a uniform distribution.
     assert stats.loss == pytest.approx(np.log(3))
     if track_running_stats:
-        assert model.norm.num_batches_tracked == 1
-        assert model.norm.running_mean is not None and model.norm.running_mean.isfinite().all()
+        assert norm.num_batches_tracked == 1
+        assert norm.running_mean is not None and norm.running_mean.isfinite().all()
 
 
 @pytest.mark.parametrize("track_running_stats", [True, False])
-@pytest.mark.parametrize("legal", [1, 2, 3])
-def test_filtered_target_avoids_singleton_replicas(legal: int, track_running_stats: bool) -> None:
-    class ShardedModel(torch.nn.DataParallel):
+@pytest.mark.parametrize("legal", [1, 2, 3, 4])
+@pytest.mark.parametrize("dim, output_device", [(0, 0), (-2, 0), (0, 1)])
+def test_filtered_target_avoids_singleton_replicas(
+    legal: int, track_running_stats: bool, dim: int, output_device: int
+) -> None:
+    class ShardedNorm(torch.nn.DataParallel):
         def __init__(self) -> None:
-            # Simulate the batch split on CPU, including on hosts that have CUDA.
+            # Emulate DataParallel splitting and gathering on CPU.
             torch.nn.Module.__init__(self)
             self.device_ids = [0, 1]
-            self.dim = 0
+            self.output_device = output_device
+            self.dim = dim
             self.module = torch.nn.BatchNorm1d(1, track_running_stats=track_running_stats)
             self.splits: list[list[int]] = []
+            self.gathers: list[int] = []
 
-        def forward(
-            self, obs: np.ndarray, state: Any = None, info: Any = None
-        ) -> tuple[torch.Tensor, Any]:
-            chunks = torch.as_tensor(obs, dtype=torch.float32).chunk(len(self.device_ids))
+        def forward(self, x: torch.Tensor) -> torch.Tensor:
+            chunks = x.chunk(len(self.device_ids), dim=self.dim)
             self.splits.append([len(chunk) for chunk in chunks])
-            x = torch.cat([self.module(chunk) for chunk in chunks])
-            logits = torch.cat([x, -x, torch.zeros_like(x)], dim=1)
-            return logits.softmax(-1).unsqueeze(1).expand(-1, 2, -1), state
+            if len(self.device_ids) == 1:
+                return self.module(chunks[0])
+            return self.gather([self.module(chunk) for chunk in chunks], self.output_device)
 
-    model = ShardedModel()
-    policy = C51Policy(model=model, action_space=gym.spaces.Discrete(2), num_atoms=3)
+        def gather(self, outputs: Any, output_device: Any) -> torch.Tensor:
+            self.gathers.append(output_device)
+            return torch.cat(outputs, dim=self.dim)
+
+    norm = ShardedNorm()
+    policy = C51Policy(model=_CostModel(norm), action_space=gym.spaces.Discrete(2), num_atoms=3)
     algorithm = RainbowDQN(policy=policy, optim=AdamOptimizerFactory(lr=0), target_update_freq=100)
     algorithm.train()
-    buffer = ReplayBuffer(4)
-    for i in range(4):
-        buffer.add(
-            Batch(
-                obs=Batch(obs=[1.0], mask=[1, 0]),
-                act=0,
-                rew=0.0,
-                terminated=i >= legal,
-                truncated=i < legal,
-                obs_next=Batch(obs=[float(i) if i < legal else np.nan], mask=[i < legal, False]),
-            )
-        )
     with policy_within_training_step(policy):
-        stats = algorithm.update(buffer=buffer, sample_size=0)
+        stats = algorithm.update(buffer=_cost_buffer(6, legal), sample_size=0)
     assert isinstance(stats, LossSequenceTrainingStats)
     assert stats.loss == pytest.approx(np.log(3))
-    # Both target forwards stay on the primary device; current states still split 2+2.
-    assert model.splits == [[max(2, legal)], [2, 2]]
-    assert isinstance(algorithm.model_old, ShardedModel)
-    assert algorithm.model_old.splits == [[max(2, legal)]]
-    assert algorithm.model_old.device_ids == model.device_ids == [0, 1]
+    # Four legal successors can still split 2+2. Current states always split 3+3.
+    target_split = [2, 2] if legal == 4 else [max(2, legal)]
+    target_gathers = [output_device] if legal == 4 or output_device == 1 else []
+    assert norm.splits == [target_split, [3, 3]]
+    assert norm.gathers == target_gathers + [output_device]
+    assert isinstance(algorithm.model_old, _CostModel)
+    old_norm = algorithm.model_old.norm
+    assert isinstance(old_norm, ShardedNorm)
+    assert old_norm.splits == [target_split]
+    assert old_norm.gathers == target_gathers
+    assert old_norm.device_ids == norm.device_ids == [0, 1]
 
 
 def test_categorical_target_ignores_box_feature_mask() -> None:
