@@ -61,15 +61,11 @@ class PPO(A2C):
             to 1.0 provide less protection against pessimistic updates.
             Set to None to disable dual clipping.
             See Eq. 5 of Ye et al. (AAAI 2020), https://arxiv.org/abs/1912.09729.
-        :param value_clip: flag indicating whether to enable clipping for value function updates.
-            When enabled, restricts how much the value function estimate can change from its
-            previous prediction, using the same clipping range as the policy updates (eps_clip).
-            This stabilizes training by preventing large fluctuations in value estimates,
-            particularly useful in environments with high reward variance.
-            The clipped value loss uses a pessimistic approach, taking the maximum of the
-            original and clipped value errors:
-            max((returns - value)², (returns - v_clipped)²)
-            Setting to True often improves training stability but may slow convergence.
+        :param value_clip: whether to use the larger of the unclipped and clipped value errors:
+            max((returns - value)², (returns - v_clipped)²).
+            For each transition, compute ``v_clipped`` by clamping the current prediction to
+            within ``eps_clip`` of the prediction before the first optimizer step. This reference
+            stays fixed across minibatches and repeats, even when advantages are recomputed.
             Implementation follows the approach mentioned in arXiv:1811.02553v3 Sec. 4.1.
         :param advantage_normalization: whether to do per mini-batch advantage
             normalization. A single advantage is left unchanged because its sample
@@ -172,12 +168,16 @@ class PPO(A2C):
         losses, clip_losses, vf_losses, ent_losses = [], [], [], []
         gradient_steps = 0
         split_batch_size = batch_size or -1
+        clip_reference = batch.v_s if self.value_clip else None
         for step in range(repeat):
             if self.recompute_adv and step > 0:
                 batch = cast(
                     LogpOldProtocol,
                     self._add_returns_and_advantages(batch, self._buffer, self._indices),
                 )
+                # GAE uses the current critic, but clipping compares against the original values.
+                if clip_reference is not None:
+                    batch.v_s = clip_reference
             for minibatch in batch.split(split_batch_size, merge_last=True):
                 gradient_steps += 1
                 # calculate loss for actor

@@ -2,6 +2,8 @@
 
 ## Algorithms and training
 
+* `PPO` and `GAIL` used to reset the value-clipping reference when recomputing
+  advantages. It now stays fixed at the critic predictions from the start of each update.
 * `C51Policy`, and thus `RainbowDQN`, now uses the noise of `NoisyLinear` layers when collecting
   training data. The collector computes actions in eval mode, in which these layers only use their
   mean weights, so noisy networks never explored: with `eps_training=0`, training data was collected
