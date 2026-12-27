@@ -88,22 +88,36 @@ def test_info_stats_separate_collection_and_test_time() -> None:
     # random test actions, since the untrained greedy policy may never finish an episode
     test_collector = Collector[CollectStats](algorithm, create_envs(), exploration_noise=True)
 
-    timing = algorithm.run_training(
-        OffPolicyTrainerParams(
-            training_collector=training_collector,
-            test_collector=test_collector,
-            max_epochs=2,
-            epoch_num_steps=8,
-            collection_step_num_env_steps=4,
-            test_step_num_episodes=2,
-            batch_size=4,
-            show_progress=False,
-            verbose=False,
-        )
-    ).timing
+    params = OffPolicyTrainerParams(
+        training_collector=training_collector,
+        test_collector=test_collector,
+        max_epochs=2,
+        epoch_num_steps=8,
+        collection_step_num_env_steps=4,
+        test_step_num_episodes=2,
+        batch_size=4,
+        show_progress=False,
+        verbose=False,
+    )
+    timing = algorithm.run_training(params).timing
 
     # each environment step sleeps for 10 ms
     assert timing.train_time_collect >= 0.01 * training_collector.collect_step / 2
     assert timing.test_time >= 0.01 * test_collector.collect_step / 2
     assert timing.train_time == pytest.approx(timing.total_time - timing.test_time)
     assert timing.update_speed == pytest.approx(training_collector.collect_step / timing.train_time)
+
+    # a run that does not reset the collectors only reports its own time
+    first_test_time = test_collector.collect_time
+    first_collect_time = training_collector.collect_time
+    first_collect_step = training_collector.collect_step
+    timing = algorithm.create_trainer(params).run(reset_collectors=False).timing
+
+    assert timing.test_time == pytest.approx(test_collector.collect_time - first_test_time)
+    assert timing.train_time_collect == pytest.approx(
+        training_collector.collect_time - first_collect_time
+    )
+    assert timing.train_time == pytest.approx(timing.total_time - timing.test_time)
+    assert timing.update_speed == pytest.approx(
+        (training_collector.collect_step - first_collect_step) / timing.train_time
+    )

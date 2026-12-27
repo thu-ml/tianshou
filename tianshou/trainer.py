@@ -370,6 +370,9 @@ class Trainer(Generic[TAlgorithm, TTrainerParams], ABC):
         self._logger = params.logger or LazyLogger()
 
         self._start_time = time.time()
+        self._initial_test_time = 0.0
+        self._initial_train_collect_time = 0.0
+        self._initial_train_collect_step = 0
         self._stat: defaultdict[str, MovAvg] = defaultdict(MovAvg)
         self._start_epoch = 0
 
@@ -458,6 +461,14 @@ class Trainer(Generic[TAlgorithm, TTrainerParams], ABC):
         if reset_collectors:
             self._reset_collectors(reset_buffer=reset_collector_buffers)
 
+        # collectors that are not reset still hold the totals of earlier runs
+        test_collector = self.params.test_collector
+        if test_collector is not None:
+            self._initial_test_time = test_collector.collect_time
+        if isinstance(self.params, OnlineTrainerParams):
+            self._initial_train_collect_time = self.params.training_collector.collect_time
+            self._initial_train_collect_step = self.params.training_collector.collect_step
+
         # make an initial test step to determine the initial best model
         if self.params.test_collector is not None:
             assert self.params.test_step_num_episodes is not None
@@ -541,11 +552,12 @@ class Trainer(Generic[TAlgorithm, TTrainerParams], ABC):
         update_speed = 0.0
         train_time_collect = 0.0
         if test_collector is not None:
-            test_time = test_collector.collect_time
+            test_time = test_collector.collect_time - self._initial_test_time
 
         if training_collector is not None:
-            train_time_collect = training_collector.collect_time
-            update_speed = training_collector.collect_step / (duration - test_time)
+            train_time_collect = training_collector.collect_time - self._initial_train_collect_time
+            collected_steps = training_collector.collect_step - self._initial_train_collect_step
+            update_speed = collected_steps / (duration - test_time)
 
         timing_stat = TimingStats(
             total_time=duration,
