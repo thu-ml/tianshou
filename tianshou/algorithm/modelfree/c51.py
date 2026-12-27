@@ -19,6 +19,7 @@ from tianshou.data.types import (
     RolloutBatchProtocol,
     TObs,
 )
+from tianshou.utils.lagged_network import EvalModeModuleWrapper
 from tianshou.utils.net.common import Net
 from tianshou.utils.net.discrete import NoisyLinear
 from tianshou.utils.torch_utils import torch_train_mode
@@ -28,6 +29,16 @@ def _rows_with_legal_actions(obs: TObs) -> torch.Tensor | None:
     # A masked NumPy array's mask describes features, not actions.
     mask = None if isinstance(obs, np.ndarray | torch.Tensor) else getattr(obs, "mask", None)
     return None if mask is None else torch.as_tensor(mask != 0).any(-1)
+
+
+def _needs_single_device(layer: torch.nn.DataParallel, batch_size: int) -> bool:
+    devices = len(layer.device_ids)
+    if devices < 2 or layer.dim != 0:
+        return False
+    # DataParallel uses ceil-sized chunks. The last replica can get zero or one
+    # row even when there are at least two examples per device on average.
+    chunk = (batch_size + devices - 1) // devices
+    return batch_size - (devices - 1) * chunk <= 1
 
 
 class C51Policy(DiscreteQLearningPolicy):
@@ -171,8 +182,8 @@ class C51(QLearningOffPolicyAlgorithm[C51Policy]):
         target = self.policy(inputs, model=self.model_old) if self.use_target_network else online
         return target.logits[np.arange(len(online.act)), online.act]
 
-    def _target_dist(self, batch: RolloutBatchProtocol) -> torch.Tensor:
-        target_support = batch.returns.clamp(self.policy.v_min, self.policy.v_max)
+    def _project(self, atoms: torch.Tensor, probs: torch.Tensor) -> torch.Tensor:
+        target_support = atoms.clamp(self.policy.v_min, self.policy.v_max)
         # An amazing trick for calculating the projection gracefully.
         # ref: https://github.com/ShangtongZhang/DeepRL
         projection = (
@@ -180,6 +191,36 @@ class C51(QLearningOffPolicyAlgorithm[C51Policy]):
             - (target_support.unsqueeze(1) - self.policy.support.view(1, -1, 1)).abs()
             / self.delta_z
         ).clamp(0, 1)
+        return (projection * probs.unsqueeze(1)).sum(-1)
+
+    def _filtered_next_action_dist(self, inputs: Batch, rows: list[int]) -> torch.Tensor:
+        # Even BatchNorm without running statistics needs at least two examples.
+        forward_rows = rows * 2 if len(rows) == 1 else rows
+        with ExitStack() as stack:
+            for model in (self.policy.model, self.model_old):
+                if model is None:
+                    continue
+                for layer in model.modules():
+                    if isinstance(layer, torch.nn.DataParallel) and _needs_single_device(
+                        layer, len(forward_rows)
+                    ):
+                        stack.callback(setattr, layer, "device_ids", layer.device_ids)
+                        layer.device_ids = layer.device_ids[:1]
+                    if (
+                        len(rows) == 1
+                        and not isinstance(model, EvalModeModuleWrapper)
+                        and isinstance(layer, torch.nn.modules.batchnorm._BatchNorm)
+                        and layer.training
+                        and layer.track_running_stats
+                    ):
+                        # Use running statistics for the duplicate without changing
+                        # the mode of child modules such as weight parametrizations.
+                        stack.callback(setattr, layer, "training", layer.training)
+                        layer.training = False
+            next_dist = self._next_action_dist(inputs[forward_rows])
+        return next_dist[: len(rows)]
+
+    def _target_dist(self, batch: RolloutBatchProtocol) -> torch.Tensor:
         obs_next = batch.obs_next
         has_action = _rows_with_legal_actions(obs_next)
         if isinstance(obs_next, np.ma.MaskedArray):
@@ -188,33 +229,18 @@ class C51(QLearningOffPolicyAlgorithm[C51Policy]):
         # An empty Dict observation has no fields from which to infer the batch size.
         inputs = Batch(obs=obs_next, info=[None] * len(batch))
         if has_action is None or has_action.all():
-            next_dist = self._next_action_dist(inputs)
-            return (projection * next_dist.unsqueeze(1)).sum(-1)
+            return self._project(batch.returns, self._next_action_dist(inputs))
 
         # All atoms of a fully masked row project to the same reward. Do not forward
         # these observations: undefined features can contaminate other rows via BatchNorm.
+        rewards = batch.returns[:, :1]
+        target_dist = self._project(rewards, torch.ones_like(rewards))
         rows: list[int] = has_action.nonzero().flatten().tolist()
-        if not rows:
-            return projection[:, :, 0]
-
-        with ExitStack() as stack:
-            forward_rows = rows
-            if len(rows) == 1:
-                # BatchNorm without running statistics needs a second example. Where
-                # available, use running statistics instead of learning zero variance
-                # from the duplicate. Rainbow's target network can also be in train mode.
-                forward_rows = rows * 2
-                for layer in self.modules():
-                    if (
-                        isinstance(layer, torch.nn.modules.batchnorm._BatchNorm)
-                        and layer.training
-                        and layer.track_running_stats
-                    ):
-                        stack.enter_context(torch_train_mode(layer, enabled=False))
-            next_dist = self._next_action_dist(inputs[forward_rows])[: len(rows)]
-        projected = (projection[rows] * next_dist.unsqueeze(1)).sum(-1)
-        target_dist = projection[:, :, 0].to(projected, copy=True)
-        target_dist[rows] = projected
+        if rows:
+            next_dist = self._filtered_next_action_dist(inputs, rows)
+            projected = self._project(batch.returns[rows], next_dist)
+            target_dist = target_dist.to(projected)
+            target_dist[rows] = projected
         return target_dist
 
     def _update_with_batch(
