@@ -1,6 +1,7 @@
 import os
 import pickle
 import tempfile
+from collections.abc import Callable
 from types import ModuleType
 from typing import Any, cast
 
@@ -1848,9 +1849,14 @@ def test_dropnull_object_cells(dummy_rollout_batch: RolloutBatchProtocol, xp: Mo
         assert [info.id[i].tolist() for i in (0, 3)] == [11, [13]]
 
 
-def test_dropnull_rejects_different_records(dummy_rollout_batch: RolloutBatchProtocol) -> None:
+@pytest.mark.parametrize("wrap", [dict, np.asarray])
+def test_dropnull_rejects_different_records(
+    dummy_rollout_batch: RolloutBatchProtocol,
+    wrap: Callable[[dict], Any],
+) -> None:
     batch = Batch.stack([dummy_rollout_batch] * 3)
-    batch["info"] = Batch(record=np.fromiter([{"a": "A"}, None, {"b": "B"}], object))
+    records = [wrap({"a": "A"}), None, wrap({"b": "B"})]
+    batch["info"] = Batch(record=np.fromiter(records, object, count=3))
     buf = ReplayBuffer(3)
     for row in batch.split(1, shuffle=False):
         buf.add(row, buffer_ids=[0])
@@ -1858,9 +1864,24 @@ def test_dropnull_rejects_different_records(dummy_rollout_batch: RolloutBatchPro
     with pytest.raises(ValueError, match="same structure"):
         buf.dropnull()
     assert len(buf) == 3
-    cast(Batch, buf.info).record[2] = {"a": "B"}
+    cast(Batch, buf.info).record[2] = wrap({"a": "B"})
     buf.dropnull()
     assert cast(Batch, buf[:].info).record.a.tolist() == ["A", "B"]
+
+
+def test_dropnull_copies_image_cells(dummy_rollout_batch: RolloutBatchProtocol) -> None:
+    Image = pytest.importorskip("PIL.Image")
+    batch = Batch.stack([dummy_rollout_batch] * 3)
+    frames = [Image.new("L", (2, 1), 11), None, Image.new("L", (2, 2), 13)]
+    batch["info"] = Batch(frame=np.fromiter(frames, object, count=3))
+    buf = ReplayBuffer(3)
+    for row in batch.split(1, shuffle=False):
+        buf.add(row, buffer_ids=[0])
+
+    with pytest.warns(UserWarning, match="different shapes"):
+        frame = cast(Batch, buf.sample(0)[0].dropnull().info).frame[0]
+    np.asarray(frame).flat[0] = 99
+    assert np.asarray(cast(Batch, buf.sample(0)[0].info).frame[0])[0, 0] == 11
 
 
 @pytest.fixture

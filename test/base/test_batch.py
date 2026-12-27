@@ -1,5 +1,6 @@
 import copy
 import pickle
+from collections.abc import Callable
 from itertools import starmap
 from typing import Any, cast
 
@@ -1017,6 +1018,19 @@ class TestAssignment:
     def test_dropnull_records() -> None:
         records = np.fromiter([[{"id": 11}], None, [{"id": 13}]], object)
         assert Batch(info=records).dropnull().info.id.tolist() == [[11], [13]]
+
+    @staticmethod
+    @pytest.mark.parametrize("leaf", [np.asarray, torch.as_tensor])
+    def test_dropnull_event_groups(leaf: Callable[[int], Any]) -> None:
+        def event(i: int) -> dict:
+            return {"id": leaf(i)}
+
+        same = np.fromiter([[event(1), event(2)], None, [event(3), event(4)]], object)
+        assert Batch(events=same).dropnull().events.id.tolist() == [[1, 2], [3, 4]]
+        ragged = np.fromiter([[event(1), event(2)], None, [event(3)]], object)
+        with pytest.warns(UserWarning, match="different shapes"):
+            kept = Batch(events=ragged).dropnull()
+        assert [group.tolist() for group in kept.events.id] == [[1, 2], [3]]
 
     @staticmethod
     def test_dropnull_copies_cells_but_not_opaque_objects() -> None:
