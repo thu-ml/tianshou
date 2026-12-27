@@ -1821,32 +1821,32 @@ def test_buffer_dropnull(size: int, ignore_obs_next: bool) -> None:
     assert not buf.hasnull()
 
 
-def test_buffer_dropnull_tensor_info() -> None:
-    buf = ReplayBuffer(3)
-    scores = [torch.tensor(100_000), None, torch.tensor(1, dtype=torch.float16)]
-    ids = [torch.tensor(11), torch.tensor(12), torch.tensor([13])]
-    for i in range(3):
-        # the object arrays of a batched transition keep the tensors as cells
-        batch = Batch(
-            obs=[i],
-            act=[0],
-            rew=[i],
-            terminated=[False],
-            truncated=[False],
-            obs_next=[i + 1],
-            info={
-                "score": np.fromiter([scores[i]], object),
-                "id": np.fromiter([ids[i]], object),
-            },
-        )
-        buf.add(cast(RolloutBatchProtocol, batch), buffer_ids=[0])
+@pytest.mark.parametrize("as_numpy", [False, True])
+def test_dropnull_object_cells(dummy_rollout_batch: RolloutBatchProtocol, as_numpy: bool) -> None:
+    ids = [torch.tensor(11), None, torch.tensor(12), torch.tensor([13])]
+    scores = [torch.tensor(100_000), torch.tensor(5), None, torch.tensor(1, dtype=torch.float16)]
+    if as_numpy:
+        ids, scores = ([c if c is None else c.numpy() for c in cells] for cells in (ids, scores))
+    batch = Batch.stack([dummy_rollout_batch] * 4)
+    batch["info"] = Batch(id=np.fromiter(ids, object), score=np.fromiter(scores, object))
+    buf = ReplayBuffer(4)
+    for row in batch.split(1, shuffle=False):
+        buf.add(row, buffer_ids=[0])
+    sample = buf.sample(0)[0]
 
     with pytest.warns(UserWarning, match="different shapes"):
+        results = [batch.dropnull(), sample.dropnull()]
         buf.dropnull()
-    info = cast(Batch, buf.sample(0)[0].info)
-    np.testing.assert_array_equal(info.score, [100_000, 1])
-    np.testing.assert_array_equal(info.id[0], 11)
-    np.testing.assert_array_equal(info.id[1], [13])
+    for result in [*results, buf.sample(0)[0]]:
+        info = cast(Batch, result.info)
+        np.testing.assert_array_equal(info.score, [100_000, 1])
+        assert [cell.tolist() for cell in info.id] == [11, [13]]
+        info.id[0] += 1
+        info.id[1] += 1
+    # the result does not share its cells with the source
+    for source in (batch, sample):
+        info = cast(Batch, source.info)
+        assert [info.id[i].tolist() for i in (0, 3)] == [11, [13]]
 
 
 @pytest.fixture
