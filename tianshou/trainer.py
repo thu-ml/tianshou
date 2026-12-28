@@ -600,6 +600,8 @@ class Trainer(Generic[TAlgorithm, TTrainerParams], ABC):
                 collect_stats = training_step_result.get_collect_stats()
                 if collect_stats is not None:
                     train_collect_stats = collect_stats
+                    self._train_collect_time += collect_stats.collect_time
+                    self._train_collect_steps += collect_stats.n_collected_steps
                     self._logger.log_training_data(asdict(collect_stats), self._env_step)
 
                 pbar_data_dict = self._create_epoch_pbar_data_dict(training_step_result)
@@ -664,7 +666,6 @@ class Trainer(Generic[TAlgorithm, TTrainerParams], ABC):
         if self.params.test_fn:
             self.params.test_fn(self._epoch, self._env_step)
         result = collector.collect(n_episode=self.params.test_step_num_episodes)
-        self._test_time += result.collect_time
         if self.params.multi_agent_return_reduction:
             rew = self.params.multi_agent_return_reduction(result.returns)
             result.returns = rew
@@ -689,6 +690,7 @@ class Trainer(Generic[TAlgorithm, TTrainerParams], ABC):
 
         # collect test episodes
         test_stat = self._collect_test_episodes()
+        self._test_time += test_stat.collect_time
         assert test_stat.returns_stat is not None  # for mypy
 
         # check whether we have a new best score and, if so, update stats and save the model
@@ -947,8 +949,6 @@ class OnlineTrainer(
             n_step=self.params.collection_step_num_env_steps,
             n_episode=self.params.collection_step_num_episodes,
         )
-        self._train_collect_time += collect_stats.collect_time
-        self._train_collect_steps += collect_stats.n_collected_steps
         TraceLogger.log(
             log,
             lambda: f"Collected {collect_stats.n_collected_steps} steps, {collect_stats.n_collected_episodes} episodes",

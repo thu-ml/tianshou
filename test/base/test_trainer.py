@@ -107,6 +107,18 @@ def test_training_collect_stats_and_timing(
         collector.reset_stat()
         test_collector.reset_stat()
 
+    # collections outside the default helpers count as well
+    class CustomTrainer(type(trainer)):  # type: ignore[misc]
+        def _training_step(self):  # type: ignore[no-untyped-def]
+            if self._current_update_step > 1:
+                return super()._training_step()
+            stats = collector.collect(n_step=4, random=True)
+            with algorithm.policy.within_training_step():
+                return self._TrainingStepResult(stats, self._update_step(stats), False)
+
+        def _collect_test_episodes(self) -> CollectStats:
+            return test_collector.collect(n_episode=1)
+
     # the timing does not depend on the totals in the collectors, which the second run of the
     # same trainer keeps and the last run resets before each test
     for info_stats in (
@@ -114,6 +126,7 @@ def test_training_collect_stats_and_timing(
         algorithm.run_training(params),
         trainer.run(reset_collectors=False),
         algorithm.run_training(replace(params, test_fn=reset_collector_stats)),
+        CustomTrainer(algorithm, params).run(),
     ):
         timing = info_stats.timing
         # 4 steps of the training environments, and one test step before and after the epoch
