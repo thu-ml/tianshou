@@ -178,6 +178,23 @@ def test_compute_action_keeps_box_shape(action_scaling: bool) -> None:
     env.step(action)
 
 
+@pytest.mark.parametrize("action_scaling", [True, False])
+@pytest.mark.parametrize("shape", [(), (1,), (2, 1), (2, 3)])
+def test_compute_action_matches_box_shape(shape: tuple[int, ...], action_scaling: bool) -> None:
+    action_space = gym.spaces.Box(-1.0, 1.0, shape=shape)
+    policy = ProbabilisticActorPolicy(
+        actor=ContinuousActorProbabilistic(
+            preprocess_net=Net(state_shape=3), action_shape=shape, unbounded=True
+        ),
+        dist_fn=lambda loc_scale: Independent(Normal(*loc_scale), 1),
+        action_space=action_space,
+        action_scaling=action_scaling,
+    )
+    action = policy.compute_action(np.zeros(3))
+    assert np.shape(action) == shape
+    assert action_space.contains(np.asarray(action, dtype=np.float32))
+
+
 def test_compute_action_keeps_single_branch() -> None:
     action_space = gym.spaces.MultiDiscrete([3])
     policy = BDQNPolicy(

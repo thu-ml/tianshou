@@ -342,6 +342,9 @@ class Policy(nn.Module, ABC):
         act = self.forward(obs_batch, state=state).act[0]  # remove batch dimension only
         if isinstance(act, torch.Tensor):
             act = act.detach().cpu().numpy()
+        if isinstance(self.action_space, gym.spaces.Box):
+            # actors may flatten the action, e.g. to shape (1,) for a scalar action space
+            act = act.reshape(self.action_space.shape)
         act = self.map_action(act)
         if isinstance(self.action_space, Discrete):
             # could be an array of shape (), easier to just convert to int
