@@ -24,7 +24,7 @@ from tianshou.algorithm.multiagent.marl import (
     MultiAgentPolicy,
 )
 from tianshou.algorithm.optim import AdamOptimizerFactory, LRSchedulerFactoryLinear
-from tianshou.data import Batch, ReplayBuffer
+from tianshou.data import Batch, PrioritizedReplayBuffer, ReplayBuffer
 from tianshou.data.types import RolloutBatchProtocol
 from tianshou.utils.net.common import Net
 from tianshou.utils.net.discrete import DiscreteActor, DiscreteCritic, IntrinsicCuriosityModule
@@ -243,6 +243,33 @@ def test_multi_agent_steps_schedulers_once_per_updated_algorithm(on_policy: bool
 
         lrs = [opt.param_groups[0]["lr"] for opt in optimizers]
         assert lrs == pytest.approx([shared_lr] * 3 + [other_lr])
+
+
+def test_multi_agent_updates_replay_priorities_of_each_agent() -> None:
+    marl = make_multi_agent(False, ["a", "b", "c"])
+    assert isinstance(marl, MultiAgentOffPolicyAlgorithm)
+    buffer = PrioritizedReplayBuffer(size=8, alpha=1.0, beta=0.0)
+    # terminal transitions, whose TD errors are given by the reward of the acting agent
+    for i, agent_id in enumerate(["c", "a", "b", "a", "c", "c"]):
+        obs = Batch(agent_id=agent_id, obs=[i])
+        rew = np.zeros(3)
+        rew["abc".index(agent_id)] = 10.0 * (i + 1)
+        buffer.add(Batch(obs=obs, obs_next=obs, act=0, rew=rew, terminated=True, truncated=False))
+    initial_priorities = np.asarray(buffer.weight[np.arange(6)])
+    for param in marl.parameters():
+        param.data.zero_()  # so that all Q-values are 0
+
+    # "b" isn't part of the batch, and its transition keeps the initial priority
+    indices = np.array([5, 0, 3, 1])
+    with (
+        patch.object(buffer, "sample", return_value=(buffer[indices], indices)),
+        policy_within_training_step(marl.policy),
+    ):
+        marl.update(buffer, sample_size=len(indices))
+
+    expected = initial_priorities.copy()
+    expected[indices] = [60.0, 10.0, 40.0, 20.0]
+    np.testing.assert_allclose(buffer.weight[np.arange(6)], expected, rtol=1e-5)
 
 
 @pytest.mark.parametrize("make_algorithm", [make_ppo, make_dqn])

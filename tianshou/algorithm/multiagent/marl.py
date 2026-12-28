@@ -245,6 +245,27 @@ class MARLDispatcher(Generic[TAlgorithm]):
             buffer._meta.rew = save_rew
         return cast(MAPRolloutBatchProtocol, Batch(results))
 
+    def dispatch_postprocess_batch(
+        self,
+        batch: MAPRolloutBatchProtocol,
+        buffer: ReplayBuffer,
+        indices: np.ndarray,
+    ) -> None:
+        """Post-process each agent's data with the corresponding algorithm.
+
+        This lets every algorithm update the priorities of its agent's transitions in a
+        prioritized replay buffer.
+
+        :param batch: the result of :meth:`dispatch_process_fn`, after the update
+        :param buffer: the buffer the data was sampled from
+        :param indices: the sampled indices, as passed to :meth:`dispatch_process_fn`
+        """
+        agent_ids = buffer.obs.agent_id[indices]
+        for agent, algorithm in self.algorithms.items():
+            agent_index = np.nonzero(agent_ids == agent)[0]
+            if len(agent_index) > 0:
+                algorithm._postprocess_batch(batch[agent], buffer, indices[agent_index])
+
     def dispatch_update_with_batch(
         self,
         batch: MAPRolloutBatchProtocol,
@@ -299,6 +320,15 @@ class MultiAgentOffPolicyAlgorithm(OffPolicyAlgorithm[MultiAgentPolicy]):
         batch = cast(MAPRolloutBatchProtocol, batch)
         return self._dispatcher.dispatch_process_fn(batch, buffer, indices)
 
+    def _postprocess_batch(
+        self,
+        batch: RolloutBatchProtocol,
+        buffer: ReplayBuffer,
+        indices: np.ndarray,
+    ) -> None:
+        batch = cast(MAPRolloutBatchProtocol, batch)
+        self._dispatcher.dispatch_postprocess_batch(batch, buffer, indices)
+
     def _update_with_batch(
         self,
         batch: RolloutBatchProtocol,
@@ -341,6 +371,15 @@ class MultiAgentOnPolicyAlgorithm(OnPolicyAlgorithm[MultiAgentPolicy]):
     ) -> RolloutBatchProtocol:
         batch = cast(MAPRolloutBatchProtocol, batch)
         return self._dispatcher.dispatch_process_fn(batch, buffer, indices)
+
+    def _postprocess_batch(
+        self,
+        batch: RolloutBatchProtocol,
+        buffer: ReplayBuffer,
+        indices: np.ndarray,
+    ) -> None:
+        batch = cast(MAPRolloutBatchProtocol, batch)
+        self._dispatcher.dispatch_postprocess_batch(batch, buffer, indices)
 
     def _update_with_batch(
         self, batch: RolloutBatchProtocol, batch_size: int | None, repeat: int
