@@ -19,16 +19,13 @@ from tianshou.utils.net.common import Net
 from tianshou.utils.net.discrete import DiscreteActor, DiscreteCritic
 
 
-# A coarse clock may not advance at all during training. The update speed is unknown then.
-@pytest.mark.parametrize(
-    "on_policy, training_step_time, optimizer_step_time, update_speed",
-    [(False, 0.25, 0.125, 4.0), (True, 0.25, 0.125, 6.4), (False, 0, 0, 0), (True, 0, 0, 0)],
-)
+# A coarse clock may not advance at all during training. The update speed is reported as 0 then.
+@pytest.mark.parametrize("on_policy", [False, True])
+@pytest.mark.parametrize("training_step_time, optimizer_step_time", [(0.25, 0.125), (0, 0)])
 def test_training_collect_stats_and_timing(
     on_policy: bool,
     training_step_time: float,
     optimizer_step_time: float,
-    update_speed: float,
     monkeypatch: pytest.MonkeyPatch,
     request: pytest.FixtureRequest,
 ) -> None:
@@ -95,17 +92,19 @@ def test_training_collect_stats_and_timing(
     )
     # PPO updates once per collection, DQN once per collected environment step
     update_time = (2 if on_policy else 8) * optimizer_step_time
+    # two collections of 4 steps each, with 2 environments stepping at once
     collect_time = 4 * training_step_time
 
     # one test step before and one after the epoch
-    def expected(test_time: float = 0.5) -> TimingStats:
+    def expected(test_time: float = 0.5, optim_time: float = update_time) -> TimingStats:
+        train_time = collect_time + optim_time
         return TimingStats(
-            total_time=collect_time + update_time + test_time,
-            train_time=collect_time + update_time,
+            total_time=train_time + test_time,
+            train_time=train_time,
             train_time_collect=collect_time,
-            train_time_update=update_time,
+            train_time_update=optim_time,
             test_time=test_time,
-            update_speed=update_speed,
+            update_speed=8 / train_time if train_time else 0,
         )
 
     trainer = algorithm.create_trainer(params)
@@ -125,19 +124,19 @@ def test_training_collect_stats_and_timing(
     params_with_reset = replace(params, test_fn=reset_collector_stats)
     assert algorithm.run_training(params_with_reset).timing == expected()
 
-    # collections outside the default helpers count as well
+    # collections outside the default helpers count as well, even without a policy update
     class CustomTrainer(type(trainer)):  # type: ignore[misc]
         def _training_step(self):  # type: ignore[no-untyped-def]
             if self._current_update_step > 1:
                 return super()._training_step()
             stats = collector.collect(n_step=4, random=True)
-            with algorithm.policy.within_training_step():
-                return self._TrainingStepResult(stats, self._update_step(stats), False)
+            collector.reset_buffer(keep_statistics=True)  # exclude random actions from PPO's batch
+            return self._TrainingStepResult(stats, None, False)
 
         def _collect_test_episodes(self) -> CollectStats:
             return test_collector.collect(n_episode=1)
 
-    assert CustomTrainer(algorithm, params).run().timing == expected()
+    assert CustomTrainer(algorithm, params).run().timing == expected(optim_time=update_time / 2)
 
     # without reset(), there is no test step before the epoch
     trainer = algorithm.create_trainer(params)
