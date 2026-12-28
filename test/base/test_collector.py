@@ -11,6 +11,7 @@ import torch
 import tqdm
 
 import tianshou.data.collector as collector_module
+from test.base.clock import FakeClock
 from test.base.env import MoveToRightEnv, NXEnv
 from tianshou.algorithm.algorithm_base import Policy, episode_mc_return_to_go
 from tianshou.data import (
@@ -1411,34 +1412,20 @@ class TestCollectStatsAndHooks:
         assert calls == ["first", "second"]
 
 
-class _ClockWithBackwardWallTime:
-    def __init__(self) -> None:
-        self.wall_times = iter([10.0, 9.0, 8.0, 7.0])
-        self.monotonic_times = iter([20.0, 21.5, 30.0, 32.5])
-
-    def time(self) -> float:
-        return next(self.wall_times)
-
-    def monotonic(self) -> float:
-        return next(self.monotonic_times)
-
-    @staticmethod
-    def sleep(seconds: float) -> None:
-        pass
-
-
 def test_collector_uses_monotonic_time_for_collect_duration(
     collector_with_single_env: Collector,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(collector_module, "time", _ClockWithBackwardWallTime())
+    clock = FakeClock()
+    monkeypatch.setattr(collector_module, "time", clock)
+    collector_with_single_env.set_on_step_hook(clock.create_hook(0.5))
 
     collect_stats = collector_with_single_env.collect(n_step=3)
 
     assert collect_stats.collect_time == 1.5
     assert collect_stats.collect_speed == 2.0
 
-    assert collector_with_single_env.collect(n_step=3).collect_time == 2.5
+    assert collector_with_single_env.collect(n_step=5).collect_time == 2.5
     assert collector_with_single_env.collect_time == 4.0
     collector_with_single_env.reset_stat()
     assert collector_with_single_env.collect_time == 0.0

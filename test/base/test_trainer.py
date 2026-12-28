@@ -1,10 +1,9 @@
 from dataclasses import replace
-from itertools import count
-from types import SimpleNamespace
 
 import gymnasium as gym
 import pytest
 import torch
+from torch.optim.optimizer import register_optimizer_step_pre_hook
 
 from test.base.clock import FakeClock
 from test.base.env import MoveToRightEnv
@@ -21,20 +20,24 @@ from tianshou.utils.net.discrete import DiscreteActor, DiscreteCritic
 
 
 # A coarse clock may not advance at all during training. The update speed is unknown then.
-@pytest.mark.parametrize("training_step_time, update_speed", [(0.25, 8.0), (0.0, 0.0)])
-@pytest.mark.parametrize("on_policy", [False, True])
+@pytest.mark.parametrize(
+    "on_policy, training_step_time, optimizer_step_time, update_speed",
+    [(False, 0.25, 0.125, 4.0), (True, 0.25, 0.125, 6.4), (False, 0, 0, 0), (True, 0, 0, 0)],
+)
 def test_training_collect_stats_and_timing(
     on_policy: bool,
     training_step_time: float,
+    optimizer_step_time: float,
     update_speed: float,
     monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
 ) -> None:
     clock = FakeClock()
     monkeypatch.setattr("tianshou.trainer.time", clock)
     monkeypatch.setattr("tianshou.data.collector.time", clock)
-    # each update reads this clock when it starts and when it ends, so it takes 0.125 s
-    update_clock = SimpleNamespace(time=count(0.0, 0.125).__next__)
-    monkeypatch.setattr("tianshou.algorithm.algorithm_base.time", update_clock)
+    monkeypatch.setattr("tianshou.algorithm.algorithm_base.time", clock)
+    optimizer_hook = register_optimizer_step_pre_hook(clock.create_hook(optimizer_step_time))
+    request.addfinalizer(optimizer_hook.remove)
     algorithm: Algorithm
     if on_policy:
         net = Net(state_shape=1, hidden_sizes=[4])
@@ -90,6 +93,9 @@ def test_training_collect_stats_and_timing(
         show_progress=False,
         verbose=False,
     )
+    # PPO updates once per collection, DQN once per collected environment step
+    update_time = (2 if on_policy else 8) * optimizer_step_time
+    collect_time = 4 * training_step_time
     trainer = algorithm.create_trainer(params)
     trainer.reset()
     epoch_stats = trainer.execute_epoch()
@@ -111,11 +117,10 @@ def test_training_collect_stats_and_timing(
     ):
         timing = info_stats.timing
         # 4 steps of the training environments, and one test step before and after the epoch
-        assert timing.total_time == 4 * training_step_time + 0.5
-        assert timing.train_time == 4 * training_step_time
-        assert timing.train_time_collect == 4 * training_step_time
-        # PPO updates once per collection, DQN once per collected environment step
-        assert timing.train_time_update == (0.25 if on_policy else 1.0)
+        assert timing.total_time == collect_time + update_time + 0.5
+        assert timing.train_time == collect_time + update_time
+        assert timing.train_time_collect == collect_time
+        assert timing.train_time_update == update_time
         assert timing.test_time == 0.5
         assert timing.update_speed == update_speed
 
@@ -123,6 +128,7 @@ def test_training_collect_stats_and_timing(
     trainer = algorithm.create_trainer(params)
     reset_collector_stats()
     timing = trainer.execute_epoch().info_stat.timing
-    assert timing.train_time == timing.train_time_collect == 4 * training_step_time
+    assert timing.train_time == collect_time + update_time
+    assert timing.train_time_collect == collect_time
     assert timing.test_time == 0.25
     assert timing.update_speed == update_speed

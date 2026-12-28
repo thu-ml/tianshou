@@ -180,7 +180,8 @@
   between stats resets. Trainers now exclude test collection when computing `train_time`
   and `update_speed`. The reported `test_time` excludes `test_fn` and resets before collection.
   `timing` only covers the current run, also when a trainer runs again or with
-  `run(reset_collectors=False)`.
+  `run(reset_collectors=False)`. It uses a monotonic clock throughout, so clock adjustments no
+  longer distort it.
 
 ## Documentation
 

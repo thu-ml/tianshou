@@ -663,7 +663,7 @@ class Algorithm(torch.nn.Module, Generic[TPolicy, TTrainerParams], ABC):
 
         if buffer is None:
             return TrainingStats()
-        start_time = time.time()
+        start_time = time.monotonic()
         batch, indices = buffer.sample(sample_size)
         TraceLogger.log(logger, lambda: f"Updating with batch: indices={pickle_hash(indices)}")
         batch = self._preprocess_batch(batch, buffer, indices)
@@ -671,7 +671,7 @@ class Algorithm(torch.nn.Module, Generic[TPolicy, TTrainerParams], ABC):
             training_stat = update_with_batch_fn(batch)
         self._postprocess_batch(batch, buffer, indices)
         self._step_lr_schedulers()
-        training_stat.train_time = time.time() - start_time
+        training_stat.train_time = time.monotonic() - start_time
         return training_stat
 
     def _step_lr_schedulers(self) -> None:
