@@ -10,6 +10,7 @@ import torch
 
 from tianshou.algorithm import Algorithm
 from tianshou.algorithm.algorithm_base import (
+    KeepReplayPrioritiesMixin,
     OnPolicyAlgorithm,
     Policy,
     TrainingStats,
@@ -312,7 +313,7 @@ class DiscountedReturnComputation:
         return cast(BatchWithReturnsProtocol, batch)
 
 
-class Reinforce(OnPolicyAlgorithm[ProbabilisticActorPolicy]):
+class Reinforce(KeepReplayPrioritiesMixin, OnPolicyAlgorithm[ProbabilisticActorPolicy]):
     """Implementation of the REINFORCE (a.k.a. vanilla policy gradient) algorithm."""
 
     def __init__(

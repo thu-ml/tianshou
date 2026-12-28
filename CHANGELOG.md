@@ -74,9 +74,10 @@
   `IQN` and `FQF` now prefer legal actions even when their scores tie the mask's fill value.
 * `Trainer.execute_epoch()` now returns the statistics of the epoch's last training
   collection in `EpochStats.train_collect_stat`. It used to be `None` for online trainers.
-* `MultiAgentOffPolicyAlgorithm` now updates the priorities in a prioritized replay buffer, using
-  each agent's own TD errors. Previously, every transition kept its initial priority, so
-  transitions were sampled uniformly and each update logged a warning.
+* Both on-policy and off-policy multi-agent updates now call each sampled agent's post-processing
+  hook. DQN can update replay priorities, and custom hooks also run on ordinary buffers.
+* With stacked frames, multi-agent updates now give each transition only to the agent that acted
+  in it. Algorithms without TD errors, such as PPO, no longer overwrite replay priorities.
 * `MultiAgentPolicy` now collects training data with each agent's training settings.
   DQN agents use `eps_training`, and agents with `deterministic_eval` can still sample actions.
   Custom loops can use `with policy.within_training_step():`. The existing

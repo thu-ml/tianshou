@@ -198,6 +198,8 @@ class MARLDispatcher(Generic[TAlgorithm]):
         """maps agent_id to the corresponding algorithm."""
         self.agent_idx = env.agent_idx
         """maps agent_id to 0-based index."""
+        self._agent_indices: dict[str | int, np.ndarray] = {}
+        """maps the agent_id of each agent in the current batch to its transitions' buffer indices."""
 
     def create_policy(self) -> MultiAgentPolicy:
         return MultiAgentPolicy({agent_id: a.policy for agent_id, a in self.algorithms.items()})
@@ -213,6 +215,8 @@ class MARLDispatcher(Generic[TAlgorithm]):
         Save original multi-dimensional rew in "save_rew", set rew to the
         reward of each agent during their "process_fn", and restore the
         original reward afterwards.
+
+        If the buffer stacks frames, a transition belongs to the agent in its current (last) frame.
         """
         # TODO: maybe only str is actually allowed as agent_id? See MAPRolloutBatchProtocol
         results: dict[str | int, RolloutBatchProtocol] = {}
@@ -220,6 +224,10 @@ class MARLDispatcher(Generic[TAlgorithm]):
             batch.obs,
             BatchProtocol,
         ), f"here only observations of type Batch are permitted, but got {type(batch.obs)}"
+        agent_ids = batch.obs.agent_id
+        if agent_ids.ndim > 1:  # stacked frames
+            agent_ids = agent_ids[:, -1]
+        self._agent_indices = {}
         # reward can be empty Batch (after initial reset) or nparray.
         has_rew = isinstance(buffer.rew, np.ndarray)
         if has_rew:  # save the original reward in save_rew
@@ -227,11 +235,12 @@ class MARLDispatcher(Generic[TAlgorithm]):
             # change buffer.rew, otherwise buffer.rew = Batch() has no effect.
             save_rew, buffer._meta.rew = buffer.rew, Batch()  # type: ignore
         for agent, algorithm in self.algorithms.items():
-            agent_index = np.nonzero(batch.obs.agent_id == agent)[0]
+            agent_index = np.nonzero(agent_ids == agent)[0]
             if len(agent_index) == 0:
                 results[agent] = cast(RolloutBatchProtocol, Batch())
                 continue
             tmp_batch, tmp_indice = batch[agent_index], indices[agent_index]
+            self._agent_indices[agent] = tmp_indice
             if has_rew:
                 tmp_batch.rew = tmp_batch.rew[:, self.agent_idx[agent]]
                 buffer._meta.rew = save_rew[:, self.agent_idx[agent]]
@@ -249,22 +258,18 @@ class MARLDispatcher(Generic[TAlgorithm]):
         self,
         batch: MAPRolloutBatchProtocol,
         buffer: ReplayBuffer,
-        indices: np.ndarray,
     ) -> None:
         """Post-process each agent's data with the corresponding algorithm.
 
         This lets every algorithm update the priorities of its agent's transitions in a
-        prioritized replay buffer.
+        prioritized replay buffer. The data is split as in the last call of
+        :meth:`dispatch_process_fn`.
 
         :param batch: the result of :meth:`dispatch_process_fn`, after the update
         :param buffer: the buffer the data was sampled from
-        :param indices: the sampled indices, as passed to :meth:`dispatch_process_fn`
         """
-        agent_ids = buffer.obs.agent_id[indices]
-        for agent, algorithm in self.algorithms.items():
-            agent_index = np.nonzero(agent_ids == agent)[0]
-            if len(agent_index) > 0:
-                algorithm._postprocess_batch(batch[agent], buffer, indices[agent_index])
+        for agent, agent_indices in self._agent_indices.items():
+            self.algorithms[agent]._postprocess_batch(batch[agent], buffer, agent_indices)
 
     def dispatch_update_with_batch(
         self,
@@ -327,7 +332,7 @@ class MultiAgentOffPolicyAlgorithm(OffPolicyAlgorithm[MultiAgentPolicy]):
         indices: np.ndarray,
     ) -> None:
         batch = cast(MAPRolloutBatchProtocol, batch)
-        self._dispatcher.dispatch_postprocess_batch(batch, buffer, indices)
+        self._dispatcher.dispatch_postprocess_batch(batch, buffer)
 
     def _update_with_batch(
         self,
@@ -379,7 +384,7 @@ class MultiAgentOnPolicyAlgorithm(OnPolicyAlgorithm[MultiAgentPolicy]):
         indices: np.ndarray,
     ) -> None:
         batch = cast(MAPRolloutBatchProtocol, batch)
-        self._dispatcher.dispatch_postprocess_batch(batch, buffer, indices)
+        self._dispatcher.dispatch_postprocess_batch(batch, buffer)
 
     def _update_with_batch(
         self, batch: RolloutBatchProtocol, batch_size: int | None, repeat: int

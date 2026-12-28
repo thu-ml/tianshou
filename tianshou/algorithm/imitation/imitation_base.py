@@ -8,6 +8,7 @@ import torch.nn.functional as F
 
 from tianshou.algorithm import Algorithm
 from tianshou.algorithm.algorithm_base import (
+    KeepReplayPrioritiesMixin,
     OfflineAlgorithm,
     OffPolicyAlgorithm,
     Policy,
@@ -128,6 +129,7 @@ class ImitationLearningAlgorithmMixin:
 
 
 class OffPolicyImitationLearning(
+    KeepReplayPrioritiesMixin,
     OffPolicyAlgorithm[ImitationPolicy],
     ImitationLearningAlgorithmMixin,
 ):

@@ -7,6 +7,7 @@ import torch
 import torch.nn.functional as F
 
 from tianshou.algorithm.algorithm_base import (
+    KeepReplayPrioritiesMixin,
     OnPolicyAlgorithm,
     TrainingStats,
 )
@@ -29,7 +30,9 @@ class A2CTrainingStats(TrainingStats):
     gradient_steps: int
 
 
-class ActorCriticOnPolicyAlgorithm(OnPolicyAlgorithm[ProbabilisticActorPolicy], ABC):
+class ActorCriticOnPolicyAlgorithm(
+    KeepReplayPrioritiesMixin, OnPolicyAlgorithm[ProbabilisticActorPolicy], ABC
+):
     """Abstract base class for actor-critic algorithms that use generalized advantage estimation (GAE)."""
 
     def __init__(

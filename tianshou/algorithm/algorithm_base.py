@@ -872,6 +872,22 @@ class Algorithm(torch.nn.Module, Generic[TPolicy, TTrainerParams], ABC):
         return trainer.run()
 
 
+class KeepReplayPrioritiesMixin:
+    """Mixin for algorithms that don't compute new priorities for a prioritized replay buffer.
+
+    After the update, the batch of such an algorithm still holds the importance weights from
+    sampling. :meth:`Algorithm._postprocess_batch` would write them to the buffer as priorities.
+    """
+
+    def _postprocess_batch(
+        self,
+        batch: RolloutBatchProtocol,
+        buffer: ReplayBuffer,
+        indices: np.ndarray,
+    ) -> None:
+        """Leaves the priorities in the buffer unchanged."""
+
+
 class OnPolicyAlgorithm(
     Algorithm[TPolicy, "OnPolicyTrainerParams"],
     Generic[TPolicy],

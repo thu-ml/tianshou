@@ -3,7 +3,11 @@ from typing import cast
 import gymnasium as gym
 import numpy as np
 
-from tianshou.algorithm.algorithm_base import OffPolicyAlgorithm, TrainingStats
+from tianshou.algorithm.algorithm_base import (
+    KeepReplayPrioritiesMixin,
+    OffPolicyAlgorithm,
+    TrainingStats,
+)
 from tianshou.algorithm.algorithm_base import Policy as BasePolicy
 from tianshou.data import Batch
 from tianshou.data.batch import BatchProtocol
@@ -14,7 +18,7 @@ class MARLRandomTrainingStats(TrainingStats):
     pass
 
 
-class MARLRandomDiscreteMaskedOffPolicyAlgorithm(OffPolicyAlgorithm):
+class MARLRandomDiscreteMaskedOffPolicyAlgorithm(KeepReplayPrioritiesMixin, OffPolicyAlgorithm):
     """A random agent used in multi-agent learning.
 
     It randomly chooses an action from the legal actions (according to the given mask).
