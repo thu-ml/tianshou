@@ -12,7 +12,7 @@ from tianshou.algorithm.algorithm_base import Algorithm
 from tianshou.algorithm.modelfree.dqn import DiscreteQLearningPolicy
 from tianshou.algorithm.modelfree.reinforce import ProbabilisticActorPolicy
 from tianshou.algorithm.optim import AdamOptimizerFactory
-from tianshou.data import Collector, CollectStats, VectorReplayBuffer
+from tianshou.data import Collector, CollectStats, TimingStats, VectorReplayBuffer
 from tianshou.env import DummyVectorEnv
 from tianshou.trainer import OffPolicyTrainerParams, OnPolicyTrainerParams
 from tianshou.utils.net.common import Net
@@ -96,16 +96,34 @@ def test_training_collect_stats_and_timing(
     # PPO updates once per collection, DQN once per collected environment step
     update_time = (2 if on_policy else 8) * optimizer_step_time
     collect_time = 4 * training_step_time
+
+    # one test step before and one after the epoch
+    def expected(test_time: float = 0.5) -> TimingStats:
+        return TimingStats(
+            total_time=collect_time + update_time + test_time,
+            train_time=collect_time + update_time,
+            train_time_collect=collect_time,
+            train_time_update=update_time,
+            test_time=test_time,
+            update_speed=update_speed,
+        )
+
     trainer = algorithm.create_trainer(params)
     trainer.reset()
     epoch_stats = trainer.execute_epoch()
 
     assert len(collected) == 2
     assert epoch_stats.train_collect_stat is collected[-1]
+    assert epoch_stats.info_stat.timing == expected()
 
+    # the timing does not depend on the totals in the collectors
     def reset_collector_stats(*_: object) -> None:
         collector.reset_stat()
         test_collector.reset_stat()
+
+    assert trainer.run(reset_collectors=False).timing == expected()
+    params_with_reset = replace(params, test_fn=reset_collector_stats)
+    assert algorithm.run_training(params_with_reset).timing == expected()
 
     # collections outside the default helpers count as well
     class CustomTrainer(type(trainer)):  # type: ignore[misc]
@@ -119,29 +137,9 @@ def test_training_collect_stats_and_timing(
         def _collect_test_episodes(self) -> CollectStats:
             return test_collector.collect(n_episode=1)
 
-    # the timing does not depend on the totals in the collectors, which the second run of the
-    # same trainer keeps and the last run resets before each test
-    for info_stats in (
-        epoch_stats.info_stat,
-        algorithm.run_training(params),
-        trainer.run(reset_collectors=False),
-        algorithm.run_training(replace(params, test_fn=reset_collector_stats)),
-        CustomTrainer(algorithm, params).run(),
-    ):
-        timing = info_stats.timing
-        # 4 steps of the training environments, and one test step before and after the epoch
-        assert timing.total_time == collect_time + update_time + 0.5
-        assert timing.train_time == collect_time + update_time
-        assert timing.train_time_collect == collect_time
-        assert timing.train_time_update == update_time
-        assert timing.test_time == 0.5
-        assert timing.update_speed == update_speed
+    assert CustomTrainer(algorithm, params).run().timing == expected()
 
     # without reset(), there is no test step before the epoch
     trainer = algorithm.create_trainer(params)
     reset_collector_stats()
-    timing = trainer.execute_epoch().info_stat.timing
-    assert timing.train_time == collect_time + update_time
-    assert timing.train_time_collect == collect_time
-    assert timing.test_time == 0.25
-    assert timing.update_speed == update_speed
+    assert trainer.execute_epoch().info_stat.timing == expected(test_time=0.25)
