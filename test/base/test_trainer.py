@@ -1,4 +1,4 @@
-from collections.abc import Callable
+from dataclasses import replace
 from itertools import count
 from types import SimpleNamespace
 
@@ -6,6 +6,7 @@ import gymnasium as gym
 import pytest
 import torch
 
+from test.base.clock import FakeClock
 from test.base.env import MoveToRightEnv
 from tianshou.algorithm import DQN, PPO
 from tianshou.algorithm.algorithm_base import Algorithm
@@ -19,25 +20,6 @@ from tianshou.utils.net.common import Net
 from tianshou.utils.net.discrete import DiscreteActor, DiscreteCritic
 
 
-class _FakeClock:
-    """Only advances with the steps of the collectors, while its wall time goes backwards."""
-
-    def __init__(self) -> None:
-        self.now = 0.0
-
-    def time(self) -> float:
-        return -self.now
-
-    def monotonic(self) -> float:
-        return self.now
-
-    def create_on_step_hook(self, seconds: float) -> Callable[..., None]:
-        def advance(*_: object) -> None:
-            self.now += seconds
-
-        return advance
-
-
 # A coarse clock may not advance at all during training. The update speed is unknown then.
 @pytest.mark.parametrize("training_step_time, update_speed", [(0.25, 8.0), (0.0, 0.0)])
 @pytest.mark.parametrize("on_policy", [False, True])
@@ -47,7 +29,7 @@ def test_training_collect_stats_and_timing(
     update_speed: float,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    clock = _FakeClock()
+    clock = FakeClock()
     monkeypatch.setattr("tianshou.trainer.time", clock)
     monkeypatch.setattr("tianshou.data.collector.time", clock)
     # each update reads this clock when it starts and when it ends, so it takes 0.125 s
@@ -80,12 +62,12 @@ def test_training_collect_stats_and_timing(
         algorithm,
         envs,
         VectorReplayBuffer(100, len(envs)),
-        on_step_hook=clock.create_on_step_hook(training_step_time),
+        on_step_hook=clock.create_hook(training_step_time),
     )
     # the time limit ends each test episode after one step, whatever the untrained policy does
     test_env = DummyVectorEnv([lambda: gym.wrappers.TimeLimit(MoveToRightEnv(size=3), 1)])
     test_collector = Collector[CollectStats](
-        algorithm, test_env, on_step_hook=clock.create_on_step_hook(0.25)
+        algorithm, test_env, on_step_hook=clock.create_hook(0.25)
     )
     collected: list[CollectStats] = []
     collect = collector.collect
@@ -115,11 +97,17 @@ def test_training_collect_stats_and_timing(
     assert len(collected) == 2
     assert epoch_stats.train_collect_stat is collected[-1]
 
-    # the last run keeps the totals of the collectors, but only reports its own time
+    def reset_collector_stats(*_: object) -> None:
+        collector.reset_stat()
+        test_collector.reset_stat()
+
+    # the timing does not depend on the totals in the collectors, which the second run of the
+    # same trainer keeps and the last run resets before each test
     for info_stats in (
         epoch_stats.info_stat,
         algorithm.run_training(params),
         trainer.run(reset_collectors=False),
+        algorithm.run_training(replace(params, test_fn=reset_collector_stats)),
     ):
         timing = info_stats.timing
         # 4 steps of the training environments, and one test step before and after the epoch
@@ -132,7 +120,9 @@ def test_training_collect_stats_and_timing(
         assert timing.update_speed == update_speed
 
     # without reset(), there is no test step before the epoch
-    timing = algorithm.create_trainer(params).execute_epoch().info_stat.timing
+    trainer = algorithm.create_trainer(params)
+    reset_collector_stats()
+    timing = trainer.execute_epoch().info_stat.timing
     assert timing.train_time == timing.train_time_collect == 4 * training_step_time
     assert timing.test_time == 0.25
     assert timing.update_speed == update_speed

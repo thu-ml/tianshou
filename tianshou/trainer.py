@@ -369,8 +369,7 @@ class Trainer(Generic[TAlgorithm, TTrainerParams], ABC):
 
         self._logger = params.logger or LazyLogger()
 
-        self._start_time = time.monotonic()
-        self._set_initial_collector_totals()
+        self._reset_timing()
         self._stat: defaultdict[str, MovAvg] = defaultdict(MovAvg)
         self._start_epoch = 0
 
@@ -396,8 +395,6 @@ class Trainer(Generic[TAlgorithm, TTrainerParams], ABC):
         environment steps collected, and for offline training, it is the total number of environment
         steps that have been sampled from the replay buffer to perform gradient updates.
         """
-
-        self._policy_update_time = 0.0
 
         self._compute_score_fn: Callable[[CollectStats], float] = (
             params.compute_score_fn or self._compute_score_fn_default
@@ -430,16 +427,13 @@ class Trainer(Generic[TAlgorithm, TTrainerParams], ABC):
         if self.params.test_collector is not None:
             self.params.test_collector.reset(reset_buffer=reset_buffer)
 
-    def _set_initial_collector_totals(self) -> None:
-        """Remembers what the collectors have recorded before the run, which its timing leaves out."""
-        self._initial_test_time = 0.0
-        self._initial_train_collect_time = 0.0
-        self._initial_train_collect_step = 0
-        if self.params.test_collector is not None:
-            self._initial_test_time = self.params.test_collector.collect_time
-        if isinstance(self.params, OnlineTrainerParams):
-            self._initial_train_collect_time = self.params.training_collector.collect_time
-            self._initial_train_collect_step = self.params.training_collector.collect_step
+    def _reset_timing(self) -> None:
+        """Starts the timing of a run, which is independent of the statistics in the collectors."""
+        self._start_time = time.monotonic()
+        self._test_time = 0.0
+        self._train_collect_time = 0.0
+        self._train_collect_steps = 0
+        self._policy_update_time = 0.0
 
     def reset(self, reset_collectors: bool = True, reset_collector_buffers: bool = False) -> None:
         """Initializes the training process.
@@ -465,13 +459,10 @@ class Trainer(Generic[TAlgorithm, TTrainerParams], ABC):
 
         self._epoch = self._start_epoch
 
-        self._start_time = time.monotonic()
+        self._reset_timing()
 
         if reset_collectors:
             self._reset_collectors(reset_buffer=reset_collector_buffers)
-
-        self._set_initial_collector_totals()
-        self._policy_update_time = 0.0
 
         # make an initial test step to determine the initial best model
         if self.params.test_collector is not None:
@@ -552,27 +543,17 @@ class Trainer(Generic[TAlgorithm, TTrainerParams], ABC):
             training_collector = None
 
         duration = max(0.0, time.monotonic() - self._start_time)
-        test_time = 0.0
-        update_speed = 0.0
-        train_time_collect = 0.0
-        if test_collector is not None:
-            test_time = test_collector.collect_time - self._initial_test_time
-        train_time = duration - test_time
-
-        if training_collector is not None:
-            train_time_collect = training_collector.collect_time - self._initial_train_collect_time
-            collected_steps = training_collector.collect_step - self._initial_train_collect_step
-            # The training time of a short run can be 0 on a clock with a coarse resolution,
-            # e.g. 16 ms on Windows before Python 3.13.
-            if train_time > 0:
-                update_speed = collected_steps / train_time
+        train_time = duration - self._test_time
+        # The training time of a short run can be 0 on a clock with a coarse resolution,
+        # e.g. 16 ms on Windows before Python 3.13.
+        update_speed = self._train_collect_steps / train_time if train_time > 0 else 0.0
 
         timing_stat = TimingStats(
             total_time=duration,
             train_time=train_time,
-            train_time_collect=train_time_collect,
+            train_time_collect=self._train_collect_time,
             train_time_update=self._policy_update_time,
-            test_time=test_time,
+            test_time=self._test_time,
             update_speed=update_speed,
         )
 
@@ -683,6 +664,7 @@ class Trainer(Generic[TAlgorithm, TTrainerParams], ABC):
         if self.params.test_fn:
             self.params.test_fn(self._epoch, self._env_step)
         result = collector.collect(n_episode=self.params.test_step_num_episodes)
+        self._test_time += result.collect_time
         if self.params.multi_agent_return_reduction:
             rew = self.params.multi_agent_return_reduction(result.returns)
             result.returns = rew
@@ -965,6 +947,8 @@ class OnlineTrainer(
             n_step=self.params.collection_step_num_env_steps,
             n_episode=self.params.collection_step_num_episodes,
         )
+        self._train_collect_time += collect_stats.collect_time
+        self._train_collect_steps += collect_stats.n_collected_steps
         TraceLogger.log(
             log,
             lambda: f"Collected {collect_stats.n_collected_steps} steps, {collect_stats.n_collected_episodes} episodes",
