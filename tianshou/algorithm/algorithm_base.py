@@ -339,16 +339,21 @@ class Policy(nn.Module, ABC):
         obs = np.array(obs)  # convert array-like to array (e.g. LazyFrames)
         obs = obs[None]  # add batch dimension
         obs_batch = cast(ObsBatchProtocol, Batch(obs=obs, info=info))
-        act = self.forward(obs_batch, state=state).act[0]  # remove batch dimension only
-        if isinstance(act, torch.Tensor):
-            act = act.detach().cpu().numpy()
-        if isinstance(self.action_space, gym.spaces.Box):
-            # actors may flatten the action, e.g. to shape (1,) for a scalar action space
-            act = act.reshape(self.action_space.shape)
+        act = self._action_to_numpy(self.forward(obs_batch, state=state).act).squeeze()
+        space = self.action_space
+        if (
+            isinstance(space, Box)
+            and type(self).map_action is Policy.map_action
+            and act.size == np.prod(space.shape)
+        ):
+            # Actors may flatten the action, but scaling needs the shape of the bounds.
+            # Overrides of map_action get the unshaped action, as they may arrange it themselves.
+            act = act.reshape(space.shape)
         act = self.map_action(act)
-        if isinstance(self.action_space, Discrete):
-            # could be an array of shape (), easier to just convert to int
-            act = int(act.item())  # type: ignore
+        if isinstance(space, Discrete):
+            return int(act.item())
+        if isinstance(space, Box | MultiDiscrete):
+            act = act.reshape(space.shape)
         return act
 
     @staticmethod
