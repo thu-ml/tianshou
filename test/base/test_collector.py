@@ -12,10 +12,7 @@ import tqdm
 
 import tianshou.data.collector as collector_module
 from test.base.env import MoveToRightEnv, NXEnv
-from tianshou.algorithm import DQN
 from tianshou.algorithm.algorithm_base import Policy, episode_mc_return_to_go
-from tianshou.algorithm.modelfree.dqn import DiscreteQLearningPolicy
-from tianshou.algorithm.optim import AdamOptimizerFactory
 from tianshou.data import (
     AsyncCollector,
     Batch,
@@ -39,8 +36,6 @@ from tianshou.data.collector import (
 from tianshou.data.types import ObsBatchProtocol, RolloutBatchProtocol
 from tianshou.env import BaseVectorEnv, DummyVectorEnv, SubprocVectorEnv
 from tianshou.env.worker import DummyEnvWorker
-from tianshou.trainer import OffPolicyTrainerParams
-from tianshou.utils.net.common import Net
 
 try:
     import envpool
@@ -138,37 +133,6 @@ def test_collector_rejects_n_step_and_n_episode_together(
     with pytest.raises(ValueError, match="Only one of n_step and n_episode"):
         collector.collect(n_step=n_step, n_episode=n_episode)
     assert len(collector.buffer) == 0
-
-
-def test_trainer_respects_collector_buffer_validation() -> None:
-    algorithm = DQN(
-        policy=DiscreteQLearningPolicy(
-            model=Net(state_shape=1, action_shape=2),
-            action_space=gym.spaces.Discrete(2),
-        ),
-        optim=AdamOptimizerFactory(lr=1e-3),
-    )
-    envs = DummyVectorEnv([lambda: MoveToRightEnv(size=3)])
-    buffer = VectorReplayBuffer(100, len(envs))
-    collector = Collector[CollectStats](algorithm, envs, buffer, raise_on_nan_in_buffer=False)
-    trainer = algorithm.create_trainer(
-        OffPolicyTrainerParams(
-            training_collector=collector,
-            epoch_num_steps=4,
-            collection_step_num_env_steps=4,
-            batch_size=4,
-            show_progress=False,
-        )
-    )
-    trainer.reset()
-    with patch.object(buffer, "hasnull", wraps=buffer.hasnull) as hasnull:
-        trainer.execute_epoch()
-        hasnull.assert_not_called()
-
-    collector.raise_on_nan_in_buffer = True
-    buffer.rew[0] = float("nan")
-    with pytest.raises(MalformedBufferError, match="NaN"):
-        trainer.execute_epoch()
 
 
 def test_collector_retry_after_buffer_error(
@@ -1210,6 +1174,30 @@ class WaitNumDummyEnvWorker(DummyEnvWorker):
         timeout: float | None = None,
     ) -> list[DummyEnvWorker]:
         return workers[:wait_num]
+
+
+@pytest.mark.parametrize(("collector_class", "wait_num"), [(Collector, 2), (AsyncCollector, 1)])
+def test_collector_resumes_after_repairing_nan(
+    collector_class: type[Collector], wait_num: int
+) -> None:
+    envs = BaseVectorEnv([lambda: MoveToRightEnv(size=3)] * 2, WaitNumDummyEnvWorker, wait_num)
+    buffer = VectorReplayBuffer(20, len(envs))
+    collector = collector_class(MaxActionPolicy(), envs, buffer, raise_on_nan_in_buffer=True)
+    with closing(collector):
+        collector.reset()
+        collector.collect(n_step=2)
+        buffer.rew[0] = np.nan
+        with pytest.raises(MalformedBufferError, match="NaN"):
+            collector.collect(n_step=2)
+        assert collector.collect_step == len(buffer) == 4
+
+        buffer.rew[0] = 0
+        collector.collect(n_step=2)
+        assert collector.collect_step == 6
+        assert collector.collect_episode == 2
+        for child in buffer.buffers:
+            np.testing.assert_array_equal(child[:].obs.flatten(), [0, 1, 2])
+            np.testing.assert_array_equal(child[:].obs_next.flatten(), [1, 2, 3])
 
 
 @pytest.mark.parametrize("collector_class", [Collector, AsyncCollector])

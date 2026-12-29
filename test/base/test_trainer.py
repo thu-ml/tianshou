@@ -1,3 +1,5 @@
+from unittest.mock import patch
+
 import gymnasium as gym
 import pytest
 import torch
@@ -9,14 +11,16 @@ from tianshou.algorithm.modelfree.dqn import DiscreteQLearningPolicy
 from tianshou.algorithm.modelfree.reinforce import ProbabilisticActorPolicy
 from tianshou.algorithm.optim import AdamOptimizerFactory
 from tianshou.data import Collector, CollectStats, VectorReplayBuffer
+from tianshou.data.buffer.buffer_base import MalformedBufferError
 from tianshou.env import DummyVectorEnv
-from tianshou.trainer import OffPolicyTrainerParams, OnPolicyTrainerParams
+from tianshou.trainer import OffPolicyTrainerParams, OnPolicyTrainerParams, Trainer
 from tianshou.utils.net.common import Net
 from tianshou.utils.net.discrete import DiscreteActor, DiscreteCritic
 
 
-@pytest.mark.parametrize("on_policy", [False, True])
-def test_execute_epoch_returns_training_collect_stats(on_policy: bool) -> None:
+@pytest.fixture(params=[False, True], ids=["dqn", "ppo"])
+def trainer(request: pytest.FixtureRequest) -> Trainer:
+    on_policy = request.param
     algorithm: Algorithm
     if on_policy:
         net = Net(state_shape=1, hidden_sizes=[4])
@@ -41,15 +45,7 @@ def test_execute_epoch_returns_training_collect_stats(on_policy: bool) -> None:
         )
     envs = DummyVectorEnv([lambda: MoveToRightEnv(size=3) for _ in range(2)])
     collector = Collector[CollectStats](algorithm, envs, VectorReplayBuffer(100, len(envs)))
-    collected: list[CollectStats] = []
-    collect = collector.collect
-
-    def recording_collect(*args, **kwargs):  # type: ignore[no-untyped-def]
-        stats = collect(*args, **kwargs)
-        collected.append(stats)
-        return stats
-
-    collector.collect = recording_collect  # type: ignore[method-assign]
+    request.addfinalizer(collector.close)
     params_cls = OnPolicyTrainerParams if on_policy else OffPolicyTrainerParams
     trainer = algorithm.create_trainer(
         params_cls(
@@ -63,7 +59,39 @@ def test_execute_epoch_returns_training_collect_stats(on_policy: bool) -> None:
         )
     )
     trainer.reset()
-    epoch_stats = trainer.execute_epoch()
+    return trainer
+
+
+def test_execute_epoch_returns_training_collect_stats(trainer: Trainer) -> None:
+    collector = trainer.params.training_collector
+    collected: list[CollectStats] = []
+    collect = collector.collect
+
+    def recording_collect(*args, **kwargs):  # type: ignore[no-untyped-def]
+        stats = collect(*args, **kwargs)
+        collected.append(stats)
+        return stats
+
+    with patch.object(collector, "collect", recording_collect):
+        epoch_stats = trainer.execute_epoch()
 
     assert len(collected) == 2
     assert epoch_stats.train_collect_stat is collected[-1]
+
+
+def test_trainer_respects_collector_buffer_validation(trainer: Trainer) -> None:
+    collector = trainer.params.training_collector
+    buffer = collector.buffer
+    collector.raise_on_nan_in_buffer = False
+    with patch.object(buffer, "hasnull", wraps=buffer.hasnull) as hasnull:
+        trainer.execute_epoch()
+        hasnull.assert_not_called()
+
+        # PPO clears the buffer on update. Collect a row to corrupt for both algorithms.
+        collector.raise_on_nan_in_buffer = True
+        collector.collect(n_step=2)
+        hasnull.assert_called_once_with()
+
+    buffer.rew[0] = float("nan")
+    with pytest.raises(MalformedBufferError, match="NaN"):
+        trainer.execute_epoch()

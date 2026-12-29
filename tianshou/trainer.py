@@ -235,8 +235,9 @@ class OnlineTrainerParams(TrainerParams):
     training_collector: BaseCollector
     """
     the collector with which to gather new data for training in each training step.
-    Set ``raise_on_nan_in_buffer=True`` on the collector to check the entire buffer for
-    NaNs after each collection.
+    Set ``raise_on_nan_in_buffer=True`` on the collector to run ``ReplayBuffer.hasnull()``
+    after each collection. This checks ``buffer[:]``, which excludes incomplete frame
+    stacks when ``sample_avail=True``.
     """
 
     collection_step_num_env_steps: int | None = 2048

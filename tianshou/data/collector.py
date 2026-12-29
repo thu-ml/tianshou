@@ -1131,19 +1131,6 @@ class Collector(BaseCollector[TCollectStats], Generic[TCollectStats]):
         if n_episode:
             self.reset_env(gym_reset_kwargs)
 
-        # Check if we screwed up somewhere
-        if self.raise_on_nan_in_buffer and self.buffer.hasnull():
-            nan_batch = self.buffer.isnull().apply_values_transform(np.sum)
-
-            raise MalformedBufferError(
-                "NaN detected in the buffer. You can drop them with `buffer.dropnull()`. "
-                "This error is most often caused by an incorrect use of `EpisodeRolloutHooks`"
-                "together with the `n_steps` (instead of `n_episodes`) option, or by "
-                "an incorrect implementation of `StepHook`."
-                "Here an overview of the number of NaNs per field: \n"
-                f"{nan_batch}",
-            )
-
         # Step 14
         # update instance-lifetime counters, different from collect_stats
         self.collect_step += step_count
