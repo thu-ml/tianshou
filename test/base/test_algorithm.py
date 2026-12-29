@@ -342,6 +342,7 @@ def test_multi_agent_ppo_keeps_returns_within_each_episode(vector: bool) -> None
         ppo.recompute_adv = True
         for parameter in ppo.critic.parameters():
             torch.nn.init.zeros_(parameter)
+        torch.nn.init.constant_(list(ppo.critic.parameters())[-1], 10.0)
     marl = MultiAgentOnPolicyAlgorithm(algorithms=[ppo_a, ppo_b], env=env)
     buffer = VectorReplayBuffer(10, 2) if vector else ReplayBuffer(5)
 
@@ -353,18 +354,16 @@ def test_multi_agent_ppo_keeps_returns_within_each_episode(vector: bool) -> None
         truncated: bool = False,
         env_id: int = 0,
     ) -> None:
+        obs = Batch(agent_id=[agent], obs=[[0.0]])
         row = Batch(
-            obs=Batch(agent_id=agent, obs=[0.0]),
-            obs_next=Batch(agent_id=agent, obs=[0.0]),
-            act=0,
-            rew=[reward, reward],
-            terminated=terminated,
-            truncated=truncated,
+            obs=obs,
+            obs_next=obs,
+            act=[0],
+            rew=[[reward, reward]],
+            terminated=[terminated],
+            truncated=[truncated],
         )
-        if vector:
-            buffer.add(Batch.stack([row]), buffer_ids=[env_id])
-        else:
-            buffer.add(row)
+        buffer.add(row, buffer_ids=[env_id])
 
     add("b", 99.0, terminated=True)  # overwritten, leaving a wrapped buffer
     add("a", 1.0)
@@ -376,14 +375,85 @@ def test_multi_agent_ppo_keeps_returns_within_each_episode(vector: bool) -> None
         add("a", 6.0, env_id=1)
         add("b", 7.0, env_id=1)
         add("b", 8.0)  # unfinished; only b sees the end of env 0's rollout
+        add("a", 9.0, env_id=1)
     batch, indices = buffer.sample(0)
     result = marl._preprocess_batch(batch, buffer, indices)
-    expected_a = [4.0, 5.0, 6.0] if vector else [1.0, 4.0, 5.0]
-    expected_b = [2.0, 3.0, 8.0, 7.0] if vector else [2.0, 3.0]
-    for agent, ppo, expected in (("a", ppo_a, expected_a), ("b", ppo_b, expected_b)):
-        processed = result[agent]
-        torch.testing.assert_close(processed.returns, torch.tensor(expected), rtol=0, atol=0)
-        torch.testing.assert_close(processed.adv, torch.tensor(expected), rtol=0, atol=0)
-        processed = ppo._add_returns_and_advantages(processed, buffer, ppo._indices)
-        torch.testing.assert_close(processed.returns, torch.tensor(expected), rtol=0, atol=0)
-        torch.testing.assert_close(processed.adv, torch.tensor(expected), rtol=0, atol=0)
+    expected_a = [4.0, 15.0, 25.0, 19.0] if vector else [11.0, 4.0, 15.0]
+    expected_b = [12.0, 13.0, 18.0, 17.0] if vector else [12.0, 13.0]
+
+    def assert_targets() -> None:
+        for agent, expected, terminal_row in (
+            ("a", expected_a, 0 if vector else 1),
+            ("b", expected_b, None),
+        ):
+            processed = result[agent]
+            expected_returns = torch.tensor(expected) + (processed.v_s - 10.0)
+            if terminal_row is not None:
+                expected_returns[terminal_row] = expected[terminal_row]
+            torch.testing.assert_close(processed.returns, expected_returns)
+            torch.testing.assert_close(processed.adv, expected_returns - processed.v_s)
+
+    assert_targets()
+    marl._update_with_batch(result, batch_size=None, repeat=2)
+    assert not torch.all(result["b"].v_s == 10.0)
+    assert_targets()
+
+
+@pytest.mark.parametrize("depth", [1, 2])
+def test_nested_on_policy_managers_keep_outer_episode_ids(depth: int) -> None:
+    env = Mock(agents=["a", "b"], agent_idx={"a": 0, "b": 1})
+    inner_env = Mock(agents=["inner"], agent_idx={"inner": 0})
+    algorithms: list[OnPolicyAlgorithm] = []
+    for _ in env.agents:
+        ppo = make_ppo()
+        ppo.gamma = 0.9
+        ppo.gae_lambda = 1.0
+        for parameter in ppo.critic.parameters():
+            torch.nn.init.zeros_(parameter)
+        algorithm: OnPolicyAlgorithm = ppo
+        for _ in range(depth):
+            algorithm = MultiAgentOnPolicyAlgorithm(algorithms=[algorithm], env=inner_env)
+        algorithms.append(algorithm)
+    marl = MultiAgentOnPolicyAlgorithm(algorithms=algorithms, env=env)
+    buffer = ReplayBuffer(4)
+    for agent, reward in (("a", 0.0), ("b", 0.0), ("a", 10.0), ("b", 0.0)):
+        obs: np.ndarray | Batch = np.array([0.0])
+        for _ in range(depth):
+            obs = Batch(agent_id="inner", obs=obs)
+        obs = Batch(agent_id=agent, obs=obs)
+        buffer.add(
+            Batch(
+                obs=obs,
+                obs_next=obs,
+                act=0,
+                rew=np.full((2,) + (1,) * depth, reward),
+                terminated=agent == "b",
+                truncated=False,
+            )
+        )
+    batch, indices = buffer.sample(0)
+    before = buffer[indices]
+    for _ in range(2):
+        processed = marl._preprocess_batch(batch, buffer, indices)["a"]
+        for _ in range(depth):
+            processed = processed["inner"]
+        torch.testing.assert_close(processed.returns, torch.tensor([0.0, 10.0]))
+        np.testing.assert_array_equal(processed._marl_episode_id, [0, 1])
+        assert batch == before
+        assert buffer[indices] == before
+
+
+def test_single_agent_ppo_accepts_custom_replay_columns() -> None:
+    buffer = create_replay_buffer()
+    ppo, reference = make_ppo(), make_ppo()
+    reference.load_state_dict(ppo.state_dict())
+    expected_batch, indices = buffer.sample(0)
+    expected = reference._preprocess_batch(expected_batch, buffer, indices)
+    for key in ("get", "view", "_marl_episode_id"):
+        buffer.set_array_at_key(np.arange(len(buffer)), key)
+    batch, indices = buffer.sample(0)
+    actual = ppo._preprocess_batch(batch, buffer, indices)
+    torch.testing.assert_close(actual.returns, expected.returns, rtol=0, atol=0)
+    torch.testing.assert_close(actual.adv, expected.adv, rtol=0, atol=0)
+    for key in ("get", "view", "_marl_episode_id"):
+        np.testing.assert_array_equal(actual[key], np.arange(len(buffer)))

@@ -60,7 +60,7 @@ TArrOrActBatch = TypeVar("TArrOrActBatch", bound="np.ndarray | ActBatchProtocol"
 
 
 class _MarlEpisodeIds(np.ndarray):
-    """Episode identifiers attached by the multi-agent on-policy dispatcher."""
+    """Episode identifiers attached by the multi-agent on-policy manager."""
 
 
 @dataclass(kw_only=True)
@@ -791,7 +791,7 @@ class Algorithm(torch.nn.Module, Generic[TPolicy, TTrainerParams], ABC):
 
         end_flag = np.logical_or(batch.terminated, batch.truncated)
         end_flag[np.isin(indices, buffer.unfinished_index())] = True
-        episode_ids = batch.get("_marl_episode_id")
+        episode_ids = getattr(batch, "_marl_episode_id", None)
         if isinstance(episode_ids, _MarlEpisodeIds):
             end_flag[:-1] |= episode_ids[:-1] != episode_ids[1:]
         advantage = _gae(
