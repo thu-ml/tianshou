@@ -169,10 +169,9 @@
   and make the optimizer ascend the loss. If you're resuming the same linear schedule from an
   older checkpoint, check its optimizer's parameter groups after loading. Set any negative
   learning rate to zero before the first update.
-* `Policy.compute_action` returns `Box`, `MultiDiscrete` and `MultiBinary` actions in the shape of
-  the action space. It used to drop every dimension of size 1, so with `action_scaling=False` an
-  action for `Box(-2, 2, (1,))` had shape `()` and `Pendulum-v1` raised an `IndexError`. It now also
-  accepts scalar observations, such as those of a `Discrete` observation space.
+* `Policy.compute_action()` accepts scalar observations and returns actions in the declared shape.
+  Custom `map_action` methods now receive a batch of one, as in `Collector`. To reverse a vector
+  action, use `act[..., ::-1]`.
 
 ## Replay and data collection
 
