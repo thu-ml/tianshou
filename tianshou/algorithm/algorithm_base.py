@@ -331,6 +331,9 @@ class Policy(nn.Module, ABC):
     ) -> np.ndarray | int:
         """Get action as int (for discrete env's) or array (for continuous ones) from an env's observation and info.
 
+        As in :class:`~tianshou.data.Collector`, overrides of :meth:`map_action` get a batch, here
+        with one action.
+
         :param obs: observation from the gym's env.
         :param info: information given by the gym's env.
         :param state: the hidden state of RNN policy, used for recurrent policy.
@@ -340,15 +343,12 @@ class Policy(nn.Module, ABC):
         obs = obs[None]  # add batch dimension
         obs_batch = cast(ObsBatchProtocol, Batch(obs=obs, info=info))
         act = self._action_to_numpy(self.forward(obs_batch, state=state).act)
-        # Remove only the batch dimension, as the action can have its own dimensions of size 1.
-        # Unlike act[0], reshape always returns an array.
-        act = act.reshape(act.shape[1:])
         space = self.action_space
         assert space.shape is not None
         mapper = self.map_action
         if isinstance(space, Box) and mapper == Policy.map_action.__get__(self):
             # Actors may flatten the action, but scaling needs the shape of the bounds.
-            # Overrides of map_action get the unshaped action, as they may arrange it themselves.
+            # Overrides of map_action get the batch unchanged, as they may arrange it themselves.
             if act.size == 1 and self.action_scaling:
                 # With NumPy < 2, scaling a 0-D action keeps the dtype of a float16 space.
                 act = act.reshape(())

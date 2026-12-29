@@ -1,4 +1,3 @@
-from collections.abc import Callable
 from typing import Any
 from unittest.mock import patch
 
@@ -214,10 +213,15 @@ class _RawActionPolicy(Policy):
         return Batch(act=batch.obs)
 
 
-class _ReversingPolicy(_RawActionPolicy):
+class _FlippingPolicy(_RawActionPolicy):
     def map_action(self, act: Any) -> np.ndarray:
-        x = self._action_to_numpy(act)
-        return x[..., ::-1].reshape(*x.shape[:-2], 3, 2)
+        return np.fliplr(act[..., 0]).reshape(-1, 3, 2)
+
+
+class _SwappingPolicy(_RawActionPolicy):
+    def map_action(self, act: Any) -> np.ndarray:
+        # Without the batch dimension, this returns a valid action in the wrong order.
+        return np.fliplr(np.atleast_2d(act)).reshape(*act.shape[:-2], 2)
 
 
 class _OffsetPolicy(_RawActionPolicy):
@@ -227,45 +231,40 @@ class _OffsetPolicy(_RawActionPolicy):
         return shifted
 
 
-@pytest.mark.parametrize(
-    ("policy_class", "instance_mapping", "raw", "space"),
-    [
-        (
-            _ReversingPolicy,
-            None,
-            np.arange(6, dtype=np.float32).reshape(2, 3),
-            gym.spaces.Box(0, 5, (3, 2)),
-        ),
-        (
-            _RawActionPolicy,
-            lambda act: act.swapaxes(-2, -1),
-            np.arange(6, dtype=np.float32).reshape(2, 3),
-            gym.spaces.Box(0, 5, (3, 2)),
-        ),
-        (
-            _RawActionPolicy,
-            lambda act: act[..., ::-1],
-            np.arange(2, dtype=np.float32).reshape(2, 1),
-            gym.spaces.Box(0, 5, (2, 1)),
-        ),
-        (_OffsetPolicy, None, np.array(2), gym.spaces.Discrete(3, start=5)),
-        (_RawActionPolicy, None, np.array([1], dtype=np.int8), gym.spaces.MultiBinary(1)),
-    ],
-    ids=["reversing", "instance_mapping", "size_one_axis", "offset", "one_bit"],
-)
-def test_compute_action_agrees_with_collector(
-    policy_class: type[_RawActionPolicy],
-    instance_mapping: Callable[[np.ndarray], np.ndarray] | None,
-    raw: np.ndarray,
-    space: gym.Space,
-) -> None:
-    policy = policy_class(action_space=space, action_bound_method=None)
-    if instance_mapping is not None:
-        policy.map_action = instance_mapping  # type: ignore
+def _assert_agrees_with_collector(policy: Policy, raw: np.ndarray) -> None:
     action = policy.compute_action(raw)
     # Collector maps the batched raw action.
     np.testing.assert_array_equal(action, policy.map_action(raw[None])[0])
-    assert space.contains(action)
+    assert policy.action_space.contains(action)
+
+
+_FLIP_RAW = np.arange(6, dtype=np.float32).reshape(2, 3, 1)
+_FLIP_SPACE = gym.spaces.Box(0, 5, (3, 2))
+
+
+@pytest.mark.parametrize(
+    ("policy_class", "raw", "space"),
+    [
+        (_FlippingPolicy, _FLIP_RAW, _FLIP_SPACE),
+        (_SwappingPolicy, np.array([[0], [1]], dtype=np.float32), gym.spaces.Box(0, 1, (2,))),
+        (_OffsetPolicy, np.array(2), gym.spaces.Discrete(3, start=5)),
+        (_RawActionPolicy, np.array([1], dtype=np.int8), gym.spaces.MultiBinary(1)),
+    ],
+    ids=["flipping", "swapping", "offset", "one_bit"],
+)
+def test_compute_action_agrees_with_collector(
+    policy_class: type[_RawActionPolicy], raw: np.ndarray, space: gym.Space
+) -> None:
+    scaling = isinstance(space, gym.spaces.Box)
+    policy = policy_class(space, action_scaling=scaling, action_bound_method=None)
+    _assert_agrees_with_collector(policy, raw)
+
+
+def test_compute_action_uses_instance_mapping() -> None:
+    policy = _RawActionPolicy(_FLIP_SPACE, action_scaling=True, action_bound_method=None)
+    mapping = _FlippingPolicy(_FLIP_SPACE, action_scaling=True, action_bound_method=None).map_action
+    with patch.object(policy, "map_action", mapping):
+        _assert_agrees_with_collector(policy, _FLIP_RAW)
 
 
 def test_compute_action_rejects_masked_discrete_action() -> None:
