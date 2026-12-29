@@ -331,22 +331,31 @@ class Policy(nn.Module, ABC):
     ) -> np.ndarray | int:
         """Get action as int (for discrete env's) or array (for continuous ones) from an env's observation and info.
 
+        As in :class:`~tianshou.data.Collector`, overrides of :meth:`map_action` get a batch, here
+        with one action.
+
         :param obs: observation from the gym's env.
         :param info: information given by the gym's env.
         :param state: the hidden state of RNN policy, used for recurrent policy.
         :return: action as int (for discrete env's) or array (for continuous ones).
         """
         obs = np.array(obs)  # convert array-like to array (e.g. LazyFrames)
-        obs = obs[None, :]  # add batch dimension
+        obs = obs[None]  # add batch dimension
         obs_batch = cast(ObsBatchProtocol, Batch(obs=obs, info=info))
-        act = self.forward(obs_batch, state=state).act.squeeze()
-        if isinstance(act, torch.Tensor):
-            act = act.detach().cpu().numpy()
-        act = self.map_action(act)
-        if isinstance(self.action_space, Discrete):
-            # could be an array of shape (), easier to just convert to int
-            act = int(act)  # type: ignore
-        return act
+        act = self._action_to_numpy(self.forward(obs_batch, state=state).act)
+        space = self.action_space
+        assert space.shape is not None
+        mapper = self.map_action
+        if isinstance(space, Box) and mapper == Policy.map_action.__get__(self):
+            # Actors may flatten the action, but scaling needs the shape of the bounds.
+            # Overrides of map_action get the batch unchanged, as they may arrange it themselves.
+            if act.size == 1 and self.action_scaling:
+                # With NumPy < 2, scaling a 0-D action keeps the dtype of a float16 space.
+                act = act.reshape(())
+            elif act.size == np.prod(space.shape):
+                act = act.reshape(space.shape)
+        mapped = np.reshape(mapper(act), space.shape)
+        return int(mapped) if isinstance(space, Discrete) else mapped
 
     @staticmethod
     def _compile() -> None:

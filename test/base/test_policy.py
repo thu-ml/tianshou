@@ -1,3 +1,4 @@
+from typing import Any
 from unittest.mock import patch
 
 import gymnasium as gym
@@ -9,9 +10,12 @@ from torch.distributions import Categorical, Distribution, Independent, Normal
 from test.base.env import MoveToRightEnv
 from tianshou.algorithm import PPO
 from tianshou.algorithm.algorithm_base import (
+    Policy,
     RandomActionPolicy,
     episode_mc_return_to_go,
 )
+from tianshou.algorithm.modelbased.psrl import PSRLPolicy
+from tianshou.algorithm.modelfree.bdqn import BDQNPolicy
 from tianshou.algorithm.modelfree.c51 import C51Policy
 from tianshou.algorithm.modelfree.reinforce import ProbabilisticActorPolicy
 from tianshou.algorithm.modelfree.sac import SACPolicy
@@ -20,7 +24,7 @@ from tianshou.algorithm.optim import AdamOptimizerFactory
 from tianshou.data import Batch, Collector, CollectStats, VectorReplayBuffer
 from tianshou.env import DummyVectorEnv
 from tianshou.exploration import GaussianNoise
-from tianshou.utils.net.common import Net
+from tianshou.utils.net.common import BranchingNet, Net
 from tianshou.utils.net.continuous import ContinuousActorProbabilistic, ContinuousCritic
 from tianshou.utils.net.discrete import DiscreteActor, NoisyLinear
 from tianshou.utils.torch_utils import policy_within_training_step
@@ -154,6 +158,142 @@ class TestPolicyBasics:
         action_batch = policy(Batch(obs=np.zeros((10, 2))))
         assert action_batch.act.shape == (10, 3)
         assert len(set(map(_to_hashable, action_batch.act))) > 1
+
+
+def _zero_action_policy(
+    action_space: gym.spaces.Box, action_scaling: bool, action_shape: int | tuple[int, ...]
+) -> SACPolicy:
+    # max_action=0 makes the raw action zero, which scaling maps to the middle of the bounds.
+    actor = ContinuousActorProbabilistic(
+        preprocess_net=Net(state_shape=3), action_shape=action_shape, max_action=0.0
+    )
+    return SACPolicy(actor=actor, action_space=action_space, action_scaling=action_scaling)
+
+
+@pytest.mark.parametrize("action_scaling", [True, False])
+def test_compute_action_steps_pendulum(action_scaling: bool) -> None:
+    env = gym.make("Pendulum-v1")
+    assert isinstance(env.action_space, gym.spaces.Box)
+    policy = _zero_action_policy(env.action_space, action_scaling, action_shape=1)
+    obs, _ = env.reset(seed=0)
+    action = policy.compute_action(obs)
+    assert np.shape(action) == (1,)
+    env.step(action)
+
+
+@pytest.mark.parametrize("action_scaling", [True, False])
+@pytest.mark.parametrize("shape", [(), (1,), (2, 1), (2, 3)])
+def test_compute_action_matches_box(shape: tuple[int, ...], action_scaling: bool) -> None:
+    low = np.arange(np.prod(shape), dtype=np.float32).reshape(shape)
+    policy = _zero_action_policy(gym.spaces.Box(low, low + 2), action_scaling, action_shape=shape)
+    action = policy.compute_action(np.zeros(3))
+    assert np.shape(action) == shape
+    np.testing.assert_array_equal(action, low + 1 if action_scaling else np.zeros(shape))
+
+
+def test_compute_action_scales_one_value_to_all_bounds() -> None:
+    low = np.arange(3, dtype=np.float32)
+    policy = _zero_action_policy(gym.spaces.Box(low, low + 2), action_scaling=True, action_shape=1)
+    np.testing.assert_array_equal(policy.compute_action(np.zeros(3)), low + 1)
+
+
+@pytest.mark.skipif(
+    np.lib.NumpyVersion(np.__version__) >= "2.0.0", reason="scaling returns float32 with NumPy 2"
+)
+def test_compute_action_keeps_float16() -> None:
+    action_space = gym.spaces.Box(-1, 1, (1,), dtype=np.float16)
+    policy = _zero_action_policy(action_space, action_scaling=True, action_shape=1)
+    assert action_space.contains(policy.compute_action(np.zeros(3)))
+
+
+class _RawActionPolicy(Policy):
+    """Uses the observation as the raw action."""
+
+    def forward(self, batch: Any, state: Any = None, **kwargs: Any) -> Any:
+        return Batch(act=batch.obs)
+
+
+class _FlippingPolicy(_RawActionPolicy):
+    def map_action(self, act: Any) -> np.ndarray:
+        return np.fliplr(act[..., 0]).reshape(-1, 3, 2)
+
+
+class _SwappingPolicy(_RawActionPolicy):
+    def map_action(self, act: Any) -> np.ndarray:
+        # Without the batch dimension, this returns a valid action in the wrong order.
+        return np.fliplr(np.atleast_2d(act)).reshape(*act.shape[:-2], 2)
+
+
+class _OffsetPolicy(_RawActionPolicy):
+    def map_action(self, act: Any) -> np.ndarray:
+        shifted = act.copy()
+        shifted[...] += 5
+        return shifted
+
+
+def _assert_agrees_with_collector(policy: Policy, raw: np.ndarray) -> None:
+    action = policy.compute_action(raw)
+    # Collector maps the batched raw action.
+    np.testing.assert_array_equal(action, policy.map_action(raw[None])[0])
+    assert policy.action_space.contains(action)
+
+
+_FLIP_RAW = np.arange(6, dtype=np.float32).reshape(2, 3, 1)
+_FLIP_SPACE = gym.spaces.Box(0, 5, (3, 2))
+
+
+@pytest.mark.parametrize(
+    ("policy_class", "raw", "space"),
+    [
+        (_FlippingPolicy, _FLIP_RAW, _FLIP_SPACE),
+        (_SwappingPolicy, np.array([[0], [1]], dtype=np.float32), gym.spaces.Box(0, 1, (2,))),
+        (_OffsetPolicy, np.array(2), gym.spaces.Discrete(3, start=5)),
+        (_RawActionPolicy, np.array([1], dtype=np.int8), gym.spaces.MultiBinary(1)),
+    ],
+    ids=["flipping", "swapping", "offset", "one_bit"],
+)
+def test_compute_action_agrees_with_collector(
+    policy_class: type[_RawActionPolicy], raw: np.ndarray, space: gym.Space
+) -> None:
+    scaling = isinstance(space, gym.spaces.Box)
+    policy = policy_class(space, action_scaling=scaling, action_bound_method=None)
+    _assert_agrees_with_collector(policy, raw)
+
+
+def test_compute_action_uses_instance_mapping() -> None:
+    policy = _RawActionPolicy(_FLIP_SPACE, action_scaling=True, action_bound_method=None)
+    mapping = _FlippingPolicy(_FLIP_SPACE, action_scaling=True, action_bound_method=None).map_action
+    with patch.object(policy, "map_action", mapping):
+        _assert_agrees_with_collector(policy, _FLIP_RAW)
+
+
+def test_compute_action_rejects_masked_discrete_action() -> None:
+    policy = _RawActionPolicy(action_space=gym.spaces.Discrete(3), action_bound_method=None)
+    policy.map_action = lambda act: np.ma.masked_equal(act, 2)  # type: ignore
+    assert policy.compute_action(np.array(1)) == 1
+    with pytest.raises(np.ma.MaskError):
+        policy.compute_action(np.array(2))
+
+
+@pytest.mark.parametrize("nvec", [[3], np.array(3)], ids=["vector", "scalar"])
+def test_compute_action_matches_multi_discrete(nvec: list[int] | np.ndarray) -> None:
+    action_space = gym.spaces.MultiDiscrete(nvec)
+    policy = BDQNPolicy(
+        model=BranchingNet(state_shape=2, action_per_branch=3), action_space=action_space
+    )
+    assert action_space.contains(policy.compute_action(np.zeros(2)))
+
+
+def test_compute_action_with_discrete_observation() -> None:
+    policy = PSRLPolicy(
+        trans_count_prior=np.ones((2, 2, 2)),
+        rew_mean_prior=np.eye(2),
+        rew_std_prior=np.zeros((2, 2)),
+        action_space=gym.spaces.Discrete(2),
+        discount_factor=0.0,
+    )
+    # A Discrete observation space yields scalar observations. Each state rewards its own action.
+    assert [policy.compute_action(state) for state in np.arange(2)] == [0, 1]
 
 
 @pytest.mark.parametrize("action_scaling", [True, False])
