@@ -339,22 +339,23 @@ class Policy(nn.Module, ABC):
         obs = np.array(obs)  # convert array-like to array (e.g. LazyFrames)
         obs = obs[None]  # add batch dimension
         obs_batch = cast(ObsBatchProtocol, Batch(obs=obs, info=info))
-        act = self._action_to_numpy(self.forward(obs_batch, state=state).act).squeeze()
+        act = self._action_to_numpy(self.forward(obs_batch, state=state).act)
+        # Remove only the batch dimension, as the action can have its own dimensions of size 1.
+        # Unlike act[0], reshape always returns an array.
+        act = act.reshape(act.shape[1:])
         space = self.action_space
-        if (
-            isinstance(space, Box)
-            and type(self).map_action is Policy.map_action
-            and act.size == np.prod(space.shape)
-        ):
+        assert space.shape is not None
+        mapper = self.map_action
+        if isinstance(space, Box) and mapper == Policy.map_action.__get__(self):
             # Actors may flatten the action, but scaling needs the shape of the bounds.
             # Overrides of map_action get the unshaped action, as they may arrange it themselves.
-            act = act.reshape(space.shape)
-        act = self.map_action(act)
-        if isinstance(space, Discrete):
-            return int(act.item())
-        if isinstance(space, Box | MultiDiscrete):
-            act = act.reshape(space.shape)
-        return act
+            if act.size == 1 and self.action_scaling:
+                # With NumPy < 2, scaling a 0-D action keeps the dtype of a float16 space.
+                act = act.reshape(())
+            elif act.size == np.prod(space.shape):
+                act = act.reshape(space.shape)
+        mapped = np.reshape(mapper(act), space.shape)
+        return int(mapped) if isinstance(space, Discrete) else mapped
 
     @staticmethod
     def _compile() -> None:

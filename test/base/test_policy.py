@@ -1,3 +1,4 @@
+from collections.abc import Callable
 from typing import Any
 from unittest.mock import patch
 
@@ -197,22 +198,29 @@ def test_compute_action_scales_one_value_to_all_bounds() -> None:
     np.testing.assert_array_equal(policy.compute_action(np.zeros(3)), low + 1)
 
 
-class _FixedActionPolicy(Policy):
-    def __init__(self, raw_action: np.ndarray, action_space: gym.Space) -> None:
-        super().__init__(action_space=action_space, action_scaling=False, action_bound_method=None)
-        self.raw_action = raw_action
+@pytest.mark.skipif(
+    np.lib.NumpyVersion(np.__version__) >= "2.0.0", reason="scaling returns float32 with NumPy 2"
+)
+def test_compute_action_keeps_float16() -> None:
+    action_space = gym.spaces.Box(-1, 1, (1,), dtype=np.float16)
+    policy = _zero_action_policy(action_space, action_scaling=True, action_shape=1)
+    assert action_space.contains(policy.compute_action(np.zeros(3)))
+
+
+class _RawActionPolicy(Policy):
+    """Uses the observation as the raw action."""
 
     def forward(self, batch: Any, state: Any = None, **kwargs: Any) -> Any:
-        return Batch(act=self.raw_action[None])
+        return Batch(act=batch.obs)
 
 
-class _ReversingPolicy(_FixedActionPolicy):
+class _ReversingPolicy(_RawActionPolicy):
     def map_action(self, act: Any) -> np.ndarray:
         x = self._action_to_numpy(act)
         return x[..., ::-1].reshape(*x.shape[:-2], 3, 2)
 
 
-class _OffsetPolicy(_FixedActionPolicy):
+class _OffsetPolicy(_RawActionPolicy):
     def map_action(self, act: Any) -> np.ndarray:
         shifted = act.copy()
         shifted[...] += 5
@@ -220,19 +228,52 @@ class _OffsetPolicy(_FixedActionPolicy):
 
 
 @pytest.mark.parametrize(
-    "policy",
+    ("policy_class", "instance_mapping", "raw", "space"),
     [
-        _ReversingPolicy(np.arange(6.0).reshape(2, 3), gym.spaces.Box(0.0, 5.0, shape=(3, 2))),
-        _OffsetPolicy(np.array(2), gym.spaces.Discrete(3, start=5)),
+        (
+            _ReversingPolicy,
+            None,
+            np.arange(6, dtype=np.float32).reshape(2, 3),
+            gym.spaces.Box(0, 5, (3, 2)),
+        ),
+        (
+            _RawActionPolicy,
+            lambda act: act.swapaxes(-2, -1),
+            np.arange(6, dtype=np.float32).reshape(2, 3),
+            gym.spaces.Box(0, 5, (3, 2)),
+        ),
+        (
+            _RawActionPolicy,
+            lambda act: act[..., ::-1],
+            np.arange(2, dtype=np.float32).reshape(2, 1),
+            gym.spaces.Box(0, 5, (2, 1)),
+        ),
+        (_OffsetPolicy, None, np.array(2), gym.spaces.Discrete(3, start=5)),
+        (_RawActionPolicy, None, np.array([1], dtype=np.int8), gym.spaces.MultiBinary(1)),
     ],
-    ids=["reversing", "offset"],
+    ids=["reversing", "instance_mapping", "size_one_axis", "offset", "one_bit"],
 )
-def test_compute_action_agrees_with_collector_for_custom_mapping(
-    policy: _FixedActionPolicy,
+def test_compute_action_agrees_with_collector(
+    policy_class: type[_RawActionPolicy],
+    instance_mapping: Callable[[np.ndarray], np.ndarray] | None,
+    raw: np.ndarray,
+    space: gym.Space,
 ) -> None:
+    policy = policy_class(action_space=space, action_bound_method=None)
+    if instance_mapping is not None:
+        policy.map_action = instance_mapping  # type: ignore
+    action = policy.compute_action(raw)
     # Collector maps the batched raw action.
-    expected = policy.map_action(policy.raw_action[None])[0]
-    np.testing.assert_array_equal(policy.compute_action(np.zeros(1)), expected)
+    np.testing.assert_array_equal(action, policy.map_action(raw[None])[0])
+    assert space.contains(action)
+
+
+def test_compute_action_rejects_masked_discrete_action() -> None:
+    policy = _RawActionPolicy(action_space=gym.spaces.Discrete(3), action_bound_method=None)
+    policy.map_action = lambda act: np.ma.masked_equal(act, 2)  # type: ignore
+    assert policy.compute_action(np.array(1)) == 1
+    with pytest.raises(np.ma.MaskError):
+        policy.compute_action(np.array(2))
 
 
 @pytest.mark.parametrize("nvec", [[3], np.array(3)], ids=["vector", "scalar"])
