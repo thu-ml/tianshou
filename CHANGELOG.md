@@ -2,6 +2,10 @@
 
 ## Algorithms and training
 
+* Multi-agent on-policy returns and advantages now stop at episode and environment boundaries,
+  including when the last recorded turn belongs to another agent. This also applies when PPO
+  recomputes advantages. Per-transition rewards and value bootstrapping keep their existing semantics.
+
 * `C51Policy`, and thus `RainbowDQN`, now uses the noise of `NoisyLinear` layers when collecting
   training data. The collector computes actions in eval mode, in which these layers only use their
   mean weights, so noisy networks never explored: with `eps_training=0`, training data was collected

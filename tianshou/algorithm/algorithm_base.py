@@ -59,6 +59,10 @@ logger = logging.getLogger(__name__)
 TArrOrActBatch = TypeVar("TArrOrActBatch", bound="np.ndarray | ActBatchProtocol")
 
 
+class _MarlEpisodeIds(np.ndarray):
+    """Episode identifiers attached by the multi-agent on-policy dispatcher."""
+
+
 @dataclass(kw_only=True)
 class TrainingStats(DataclassPPrintMixin):
     _non_loss_fields = ("train_time", "smoothed_loss")
@@ -787,6 +791,9 @@ class Algorithm(torch.nn.Module, Generic[TPolicy, TTrainerParams], ABC):
 
         end_flag = np.logical_or(batch.terminated, batch.truncated)
         end_flag[np.isin(indices, buffer.unfinished_index())] = True
+        episode_ids = batch.get("_marl_episode_id")
+        if isinstance(episode_ids, _MarlEpisodeIds):
+            end_flag[:-1] |= episode_ids[:-1] != episode_ids[1:]
         advantage = _gae(
             v_s, v_s_, rew, end_flag, _to_numba_scalar(gamma), _to_numba_scalar(gae_lambda)
         )

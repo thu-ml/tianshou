@@ -12,6 +12,7 @@ from tianshou.algorithm.algorithm_base import (
     OnPolicyAlgorithm,
     Policy,
     TrainingStats,
+    _MarlEpisodeIds,
 )
 from tianshou.data import Batch, ReplayBuffer
 from tianshou.data.batch import BatchProtocol, IndexType
@@ -207,6 +208,8 @@ class MARLDispatcher(Generic[TAlgorithm]):
         batch: MAPRolloutBatchProtocol,
         buffer: ReplayBuffer,
         indices: np.ndarray,
+        *,
+        episode_ids: np.ndarray | None = None,
     ) -> MAPRolloutBatchProtocol:
         """Dispatch batch data from `obs.agent_id` to every algorithm's processing function.
 
@@ -232,6 +235,8 @@ class MARLDispatcher(Generic[TAlgorithm]):
                 results[agent] = cast(RolloutBatchProtocol, Batch())
                 continue
             tmp_batch, tmp_indice = batch[agent_index], indices[agent_index]
+            if episode_ids is not None:
+                tmp_batch._marl_episode_id = episode_ids[agent_index].view(_MarlEpisodeIds)
             if has_rew:
                 tmp_batch.rew = tmp_batch.rew[:, self.agent_idx[agent]]
                 buffer._meta.rew = save_rew[:, self.agent_idx[agent]]
@@ -340,7 +345,11 @@ class MultiAgentOnPolicyAlgorithm(OnPolicyAlgorithm[MultiAgentPolicy]):
         indices: np.ndarray,
     ) -> RolloutBatchProtocol:
         batch = cast(MAPRolloutBatchProtocol, batch)
-        return self._dispatcher.dispatch_process_fn(batch, buffer, indices)
+        # Find boundaries before filtering out the other agents' turns.
+        episode_ends = batch.done[:-1] | np.isin(indices[:-1], buffer.unfinished_index())
+        episode_ids = np.zeros_like(indices)
+        np.cumsum(episode_ends, out=episode_ids[1:])
+        return self._dispatcher.dispatch_process_fn(batch, buffer, indices, episode_ids=episode_ids)
 
     def _update_with_batch(
         self, batch: RolloutBatchProtocol, batch_size: int | None, repeat: int

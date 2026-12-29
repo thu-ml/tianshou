@@ -24,7 +24,7 @@ from tianshou.algorithm.multiagent.marl import (
     MultiAgentPolicy,
 )
 from tianshou.algorithm.optim import AdamOptimizerFactory, LRSchedulerFactoryLinear
-from tianshou.data import Batch, ReplayBuffer
+from tianshou.data import Batch, ReplayBuffer, VectorReplayBuffer
 from tianshou.data.types import RolloutBatchProtocol
 from tianshou.utils.net.common import Net
 from tianshou.utils.net.discrete import DiscreteActor, DiscreteCritic, IntrinsicCuriosityModule
@@ -330,3 +330,60 @@ def test_load_state_dict_without_optimizer_states_keeps_initial_lr_schedule() ->
     assert optimizer.param_groups[0]["lr"] == pytest.approx(2e-4)
     # the outer algorithm's optimizer and scheduler are restored (3e-4 -> 2e-4 -> 1e-4)
     assert resumed.lr_schedulers[0].optimizer.param_groups[0]["lr"] == pytest.approx(1e-4)
+
+
+@pytest.mark.parametrize("vector", [False, True])
+def test_multi_agent_ppo_keeps_returns_within_each_episode(vector: bool) -> None:
+    env = Mock(agents=["a", "b"], agent_idx={"a": 0, "b": 1})
+    ppo_a, ppo_b = make_ppo(), make_ppo()
+    for ppo in (ppo_a, ppo_b):
+        ppo.gamma = 1.0
+        ppo.gae_lambda = 1.0
+        ppo.recompute_adv = True
+        for parameter in ppo.critic.parameters():
+            torch.nn.init.zeros_(parameter)
+    marl = MultiAgentOnPolicyAlgorithm(algorithms=[ppo_a, ppo_b], env=env)
+    buffer = VectorReplayBuffer(10, 2) if vector else ReplayBuffer(5)
+
+    def add(
+        agent: str,
+        reward: float,
+        *,
+        terminated: bool = False,
+        truncated: bool = False,
+        env_id: int = 0,
+    ) -> None:
+        row = Batch(
+            obs=Batch(agent_id=agent, obs=[0.0]),
+            obs_next=Batch(agent_id=agent, obs=[0.0]),
+            act=0,
+            rew=[reward, reward],
+            terminated=terminated,
+            truncated=truncated,
+        )
+        if vector:
+            buffer.add(Batch.stack([row]), buffer_ids=[env_id])
+        else:
+            buffer.add(row)
+
+    add("b", 99.0, terminated=True)  # overwritten, leaving a wrapped buffer
+    add("a", 1.0)
+    add("b", 2.0, truncated=True)
+    add("b", 3.0)
+    add("a", 4.0, terminated=True)
+    add("a", 5.0)
+    if vector:
+        add("a", 6.0, env_id=1)
+        add("b", 7.0, env_id=1)
+        add("b", 8.0)  # unfinished; only b sees the end of env 0's rollout
+    batch, indices = buffer.sample(0)
+    result = marl._preprocess_batch(batch, buffer, indices)
+    expected_a = [4.0, 5.0, 6.0] if vector else [1.0, 4.0, 5.0]
+    expected_b = [2.0, 3.0, 8.0, 7.0] if vector else [2.0, 3.0]
+    for agent, ppo, expected in (("a", ppo_a, expected_a), ("b", ppo_b, expected_b)):
+        processed = result[agent]
+        torch.testing.assert_close(processed.returns, torch.tensor(expected), rtol=0, atol=0)
+        torch.testing.assert_close(processed.adv, torch.tensor(expected), rtol=0, atol=0)
+        processed = ppo._add_returns_and_advantages(processed, buffer, ppo._indices)
+        torch.testing.assert_close(processed.returns, torch.tensor(expected), rtol=0, atol=0)
+        torch.testing.assert_close(processed.adv, torch.tensor(expected), rtol=0, atol=0)
