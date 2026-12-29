@@ -877,6 +877,9 @@ class KeepReplayPrioritiesMixin:
 
     After the update, the batch of such an algorithm still holds the importance weights from
     sampling. :meth:`Algorithm._postprocess_batch` would write them to the buffer as priorities.
+
+    A subclass of such an algorithm that does compute priorities, and stores them in `batch.weight`,
+    can restore the default with ``_postprocess_batch = Algorithm._postprocess_batch``.
     """
 
     def _postprocess_batch(

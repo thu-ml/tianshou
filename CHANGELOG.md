@@ -78,6 +78,10 @@
   hook. DQN can update replay priorities, and custom hooks also run on ordinary buffers.
 * With stacked frames, multi-agent updates now give each transition only to the agent that acted
   in it. Algorithms without TD errors, such as PPO, no longer overwrite replay priorities.
+  A subclass of `Reinforce`, `A2C`, `PPO`, `NPG`, `TRPO`, `GAIL`, `PSRL` or
+  `OffPolicyImitationLearning` that writes its own priorities to `batch.weight` must now set
+  `_postprocess_batch = Algorithm._postprocess_batch`; calling `super()` has no effect. Direct
+  subclasses of `ActorCriticOnPolicyAlgorithm` are not affected.
 * `MultiAgentPolicy` now collects training data with each agent's training settings.
   DQN agents use `eps_training`, and agents with `deterministic_eval` can still sample actions.
   Custom loops can use `with policy.within_training_step():`. The existing

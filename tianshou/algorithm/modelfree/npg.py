@@ -7,7 +7,7 @@ import torch.nn.functional as F
 from torch import nn
 from torch.distributions import kl_divergence
 
-from tianshou.algorithm.algorithm_base import TrainingStats
+from tianshou.algorithm.algorithm_base import KeepReplayPrioritiesMixin, TrainingStats
 from tianshou.algorithm.modelfree.a2c import ActorCriticOnPolicyAlgorithm
 from tianshou.algorithm.modelfree.reinforce import ProbabilisticActorPolicy
 from tianshou.algorithm.optim import OptimizerFactory
@@ -24,7 +24,7 @@ class NPGTrainingStats(TrainingStats):
     kl: SequenceSummaryStats
 
 
-class NPG(ActorCriticOnPolicyAlgorithm):
+class NPG(KeepReplayPrioritiesMixin, ActorCriticOnPolicyAlgorithm):
     """Implementation of Natural Policy Gradient.
 
     https://proceedings.neurips.cc/paper/2001/file/4b86abe48d358ecf194c56c69108433e-Paper.pdf

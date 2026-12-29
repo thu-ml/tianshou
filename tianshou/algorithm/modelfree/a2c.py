@@ -30,9 +30,7 @@ class A2CTrainingStats(TrainingStats):
     gradient_steps: int
 
 
-class ActorCriticOnPolicyAlgorithm(
-    KeepReplayPrioritiesMixin, OnPolicyAlgorithm[ProbabilisticActorPolicy], ABC
-):
+class ActorCriticOnPolicyAlgorithm(OnPolicyAlgorithm[ProbabilisticActorPolicy], ABC):
     """Abstract base class for actor-critic algorithms that use generalized advantage estimation (GAE)."""
 
     def __init__(
@@ -156,7 +154,7 @@ class ActorCriticOnPolicyAlgorithm(
         return cast(BatchWithAdvantagesProtocol, batch)
 
 
-class A2C(ActorCriticOnPolicyAlgorithm):
+class A2C(KeepReplayPrioritiesMixin, ActorCriticOnPolicyAlgorithm):
     """Implementation of (synchronous) Advantage Actor-Critic (A2C). arXiv:1602.01783."""
 
     def __init__(

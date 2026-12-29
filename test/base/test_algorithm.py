@@ -1,4 +1,5 @@
 from collections.abc import Callable
+from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -20,6 +21,7 @@ from tianshou.algorithm.imitation.imitation_base import (
     ImitationPolicy,
     OffPolicyImitationLearning,
 )
+from tianshou.algorithm.modelfree.a2c import ActorCriticOnPolicyAlgorithm
 from tianshou.algorithm.modelfree.dqn import DiscreteQLearningPolicy
 from tianshou.algorithm.modelfree.reinforce import ProbabilisticActorPolicy
 from tianshou.algorithm.multiagent.marl import (
@@ -28,7 +30,10 @@ from tianshou.algorithm.multiagent.marl import (
     MultiAgentPolicy,
 )
 from tianshou.algorithm.optim import AdamOptimizerFactory, LRSchedulerFactoryLinear
-from tianshou.algorithm.random import MARLRandomDiscreteMaskedOffPolicyAlgorithm
+from tianshou.algorithm.random import (
+    MARLRandomDiscreteMaskedOffPolicyAlgorithm,
+    MARLRandomTrainingStats,
+)
 from tianshou.data import Batch, PrioritizedReplayBuffer, ReplayBuffer
 from tianshou.data.types import RolloutBatchProtocol
 from tianshou.utils.net.common import Net
@@ -42,7 +47,7 @@ def scheduled_adam() -> AdamOptimizerFactory:
     )
 
 
-def make_ppo() -> PPO:
+def make_actor_critic() -> tuple[ProbabilisticActorPolicy, DiscreteCritic]:
     net = Net(state_shape=1, hidden_sizes=[4])
     policy = ProbabilisticActorPolicy(
         actor=DiscreteActor(preprocess_net=net, action_shape=2),
@@ -50,7 +55,12 @@ def make_ppo() -> PPO:
         action_space=gym.spaces.Discrete(2),
         action_scaling=False,
     )
-    return PPO(policy=policy, critic=DiscreteCritic(preprocess_net=net), optim=scheduled_adam())
+    return policy, DiscreteCritic(preprocess_net=net)
+
+
+def make_ppo() -> PPO:
+    policy, critic = make_actor_critic()
+    return PPO(policy=policy, critic=critic, optim=scheduled_adam())
 
 
 def make_dqn(optim: AdamOptimizerFactory | None = None, state_shape: int = 1) -> DQN:
@@ -227,21 +237,32 @@ def make_multi_agent(
     )
 
 
+def add_episode(buffer: ReplayBuffer, agents: list[str], rewards: list[list[float]]) -> None:
+    """Adds an episode with one transition, whose TD error is its reward if all Q-values are 0,
+    per given agent.
+    """
+    for i, (agent_id, rew) in enumerate(zip(agents, rewards, strict=True)):
+        obs = Batch(agent_id=agent_id, obs=[i])
+        done = i == len(agents) - 1
+        buffer.add(Batch(obs=obs, obs_next=obs, act=0, rew=rew, terminated=done, truncated=False))
+
+
 def update_agents(
     marl: MultiAgentOnPolicyAlgorithm | MultiAgentOffPolicyAlgorithm, active_agents: list[str]
-) -> None:
-    """Performs one update of the multi-agent algorithm with transitions of the given agents."""
-    buffer = ReplayBuffer(size=2 * len(active_agents))
-    for i, agent_id in enumerate(active_agents * 2):
-        obs = Batch(agent_id=agent_id, obs=[i])
-        buffer.add(
-            Batch(obs=obs, obs_next=obs, act=0, rew=[1.0] * 3, terminated=True, truncated=False)
-        )
+) -> ReplayBuffer:
+    """Performs one update of the multi-agent algorithm with two transitions per given agent.
+
+    :return: the buffer with the transitions
+    """
+    agents = active_agents * 2
+    buffer = ReplayBuffer(size=len(agents))
+    add_episode(buffer, agents, [[1.0] * len(marl.policy.policies)] * len(agents))
     with policy_within_training_step(marl.policy):
         if isinstance(marl, MultiAgentOnPolicyAlgorithm):
             marl.update(buffer, batch_size=2, repeat=2)
         else:
             marl.update(buffer, sample_size=0)
+    return buffer
 
 
 @pytest.mark.parametrize("on_policy", [True, False], ids=["ppo", "dqn"])
@@ -261,13 +282,6 @@ def test_multi_agent_steps_schedulers_once_per_updated_algorithm(on_policy: bool
         assert lrs == pytest.approx([shared_lr] * 3 + [other_lr])
 
 
-def add_transitions(buffer: ReplayBuffer, agents: list[str], rewards: list[list[float]]) -> None:
-    """Adds a terminal transition, whose TD error is its reward if all Q-values are 0, per agent."""
-    for i, (agent_id, rew) in enumerate(zip(agents, rewards, strict=True)):
-        obs = Batch(agent_id=agent_id, obs=[i])
-        buffer.add(Batch(obs=obs, obs_next=obs, act=0, rew=rew, terminated=True, truncated=False))
-
-
 @pytest.mark.parametrize("stack_num", [1, 2])
 def test_multi_agent_updates_replay_priorities_of_each_agent(stack_num: int) -> None:
     algorithms: list[OffPolicyAlgorithm] = [make_dqn(state_shape=stack_num) for _ in range(3)]
@@ -277,7 +291,7 @@ def test_multi_agent_updates_replay_priorities_of_each_agent(stack_num: int) -> 
     for param in marl.parameters():
         param.data.zero_()  # so that all Q-values are 0
     buffer = PrioritizedReplayBuffer(size=6, alpha=1.0, beta=1.0, stack_num=stack_num)
-    add_transitions(buffer, list("cabacc"), [[10.0 * i, 0.0, 100.0 * i] for i in range(1, 7)])
+    add_episode(buffer, list("cabacc"), [[10.0 * i, 0.0, 100.0 * i] for i in range(1, 7)])
     buffer.update_weight(np.arange(6), np.arange(1.0, 7.0))
 
     # The agents' transitions are interleaved, and one is sampled twice.
@@ -301,7 +315,7 @@ def test_multi_agent_keeps_replay_priorities_without_td_errors(
     algorithm = make_algorithm()
     env = Mock(agents=["a", "b"], agent_idx={"a": 0, "b": 1})
     buffer = PrioritizedReplayBuffer(size=2, alpha=1.0, beta=1.0)
-    add_transitions(buffer, ["a", "b"], [[10.0, 0.0], [0.0, 10.0]])
+    add_episode(buffer, ["a", "b"], [[10.0, 0.0], [0.0, 10.0]])
     buffer.update_weight(np.arange(2), np.array([4.0, 9.0]))
 
     marl: MultiAgentOnPolicyAlgorithm | MultiAgentOffPolicyAlgorithm
@@ -325,26 +339,160 @@ def test_multi_agent_keeps_replay_priorities_without_td_errors(
 @pytest.mark.parametrize("on_policy", [True, False])
 def test_multi_agent_calls_postprocessing_hooks_with_ordinary_buffer(on_policy: bool) -> None:
     marl = make_multi_agent(on_policy, ["a", "b", "c", "d"])
-    buffer = ReplayBuffer(size=5)
-    add_transitions(buffer, list("cacac"), [[1.0] * 4] * 5)
     with (
         patch.object(marl.get_algorithm("a"), "_postprocess_batch") as hook_a,
         patch.object(marl.get_algorithm("c"), "_postprocess_batch") as hook_c,
         patch.object(marl.get_algorithm("d"), "_postprocess_batch") as hook_d,
-        policy_within_training_step(marl.policy),
     ):
-        if isinstance(marl, MultiAgentOnPolicyAlgorithm):
-            marl.update(buffer, batch_size=None, repeat=1)
-        else:
-            marl.update(buffer, sample_size=0)
+        buffer = update_agents(marl, list("cac"))
 
-    for hook, expected_indices in ((hook_a, [1, 3]), (hook_c, [0, 2, 4])):
+    for hook, expected_indices in ((hook_a, [1, 4]), (hook_c, [0, 2, 3, 5])):
         hook.assert_called_once()
         batch, hook_buffer, indices = hook.call_args.args
         assert hook_buffer is buffer
         np.testing.assert_array_equal(indices, expected_indices)
         np.testing.assert_array_equal(batch.obs, np.array(expected_indices)[:, None])
     hook_d.assert_not_called()
+
+
+def make_zero_dqn() -> DQN:
+    """Creates a DQN whose Q-values are 0 and stay 0."""
+    dqn = make_dqn(AdamOptimizerFactory(lr=0.0))
+    for param in dqn.parameters():
+        param.data.zero_()
+    return dqn
+
+
+def make_two_player_buffer(agents: list[str], rewards: list[float]) -> PrioritizedReplayBuffer:
+    buffer = PrioritizedReplayBuffer(size=len(agents), alpha=1.0, beta=1.0)
+    add_episode(buffer, agents, [[rew, rew] for rew in rewards])
+    return buffer
+
+
+class DemonstrationWrapper(OffPolicyWrapperAlgorithm):
+    """Updates the wrapped algorithm with a second buffer before the first batch is post-processed."""
+
+    def __init__(self, wrapped_algorithm: OffPolicyAlgorithm, demos: ReplayBuffer) -> None:
+        super().__init__(wrapped_algorithm)
+        self.demos = demos
+
+    def _wrapper_update_with_batch(
+        self, batch: RolloutBatchProtocol, original_stats: TrainingStats
+    ) -> TrainingStats:
+        self.wrapped_algorithm.update(self.demos, sample_size=0)
+        return original_stats
+
+
+def test_multi_agent_update_within_update_keeps_priorities_apart() -> None:
+    marl = MultiAgentOffPolicyAlgorithm(
+        algorithms=[make_zero_dqn(), make_zero_dqn()],
+        env=Mock(agents=["a", "b"], agent_idx={"a": 0, "b": 1}),
+    )
+    buffer = make_two_player_buffer(["a", "b"], [2.0, 7.0])
+    demos = make_two_player_buffer(["b", "a"], [3.0, 5.0])
+    with policy_within_training_step(marl.policy):
+        DemonstrationWrapper(marl, demos).update(buffer, sample_size=0)
+
+    np.testing.assert_allclose(buffer.weight[np.arange(2)], [2.0, 7.0], rtol=1e-5)
+    np.testing.assert_allclose(demos.weight[np.arange(2)], [3.0, 5.0], rtol=1e-5)
+
+
+class RewardPriorities(MARLRandomDiscreteMaskedOffPolicyAlgorithm):
+    """Uses the rewards as priorities."""
+
+    _postprocess_batch = Algorithm._postprocess_batch
+
+    def _update_with_batch(self, batch: RolloutBatchProtocol) -> MARLRandomTrainingStats:
+        batch.weight = batch.rew
+        return MARLRandomTrainingStats()
+
+
+def test_agents_sharing_a_multi_agent_algorithm_keep_priorities_apart() -> None:
+    action_space = gym.spaces.Discrete(2)
+    inner = MultiAgentOffPolicyAlgorithm(
+        algorithms=[RewardPriorities(action_space), RewardPriorities(action_space)],
+        env=Mock(agents=["a", "b"], agent_idx={"a": 0, "b": 1}),
+    )
+    outer = MultiAgentOffPolicyAlgorithm(
+        algorithms=[inner, inner],
+        env=Mock(agents=["x", "y"], agent_idx={"x": slice(0, 2), "y": slice(2, 4)}),
+    )
+    buffer = PrioritizedReplayBuffer(size=4, alpha=1.0, beta=1.0)
+    for i, (outer_id, inner_id) in enumerate([("x", "a"), ("y", "b"), ("x", "b"), ("y", "a")]):
+        obs = Batch(agent_id=outer_id, obs=Batch(agent_id=inner_id, obs=[i]))
+        rew = [i + 1.0] * 4
+        buffer.add(Batch(obs=obs, obs_next=obs, act=0, rew=rew, terminated=i == 3, truncated=False))
+    with policy_within_training_step(outer.policy):
+        outer.update(buffer, sample_size=0)
+
+    np.testing.assert_allclose(buffer.weight[np.arange(4)], [1.0, 2.0, 3.0, 4.0], rtol=1e-5)
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_multi_agent_postprocessing_hooks_see_the_reward_of_their_agent(fail: bool) -> None:
+    marl = MultiAgentOffPolicyAlgorithm(
+        algorithms=[make_zero_dqn(), make_zero_dqn()],
+        env=Mock(agents=["a", "b"], agent_idx={"a": 0, "b": 1}),
+    )
+    buffer = ReplayBuffer(size=2)
+    rewards = [[2.0, -2.0], [-7.0, 7.0]]
+    add_episode(buffer, ["a", "b"], rewards)
+    seen = []
+
+    def write_reward_back(
+        batch: RolloutBatchProtocol, buffer: ReplayBuffer, indices: np.ndarray
+    ) -> None:
+        seen.append(buffer.rew.copy())
+        buffer.set_array_at_key(batch.rew, "rew", indices)
+        if fail:
+            raise ValueError("hook failed")
+
+    with (
+        patch.object(marl.get_algorithm("a"), "_postprocess_batch", write_reward_back),
+        patch.object(marl.get_algorithm("b"), "_postprocess_batch", write_reward_back),
+        policy_within_training_step(marl.policy),
+        pytest.raises(ValueError, match="hook failed") if fail else nullcontext(),
+    ):
+        marl.update(buffer, sample_size=0)
+
+    np.testing.assert_array_equal(seen, [[2.0, -7.0]] if fail else [[2.0, -7.0], [-2.0, 7.0]])
+    np.testing.assert_array_equal(buffer.rew, rewards)
+
+
+class CustomPriorities:
+    """Writes fixed priorities to the batch instead of updating the networks."""
+
+    def _update_with_batch(
+        self, batch: RolloutBatchProtocol, batch_size: int | None, repeat: int
+    ) -> TrainingStats:
+        batch.weight = np.array([2.0, 7.0])
+        return TrainingStats()
+
+
+class CustomActorCritic(CustomPriorities, ActorCriticOnPolicyAlgorithm):
+    pass
+
+
+class CustomPPO(CustomPriorities, PPO):  # type: ignore[misc]
+    _postprocess_batch = Algorithm._postprocess_batch
+
+
+@pytest.mark.parametrize("algorithm_class", [CustomActorCritic, CustomPPO])
+def test_custom_actor_critic_algorithms_can_update_replay_priorities(
+    algorithm_class: type[CustomActorCritic | CustomPPO],
+) -> None:
+    policy, critic = make_actor_critic()
+    kwargs = {"optim_include_actor": True} if algorithm_class is CustomActorCritic else {}
+    algorithm = algorithm_class(
+        policy=policy, critic=critic, optim=AdamOptimizerFactory(), **kwargs
+    )
+    buffer = PrioritizedReplayBuffer(size=2, alpha=1.0, beta=1.0)
+    for i in range(2):
+        buffer.add(Batch(obs=[i], obs_next=[i], act=0, rew=1.0, terminated=i == 1, truncated=False))
+    with policy_within_training_step(policy):
+        algorithm.update(buffer, batch_size=None, repeat=1)
+
+    np.testing.assert_allclose(buffer.weight[np.arange(2)], [2.0, 7.0], rtol=1e-5)
 
 
 @pytest.mark.parametrize("make_algorithm", [make_ppo, make_dqn])
