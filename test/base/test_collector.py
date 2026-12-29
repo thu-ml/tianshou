@@ -143,11 +143,18 @@ def test_collector_retry_after_buffer_error(
     collector.set_on_episode_done_hook(
         lambda episode_batch: {"extra": np.full(len(episode_batch), np.nan)}
     )
-    with pytest.raises(MalformedBufferError):
+    # Final stats callbacks can update running statistics shared across collections.
+    with (
+        patch.object(CollectStats, "set_collect_time", side_effect=AssertionError),
+        patch.object(CollectStats, "refresh_return_stats", side_effect=AssertionError),
+        pytest.raises(MalformedBufferError),
+    ):
         collector.collect(n_episode=1)
     collector.set_on_episode_done_hook(None)
     collector.reset_buffer()
-    assert collector.collect(n_episode=1).n_collected_episodes == 1
+    stats = collector.collect(n_episode=1)
+    assert stats.n_collected_episodes == 1
+    assert stats.returns_stat is not None and stats.returns_stat.mean == 1
 
 
 def test_collector_retry_after_first_step_error(

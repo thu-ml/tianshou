@@ -75,10 +75,10 @@
 * `OnlineTrainer` now respects the training collector's `raise_on_nan_in_buffer` setting.
   Previously, checking for NaNs even with validation disabled slowed training as replay
   filled. With validation enabled, `Collector` now calls `ReplayBuffer.hasnull()` once
-  after saving its counters and next observation, so collection can resume after a NaN
-  is repaired. The check reads `buffer[:]`, which excludes incomplete frame stacks with
-  `sample_avail=True`. HER buffers can relabel goals on this read, so fewer checks can
-  change sampled goals and rewards even with a fixed seed.
+  after saving its counters and next observation. The check reads `buffer[:]`, which
+  excludes incomplete frame stacks with `sample_avail=True`. HER buffers can relabel
+  goals on this read, so fewer checks can change sampled goals and rewards even with
+  a fixed seed.
 * `Trainer.execute_epoch()` now returns the statistics of the epoch's last training
   collection in `EpochStats.train_collect_stat`. It used to be `None` for online trainers.
 * `MultiAgentPolicy` now collects training data with each agent's training settings.

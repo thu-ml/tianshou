@@ -87,11 +87,12 @@ def test_trainer_respects_collector_buffer_validation(trainer: Trainer) -> None:
         trainer.execute_epoch()
         hasnull.assert_not_called()
 
-        # PPO clears the buffer on update. Collect a row to corrupt for both algorithms.
         collector.raise_on_nan_in_buffer = True
-        collector.collect(n_step=2)
-        hasnull.assert_called_once_with()
+        trainer.execute_epoch()
+        assert hasnull.call_count == 2  # One check per collection.
 
+    # PPO clears the buffer on update. Collect a row to corrupt for both algorithms.
+    collector.collect(n_step=2)
     buffer.rew[0] = float("nan")
     with pytest.raises(MalformedBufferError, match="NaN"):
         trainer.execute_epoch()
