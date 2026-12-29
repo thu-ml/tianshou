@@ -39,7 +39,9 @@ class DiscreteSACPolicy(Policy):
     ):
         """
         :param actor: the actor network following the rules (s -> dist_input_BD),
-            where the distribution input is for a `Categorical` distribution.
+            where the distribution input is the logits of a `Categorical` distribution.
+            A :class:`~tianshou.utils.net.discrete.DiscreteActor` must therefore be created
+            with ``softmax_output=False``.
         :param deterministic_eval: flag indicating whether the policy should use deterministic
             actions (using the mode of the action distribution) instead of stochastic ones
             (using random sampling) during evaluation.

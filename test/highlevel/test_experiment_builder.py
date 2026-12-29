@@ -2,9 +2,11 @@ import subprocess
 import sys
 
 import pytest
+import torch
 
 from test.highlevel.env_factory import ContinuousTestEnvFactory, DiscreteTestEnvFactory
-from tianshou.data import CollectStats
+from tianshou.algorithm.modelfree.discrete_sac import DiscreteSACPolicy
+from tianshou.data import Batch, CollectStats
 from tianshou.highlevel.config import (
     OffPolicyTrainingConfig,
     OnPolicyTrainingConfig,
@@ -27,6 +29,7 @@ from tianshou.highlevel.experiment import (
     TD3ExperimentBuilder,
     TRPOExperimentBuilder,
 )
+from tianshou.utils.net.discrete import DiscreteActor
 
 
 def _negative_mean_return(stats: CollectStats) -> float:
@@ -146,6 +149,33 @@ def test_experiment_builder_discrete_default_params(
     experiment = builder.build()
     experiment.run(run_name="test")
     print(experiment)
+
+
+@pytest.mark.parametrize("customize_actor", [False, True])
+def test_discrete_sac_default_actor_outputs_logits(customize_actor: bool) -> None:
+    """The policy uses the actor's output as logits, so the actor must not apply a softmax itself."""
+    builder = DiscreteSACExperimentBuilder(
+        experiment_config=ExperimentConfig(persistence_enabled=False, watch=False, device="cpu"),
+        env_factory=DiscreteTestEnvFactory(),
+        training_config=create_training_config(DiscreteSACExperimentBuilder),
+    )
+    if customize_actor:
+        builder.with_actor_factory_default(hidden_sizes=(8,))
+    world = builder.build().create_experiment_world()
+    policy = world.algorithm.policy
+    assert isinstance(policy, DiscreteSACPolicy)
+    assert isinstance(policy.actor, DiscreteActor)
+
+    # let the last layer output the logits (10, 0) for every observation
+    weight, bias = policy.actor.last.parameters()
+    with torch.no_grad():
+        weight.zero_()
+        bias.copy_(torch.tensor([10.0, 0.0]))
+    obs, _ = world.envs.training_envs.reset()
+    probs = policy(Batch(obs=obs, info={})).dist.probs
+
+    expected = torch.tensor([10.0, 0.0]).softmax(-1).expand_as(probs)
+    torch.testing.assert_close(probs, expected)
 
 
 def test_experiment_module_does_not_require_eval_extra() -> None:

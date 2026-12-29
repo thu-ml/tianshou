@@ -169,6 +169,14 @@
   and make the optimizer ascend the loss. If you're resuming the same linear schedule from an
   older checkpoint, check its optimizer's parameter groups after loading. Set any negative
   learning rate to zero before the first update.
+* `DiscreteSACExperimentBuilder` now creates a default actor that outputs logits, which is what
+  `DiscreteSACPolicy` expects. The actor used to output probabilities, so the policy applied
+  softmax twice and never chose an action with a probability above `e / (e + n - 1)` for `n`
+  actions, e.g. 73% for two actions. This also applies to `with_actor_factory_default`.
+  Weights saved with the old default still load and keep their greedy actions, but sampled
+  actions follow the learned preferences more closely, so training results change.
+  Factories passed to `with_actor_factory` must create actors that output logits
+  (`softmax_output=False` for `ActorFactoryDiscreteNet`).
 
 ## Replay and data collection
 
