@@ -12,7 +12,10 @@ import tqdm
 
 import tianshou.data.collector as collector_module
 from test.base.env import MoveToRightEnv, NXEnv
+from tianshou.algorithm import DQN
 from tianshou.algorithm.algorithm_base import Policy, episode_mc_return_to_go
+from tianshou.algorithm.modelfree.dqn import DiscreteQLearningPolicy
+from tianshou.algorithm.optim import AdamOptimizerFactory
 from tianshou.data import (
     AsyncCollector,
     Batch,
@@ -36,6 +39,8 @@ from tianshou.data.collector import (
 from tianshou.data.types import ObsBatchProtocol, RolloutBatchProtocol
 from tianshou.env import BaseVectorEnv, DummyVectorEnv, SubprocVectorEnv
 from tianshou.env.worker import DummyEnvWorker
+from tianshou.trainer import OffPolicyTrainerParams
+from tianshou.utils.net.common import Net
 
 try:
     import envpool
@@ -133,6 +138,37 @@ def test_collector_rejects_n_step_and_n_episode_together(
     with pytest.raises(ValueError, match="Only one of n_step and n_episode"):
         collector.collect(n_step=n_step, n_episode=n_episode)
     assert len(collector.buffer) == 0
+
+
+def test_trainer_respects_collector_buffer_validation() -> None:
+    algorithm = DQN(
+        policy=DiscreteQLearningPolicy(
+            model=Net(state_shape=1, action_shape=2),
+            action_space=gym.spaces.Discrete(2),
+        ),
+        optim=AdamOptimizerFactory(lr=1e-3),
+    )
+    envs = DummyVectorEnv([lambda: MoveToRightEnv(size=3)])
+    buffer = VectorReplayBuffer(100, len(envs))
+    collector = Collector[CollectStats](algorithm, envs, buffer, raise_on_nan_in_buffer=False)
+    trainer = algorithm.create_trainer(
+        OffPolicyTrainerParams(
+            training_collector=collector,
+            epoch_num_steps=4,
+            collection_step_num_env_steps=4,
+            batch_size=4,
+            show_progress=False,
+        )
+    )
+    trainer.reset()
+    with patch.object(buffer, "hasnull", wraps=buffer.hasnull) as hasnull:
+        trainer.execute_epoch()
+        hasnull.assert_not_called()
+
+    collector.raise_on_nan_in_buffer = True
+    buffer.rew[0] = float("nan")
+    with pytest.raises(MalformedBufferError, match="NaN"):
+        trainer.execute_epoch()
 
 
 def test_collector_retry_after_buffer_error(

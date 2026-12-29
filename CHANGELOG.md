@@ -72,6 +72,10 @@
 * `QRDQN`, `IQN`, `FQF` and `DiscreteCQL` skip bootstrapping when no next action is legal.
   This also prevents NaN returns when all terminal quantiles are `-inf`.
   `IQN` and `FQF` now prefer legal actions even when their scores tie the mask's fill value.
+* `OnlineTrainer` now respects the training collector's `raise_on_nan_in_buffer` setting.
+  Previously, every collection triggered a full replay buffer scan even when validation was
+  disabled, making training slower as the buffer filled. Set `raise_on_nan_in_buffer=True`
+  on the collector to enable the check.
 * `Trainer.execute_epoch()` now returns the statistics of the epoch's last training
   collection in `EpochStats.train_collect_stat`. It used to be `None` for online trainers.
 * `MultiAgentPolicy` now collects training data with each agent's training settings.
