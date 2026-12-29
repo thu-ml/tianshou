@@ -34,7 +34,7 @@ from tianshou.algorithm.random import (
     MARLRandomDiscreteMaskedOffPolicyAlgorithm,
     MARLRandomTrainingStats,
 )
-from tianshou.data import Batch, PrioritizedReplayBuffer, ReplayBuffer
+from tianshou.data import Batch, CachedReplayBuffer, PrioritizedReplayBuffer, ReplayBuffer
 from tianshou.data.types import RolloutBatchProtocol
 from tianshou.utils.net.common import Net
 from tianshou.utils.net.discrete import DiscreteActor, DiscreteCritic, IntrinsicCuriosityModule
@@ -443,12 +443,13 @@ def test_multi_agent_postprocessing_hooks_change_the_reward_of_their_agent(fail:
     )
     buffer = ReplayBuffer(size=2)
     add_episode(buffer, ["a", "b"], [[2.0, -2.0], [-7.0, 7.0]])
+    buffer.set_array_at_key(buffer.rew.astype(np.float32), "rew")
 
     def change_reward(
         batch: RolloutBatchProtocol, buffer: ReplayBuffer, indices: np.ndarray
     ) -> None:
         buffer.set_array_at_key(batch.rew + 1, "rew", indices)
-        buffer.set_array_at_key(buffer.rew * 2, "rew")
+        buffer.set_array_at_key((buffer.rew * 2).astype(np.float64), "rew")
         if fail:
             raise ValueError("hook failed")
 
@@ -462,34 +463,67 @@ def test_multi_agent_postprocessing_hooks_change_the_reward_of_their_agent(fail:
 
     # If the first hook fails, the second one isn't called.
     expected = [[6.0, -2.0], [-14.0, 7.0]] if fail else [[6.0, -4.0], [-14.0, 16.0]]
-    np.testing.assert_array_equal(buffer.rew, expected)
+    np.testing.assert_array_equal(buffer.rew, np.array(expected, np.float32), strict=True)
 
 
-def test_replaced_reward_must_fit_the_reward_storage() -> None:
-    """An integer reward must not silently lose the fraction of a replaced column."""
+@pytest.mark.parametrize("replacement", [[3.5, -1.5], [256, -7]], ids=["float", "overflow"])
+def test_replaced_reward_must_fit_the_reward_storage(replacement: list[float]) -> None:
     marl = MultiAgentOffPolicyAlgorithm(
         algorithms=[make_zero_dqn(), make_zero_dqn()], env=make_marl_env(["a", "b"])
     )
     buffer = ReplayBuffer(size=2)
     add_episode(buffer, ["a", "b"], [[7.0, -7.0], [-3.0, 3.0]])
-    data = Batch(buffer._meta)
-    data.rew = data.rew.astype(np.int64)
-    buffer.set_batch(data)
+    original = buffer.rew.astype(np.int8)
+    buffer.set_array_at_key(original.copy(), "rew")
 
-    def halve_reward(
+    def replace_reward(
         batch: RolloutBatchProtocol, buffer: ReplayBuffer, indices: np.ndarray
     ) -> None:
-        buffer.set_array_at_key(buffer.rew / 2, "rew")
+        buffer.set_array_at_key(np.array(replacement), "rew")
 
     with (
-        patch.object(marl.get_algorithm("a"), "_postprocess_batch", halve_reward),
+        patch.object(marl.get_algorithm("a"), "_postprocess_batch", replace_reward),
         policy_within_training_step(marl.policy),
         pytest.raises(TypeError, match="Cannot cast"),
     ):
         marl.update(buffer, sample_size=0)
 
-    assert buffer.rew.dtype == np.int64
-    np.testing.assert_array_equal(buffer.rew, [[7, -7], [-3, 3]])
+    np.testing.assert_array_equal(buffer.rew, original, strict=True)
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_hook_that_sets_the_batch_keeps_the_rewards_of_later_episodes(fail: bool) -> None:
+    marl = MultiAgentOffPolicyAlgorithm(
+        algorithms=[make_zero_dqn(), make_zero_dqn()], env=make_marl_env(["a", "b"])
+    )
+    buffer = CachedReplayBuffer(ReplayBuffer(1), cached_buffer_num=1, max_episode_length=1)
+
+    def add_transition(agent: str, rew: list[float]) -> None:
+        obs = Batch(agent_id=agent, obs=[0])
+        transition = Batch(
+            obs=obs, obs_next=obs, act=0, rew=np.array(rew), terminated=True, truncated=False
+        )
+        buffer.add(Batch.stack([transition]))
+
+    def set_same_batch(
+        batch: RolloutBatchProtocol, buffer: ReplayBuffer, indices: np.ndarray
+    ) -> None:
+        buffer.set_batch(buffer[np.arange(buffer.maxsize)])
+        if fail:
+            raise ValueError("hook failed")
+
+    add_transition("a", [2.0, -2.0])
+    with (
+        patch.object(marl.get_algorithm("a"), "_postprocess_batch", set_same_batch),
+        policy_within_training_step(marl.policy),
+        pytest.raises(ValueError, match="hook failed") if fail else nullcontext(),
+    ):
+        marl.update(buffer, sample_size=0)
+    add_transition("b", [-7.0, 7.0])
+
+    batch, indices = buffer.sample(0)
+    np.testing.assert_array_equal(buffer.obs.agent_id[indices], ["b"])
+    np.testing.assert_array_equal(batch.rew, [[-7.0, 7.0]])
 
 
 def test_on_policy_batch_of_multiple_agents_has_no_reserved_agent_name() -> None:

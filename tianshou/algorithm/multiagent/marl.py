@@ -15,7 +15,7 @@ from tianshou.algorithm.algorithm_base import (
     Policy,
     TrainingStats,
 )
-from tianshou.data import Batch, ReplayBuffer
+from tianshou.data import Batch, ReplayBuffer, ReplayBufferManager
 from tianshou.data.batch import BatchProtocol, IndexType
 from tianshou.data.types import ActBatchProtocol, ObsBatchProtocol, RolloutBatchProtocol
 
@@ -240,9 +240,9 @@ class MARLDispatcher(Generic[TAlgorithm]):
         """Lets `buffer.rew` be the reward column of the given agent within the context.
 
         Changes to it are kept in the full reward. If the column is replaced by another array,
-        the values are copied to the original storage, which must be writable and able to hold
-        them. A float array raises a `TypeError` for an integer reward, for example, and the
-        stored rewards stay as they are.
+        its values are copied to the original storage, which must be writable. A float reward takes
+        any float or integer dtype. An integer reward only takes dtypes whose values it can all
+        hold; others raise a `TypeError`, and the stored rewards stay as they are.
         """
         rew = buffer.rew
         # reward can be empty Batch (after initial reset) or nparray.
@@ -258,8 +258,14 @@ class MARLDispatcher(Generic[TAlgorithm]):
         finally:
             updated = buffer.rew
             buffer._meta.rew = rew
+            if isinstance(buffer, ReplayBufferManager):
+                # `set_batch` makes the sub-buffers use the agent's column, too.
+                for offset, child in zip(buffer._offset, buffer.buffers, strict=True):
+                    child._meta.rew = rew[offset : offset + child.maxsize]
             if updated is not column:  # the reward was replaced instead of changed in place
-                np.copyto(column, updated)  # unlike an assignment, refuses to truncate floats
+                # Unlike an assignment, this doesn't truncate floats or let integers overflow.
+                is_float = np.issubdtype(column.dtype, np.floating)
+                np.copyto(column, updated, casting="same_kind" if is_float else "safe")
 
     def dispatch_process_fn(
         self,
