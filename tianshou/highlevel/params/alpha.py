@@ -53,6 +53,6 @@ class AutoAlphaFactoryDefault(AutoAlphaFactory):
         coefficient = self.target_entropy_coefficient
         if coefficient is None:
             coefficient = -1.0 if is_continuous else 0.98
-        target_entropy = coefficient * float(action_dim if is_continuous else np.log(action_dim))
+        target_entropy = coefficient * (float(action_dim) if is_continuous else np.log(action_dim))
         optim_factory = self.optimizer_factory_factory.create_optimizer_factory(lr=self.lr)
         return AutoAlpha(target_entropy, self.log_alpha, optim_factory)
