@@ -249,6 +249,11 @@ class MARLDispatcher(Generic[TAlgorithm]):
         if not isinstance(rew, np.ndarray):
             yield
             return
+        # A manager's sub-buffers have their own views, which `set_batch` replaces. In nested
+        # updates, these can differ from the manager's reward, so each buffer gets its own back.
+        saved = [(buffer, rew)]
+        if isinstance(buffer, ReplayBufferManager):
+            saved.extend((child, child._meta.rew) for child in buffer.buffers)
         # Since we do not override buffer.__setattr__, here we use _meta to
         # change buffer.rew, otherwise the assignment has no effect.
         buffer._meta.rew = rew[:, self.agent_idx[agent]]
@@ -257,11 +262,9 @@ class MARLDispatcher(Generic[TAlgorithm]):
             yield
         finally:
             updated = buffer.rew
-            buffer._meta.rew = rew
-            if isinstance(buffer, ReplayBufferManager):
-                # `set_batch` makes the sub-buffers use the agent's column, too.
-                for offset, child in zip(buffer._offset, buffer.buffers, strict=True):
-                    child._meta.rew = rew[offset : offset + child.maxsize]
+            for saved_buffer, saved_rew in saved:
+                if saved_buffer._meta.rew is not saved_rew:
+                    saved_buffer._meta.rew = saved_rew
             if updated is not column:  # the reward was replaced instead of changed in place
                 # Unlike an assignment, this doesn't truncate floats or let integers overflow.
                 is_float = np.issubdtype(column.dtype, np.floating)

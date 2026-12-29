@@ -34,7 +34,13 @@ from tianshou.algorithm.random import (
     MARLRandomDiscreteMaskedOffPolicyAlgorithm,
     MARLRandomTrainingStats,
 )
-from tianshou.data import Batch, CachedReplayBuffer, PrioritizedReplayBuffer, ReplayBuffer
+from tianshou.data import (
+    Batch,
+    CachedReplayBuffer,
+    PrioritizedReplayBuffer,
+    ReplayBuffer,
+    VectorReplayBuffer,
+)
 from tianshou.data.types import RolloutBatchProtocol
 from tianshou.utils.net.common import Net
 from tianshou.utils.net.discrete import DiscreteActor, DiscreteCritic, IntrinsicCuriosityModule
@@ -243,7 +249,10 @@ def add_episode(buffer: ReplayBuffer, agents: list[str], rewards: list[list[floa
     for i, (agent_id, rew) in enumerate(zip(agents, rewards, strict=True)):
         obs = Batch(agent_id=agent_id, obs=[i])
         done = i == len(agents) - 1
-        buffer.add(Batch(obs=obs, obs_next=obs, act=0, rew=rew, terminated=done, truncated=False))
+        row = Batch(
+            obs=obs, obs_next=obs, act=0, rew=np.array(rew), terminated=done, truncated=False
+        )
+        buffer.add(Batch.stack([row]), buffer_ids=[0])
 
 
 def update_agents(
@@ -348,6 +357,12 @@ def make_zero_dqn() -> DQN:
     return dqn
 
 
+def make_zero_dqn_team(agents: list[str]) -> MultiAgentOffPolicyAlgorithm:
+    return MultiAgentOffPolicyAlgorithm(
+        algorithms=[make_zero_dqn() for _ in agents], env=make_marl_env(agents)
+    )
+
+
 def make_two_player_buffer(agents: list[str], rewards: list[float]) -> PrioritizedReplayBuffer:
     buffer = PrioritizedReplayBuffer(size=len(agents), alpha=1.0, beta=1.0)
     add_episode(buffer, agents, [[rew, rew] for rew in rewards])
@@ -390,9 +405,7 @@ def test_multi_agent_update_within_update_keeps_priorities_apart(
 ) -> None:
     # The name of an agent must not be mistaken for the indices, which a copy doesn't have.
     agents = ["_agent_indices", "b"]
-    marl = MultiAgentOffPolicyAlgorithm(
-        algorithms=[make_zero_dqn(), make_zero_dqn()], env=make_marl_env(agents)
-    )
+    marl = make_zero_dqn_team(agents)
     buffer = make_two_player_buffer(agents, [2.0, 7.0])
     demos = make_two_player_buffer(agents[::-1], [3.0, 5.0])
     with policy_within_training_step(marl.policy):
@@ -438,9 +451,7 @@ def test_agents_sharing_a_multi_agent_algorithm_keep_priorities_apart() -> None:
 
 @pytest.mark.parametrize("fail", [False, True])
 def test_multi_agent_postprocessing_hooks_change_the_reward_of_their_agent(fail: bool) -> None:
-    marl = MultiAgentOffPolicyAlgorithm(
-        algorithms=[make_zero_dqn(), make_zero_dqn()], env=make_marl_env(["a", "b"])
-    )
+    marl = make_zero_dqn_team(["a", "b"])
     buffer = ReplayBuffer(size=2)
     add_episode(buffer, ["a", "b"], [[2.0, -2.0], [-7.0, 7.0]])
     buffer.set_array_at_key(buffer.rew.astype(np.float32), "rew")
@@ -468,9 +479,7 @@ def test_multi_agent_postprocessing_hooks_change_the_reward_of_their_agent(fail:
 
 @pytest.mark.parametrize("replacement", [[3.5, -1.5], [256, -7]], ids=["float", "overflow"])
 def test_replaced_reward_must_fit_the_reward_storage(replacement: list[float]) -> None:
-    marl = MultiAgentOffPolicyAlgorithm(
-        algorithms=[make_zero_dqn(), make_zero_dqn()], env=make_marl_env(["a", "b"])
-    )
+    marl = make_zero_dqn_team(["a", "b"])
     buffer = ReplayBuffer(size=2)
     add_episode(buffer, ["a", "b"], [[7.0, -7.0], [-3.0, 3.0]])
     original = buffer.rew.astype(np.int8)
@@ -493,17 +502,8 @@ def test_replaced_reward_must_fit_the_reward_storage(replacement: list[float]) -
 
 @pytest.mark.parametrize("fail", [False, True])
 def test_hook_that_sets_the_batch_keeps_the_rewards_of_later_episodes(fail: bool) -> None:
-    marl = MultiAgentOffPolicyAlgorithm(
-        algorithms=[make_zero_dqn(), make_zero_dqn()], env=make_marl_env(["a", "b"])
-    )
+    marl = make_zero_dqn_team(["a", "b"])
     buffer = CachedReplayBuffer(ReplayBuffer(1), cached_buffer_num=1, max_episode_length=1)
-
-    def add_transition(agent: str, rew: list[float]) -> None:
-        obs = Batch(agent_id=agent, obs=[0])
-        transition = Batch(
-            obs=obs, obs_next=obs, act=0, rew=np.array(rew), terminated=True, truncated=False
-        )
-        buffer.add(Batch.stack([transition]))
 
     def set_same_batch(
         batch: RolloutBatchProtocol, buffer: ReplayBuffer, indices: np.ndarray
@@ -512,18 +512,54 @@ def test_hook_that_sets_the_batch_keeps_the_rewards_of_later_episodes(fail: bool
         if fail:
             raise ValueError("hook failed")
 
-    add_transition("a", [2.0, -2.0])
+    add_episode(buffer, ["a"], [[2.0, -2.0]])
     with (
         patch.object(marl.get_algorithm("a"), "_postprocess_batch", set_same_batch),
         policy_within_training_step(marl.policy),
         pytest.raises(ValueError, match="hook failed") if fail else nullcontext(),
     ):
         marl.update(buffer, sample_size=0)
-    add_transition("b", [-7.0, 7.0])
+    add_episode(buffer, ["b"], [[-7.0, 7.0]])
 
     batch, indices = buffer.sample(0)
     np.testing.assert_array_equal(buffer.obs.agent_id[indices], ["b"])
     np.testing.assert_array_equal(batch.rew, [[-7.0, 7.0]])
+
+
+@pytest.mark.parametrize("sampled_indices", [[2], [0, 2]], ids=["alone", "with_teammate"])
+def test_teammate_sees_the_rewards_of_all_teams_in_the_sub_buffers(
+    sampled_indices: list[int],
+) -> None:
+    action_space = gym.spaces.Discrete(2)
+    team = MultiAgentOffPolicyAlgorithm(
+        algorithms=[RewardPriorities(action_space), RewardPriorities(action_space)],
+        env=make_marl_env(["a", "b"]),
+    )
+    outer = MultiAgentOffPolicyAlgorithm(algorithms=[team, team], env=make_marl_env(["x", "y"]))
+    buffer = VectorReplayBuffer(total_size=3, buffer_num=1)
+    rew = np.array([[1.0, 2.0], [4.0, 8.0]])
+    for i, (outer_id, inner_id) in enumerate([("x", "a"), ("y", "a"), ("x", "b")]):
+        obs = Batch(agent_id=outer_id, obs=Batch(agent_id=inner_id, obs=[i]))
+        row = Batch(obs=obs, obs_next=obs, act=0, rew=rew, terminated=i == 2, truncated=False)
+        buffer.add(Batch.stack([row]))
+    worker = buffer.buffers[0]
+    seen = []
+
+    def record_rewards(
+        batch: RolloutBatchProtocol, buffer: ReplayBuffer, indices: np.ndarray
+    ) -> RolloutBatchProtocol:
+        seen.append(worker.rew.copy())
+        return batch
+
+    with (
+        patch.object(buffer, "sample_indices", return_value=np.array(sampled_indices)),
+        patch.object(team.get_algorithm("b"), "_preprocess_batch", record_rewards),
+        policy_within_training_step(outer.policy),
+    ):
+        outer.update(buffer, sample_size=len(sampled_indices))
+
+    np.testing.assert_array_equal(seen, [[rew] * 3])
+    assert np.shares_memory(worker.rew, buffer.rew)
 
 
 def test_on_policy_batch_of_multiple_agents_has_no_reserved_agent_name() -> None:

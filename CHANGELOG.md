@@ -81,7 +81,7 @@
   transition, layers like `BatchNorm1d` raise in training mode, so sample more turns per agent.
 * A reward column that a multi-agent hook replaces during pre-processing now also stays in the
   buffer for the following updates, on-policy ones included. An integer reward only
-  takes integer dtypes whose values it can all hold; others raise a `TypeError`.
+  accepts replacements allowed by NumPy's `safe` casting rule. Other dtypes raise `TypeError`.
 * `OffPolicyImitationLearning` and the random agent no longer overwrite replay priorities. If your
   learner inherits `KeepReplayPrioritiesMixin` (for example, via the random agent) and writes
   priorities to `batch.weight`, set `_postprocess_batch = Algorithm._postprocess_batch`. Calling
