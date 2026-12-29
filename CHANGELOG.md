@@ -2,6 +2,9 @@
 
 ## Algorithms and training
 
+* `AutoAlphaFactoryDefault` now uses a target entropy of `0.98 * log(|A|)` for discrete action spaces.
+  The previous default, `-log(|A|)`, is below any entropy a discrete policy can have, so alpha could only
+  decrease. Continuous action spaces (`-dim(A)`) and explicitly passed coefficients are unchanged.
 * `C51Policy`, and thus `RainbowDQN`, now uses the noise of `NoisyLinear` layers when collecting
   training data. The collector computes actions in eval mode, in which these layers only use their
   mean weights, so noisy networks never explored: with `eps_training=0`, training data was collected
