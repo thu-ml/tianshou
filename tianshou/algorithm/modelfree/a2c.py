@@ -7,7 +7,6 @@ import torch
 import torch.nn.functional as F
 
 from tianshou.algorithm.algorithm_base import (
-    KeepReplayPrioritiesMixin,
     OnPolicyAlgorithm,
     TrainingStats,
 )
@@ -154,7 +153,7 @@ class ActorCriticOnPolicyAlgorithm(OnPolicyAlgorithm[ProbabilisticActorPolicy], 
         return cast(BatchWithAdvantagesProtocol, batch)
 
 
-class A2C(KeepReplayPrioritiesMixin, ActorCriticOnPolicyAlgorithm):
+class A2C(ActorCriticOnPolicyAlgorithm):
     """Implementation of (synchronous) Advantage Actor-Critic (A2C). arXiv:1602.01783."""
 
     def __init__(

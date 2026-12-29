@@ -194,7 +194,9 @@ class DispatchedBatch(Batch):
     rollout batches and also knows where each agent's transitions are in the buffer.
 
     The indices are not a key of the batch, so it still contains nothing but the agents' data.
-    Copies of the batch don't have them.
+    Copies of the batch don't have them, and post-processing is skipped for a copy. A wrapper
+    algorithm that needs its own copy should therefore copy the batch before it calls the wrapped
+    algorithm's `_preprocess_batch`, and return the result of that call itself.
     """
 
     __slots__ = ("_agent_indices",)
@@ -232,7 +234,10 @@ class MARLDispatcher(Generic[TAlgorithm]):
 
     @contextmanager
     def _agent_reward_in_buffer(self, buffer: ReplayBuffer, agent: str | int) -> Iterator[None]:
-        """Lets `buffer.rew` be the reward column of the given agent within the context."""
+        """Lets `buffer.rew` be the reward column of the given agent within the context.
+
+        Changes to it are kept in the full reward.
+        """
         rew = buffer.rew
         # reward can be empty Batch (after initial reset) or nparray.
         if not isinstance(rew, np.ndarray):
@@ -241,23 +246,30 @@ class MARLDispatcher(Generic[TAlgorithm]):
         # Since we do not override buffer.__setattr__, here we use _meta to
         # change buffer.rew, otherwise the assignment has no effect.
         buffer._meta.rew = rew[:, self.agent_idx[agent]]
+        column = buffer.rew
         try:
             yield
         finally:
+            updated = buffer.rew
             buffer._meta.rew = rew
+            if updated is not column:  # the reward was replaced instead of changed in place
+                rew[:, self.agent_idx[agent]] = updated
 
     def dispatch_process_fn(
         self,
         batch: MAPRolloutBatchProtocol,
         buffer: ReplayBuffer,
         indices: np.ndarray,
+        split_by_current_frame: bool = False,
     ) -> MAPRolloutBatchProtocol:
         """Dispatch batch data from `obs.agent_id` to every algorithm's processing function.
 
         The buffer's multi-dimensional rew is replaced by the reward of each agent during
         its "process_fn" and restored afterwards.
 
-        If the buffer stacks frames, a transition belongs to the agent in its current (last) frame.
+        :param split_by_current_frame: only matters if the buffer stacks frames. If True, a
+            transition belongs only to the agent in its current (last) frame. Otherwise, each
+            frame assigns the transition to its agent, so that it can be dispatched several times.
         """
         # TODO: maybe only str is actually allowed as agent_id? See MAPRolloutBatchProtocol
         results: dict[str | int, RolloutBatchProtocol] = {}
@@ -266,7 +278,7 @@ class MARLDispatcher(Generic[TAlgorithm]):
             BatchProtocol,
         ), f"here only observations of type Batch are permitted, but got {type(batch.obs)}"
         agent_ids = batch.obs.agent_id
-        if agent_ids.ndim > 1:  # stacked frames
+        if split_by_current_frame and agent_ids.ndim > 1:  # stacked frames
             agent_ids = agent_ids[:, -1]
         agent_indices: dict[str | int, np.ndarray] = {}
         has_rew = isinstance(buffer.rew, np.ndarray)
@@ -302,7 +314,10 @@ class MARLDispatcher(Generic[TAlgorithm]):
         :param batch: the result of :meth:`dispatch_process_fn`, after the update
         :param buffer: the buffer the data was sampled from
         """
-        agent_indices: dict[str | int, np.ndarray] | None = getattr(batch, "_agent_indices", None)
+        # An agent can have the name of the slot, so that a plain batch may contain it as a key.
+        agent_indices: dict[str | int, np.ndarray] | None = (
+            getattr(batch, "_agent_indices", None) if isinstance(batch, DispatchedBatch) else None
+        )
         if agent_indices is None:
             logger.warning(
                 "Post-processing is skipped, because the batch is not the one that was returned "
@@ -365,7 +380,9 @@ class MultiAgentOffPolicyAlgorithm(OffPolicyAlgorithm[MultiAgentPolicy]):
         indices: np.ndarray,
     ) -> RolloutBatchProtocol:
         batch = cast(MAPRolloutBatchProtocol, batch)
-        return self._dispatcher.dispatch_process_fn(batch, buffer, indices)
+        return self._dispatcher.dispatch_process_fn(
+            batch, buffer, indices, split_by_current_frame=True
+        )
 
     def _postprocess_batch(
         self,
@@ -418,15 +435,6 @@ class MultiAgentOnPolicyAlgorithm(OnPolicyAlgorithm[MultiAgentPolicy]):
     ) -> RolloutBatchProtocol:
         batch = cast(MAPRolloutBatchProtocol, batch)
         return self._dispatcher.dispatch_process_fn(batch, buffer, indices)
-
-    def _postprocess_batch(
-        self,
-        batch: RolloutBatchProtocol,
-        buffer: ReplayBuffer,
-        indices: np.ndarray,
-    ) -> None:
-        batch = cast(MAPRolloutBatchProtocol, batch)
-        self._dispatcher.dispatch_postprocess_batch(batch, buffer)
 
     def _update_with_batch(
         self, batch: RolloutBatchProtocol, batch_size: int | None, repeat: int

@@ -74,14 +74,14 @@
   `IQN` and `FQF` now prefer legal actions even when their scores tie the mask's fill value.
 * `Trainer.execute_epoch()` now returns the statistics of the epoch's last training
   collection in `EpochStats.train_collect_stat`. It used to be `None` for online trainers.
-* Both on-policy and off-policy multi-agent updates now call each sampled agent's post-processing
-  hook. DQN can update replay priorities, and custom hooks also run on ordinary buffers.
-* With stacked frames, multi-agent updates now give each transition only to the agent that acted
-  in it. Algorithms without TD errors, such as PPO, no longer overwrite replay priorities.
-  A subclass of `Reinforce`, `A2C`, `PPO`, `NPG`, `TRPO`, `GAIL`, `PSRL` or
-  `OffPolicyImitationLearning` that writes its own priorities to `batch.weight` must now set
-  `_postprocess_batch = Algorithm._postprocess_batch`; calling `super()` has no effect. Direct
-  subclasses of `ActorCriticOnPolicyAlgorithm` are not affected.
+* Off-policy multi-agent updates now call each sampled agent's post-processing hook. DQN can
+  update replay priorities, and custom hooks also run on ordinary buffers.
+* With stacked frames, off-policy multi-agent updates now give each transition only to the agent
+  that acted in it.
+* `OffPolicyImitationLearning` and the random agent no longer overwrite replay priorities. If your
+  learner inherits `KeepReplayPrioritiesMixin` (for example, via the random agent) and writes
+  priorities to `batch.weight`, set `_postprocess_batch = Algorithm._postprocess_batch`. Calling
+  `super()` still reaches the no-op.
 * `MultiAgentPolicy` now collects training data with each agent's training settings.
   DQN agents use `eps_training`, and agents with `deterministic_eval` can still sample actions.
   Custom loops can use `with policy.within_training_step():`. The existing

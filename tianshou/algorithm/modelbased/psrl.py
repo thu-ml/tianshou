@@ -6,7 +6,6 @@ import numpy as np
 import torch
 
 from tianshou.algorithm.algorithm_base import (
-    KeepReplayPrioritiesMixin,
     OnPolicyAlgorithm,
     Policy,
     TrainingStats,
@@ -226,7 +225,7 @@ class PSRLPolicy(Policy):
         return cast(ActBatchProtocol, Batch(act=act))
 
 
-class PSRL(KeepReplayPrioritiesMixin, OnPolicyAlgorithm[PSRLPolicy]):
+class PSRL(OnPolicyAlgorithm[PSRLPolicy]):
     """Implementation of Posterior Sampling Reinforcement Learning (PSRL).
 
     Reference: Strens M., A Bayesian Framework for Reinforcement Learning, ICML, 2000.

@@ -1,6 +1,7 @@
 from collections.abc import Callable
 from contextlib import nullcontext
 from pathlib import Path
+from typing import cast
 from unittest.mock import Mock, patch
 
 import gymnasium as gym
@@ -21,7 +22,6 @@ from tianshou.algorithm.imitation.imitation_base import (
     ImitationPolicy,
     OffPolicyImitationLearning,
 )
-from tianshou.algorithm.modelfree.a2c import ActorCriticOnPolicyAlgorithm
 from tianshou.algorithm.modelfree.dqn import DiscreteQLearningPolicy
 from tianshou.algorithm.modelfree.reinforce import ProbabilisticActorPolicy
 from tianshou.algorithm.multiagent.marl import (
@@ -47,7 +47,7 @@ def scheduled_adam() -> AdamOptimizerFactory:
     )
 
 
-def make_actor_critic() -> tuple[ProbabilisticActorPolicy, DiscreteCritic]:
+def make_ppo() -> PPO:
     net = Net(state_shape=1, hidden_sizes=[4])
     policy = ProbabilisticActorPolicy(
         actor=DiscreteActor(preprocess_net=net, action_shape=2),
@@ -55,12 +55,7 @@ def make_actor_critic() -> tuple[ProbabilisticActorPolicy, DiscreteCritic]:
         action_space=gym.spaces.Discrete(2),
         action_scaling=False,
     )
-    return policy, DiscreteCritic(preprocess_net=net)
-
-
-def make_ppo() -> PPO:
-    policy, critic = make_actor_critic()
-    return PPO(policy=policy, critic=critic, optim=scheduled_adam())
+    return PPO(policy=policy, critic=DiscreteCritic(preprocess_net=net), optim=scheduled_adam())
 
 
 def make_dqn(optim: AdamOptimizerFactory | None = None, state_shape: int = 1) -> DQN:
@@ -218,13 +213,17 @@ def test_icm_without_scheduler_steps_ppo_lr_once_per_update() -> None:
     assert optimizer.param_groups[0]["lr"] == pytest.approx(2e-4)
 
 
+def make_marl_env(agents: list[str]) -> Mock:
+    return Mock(agents=agents, agent_idx={agent: i for i, agent in enumerate(agents)})
+
+
 def make_multi_agent(
     on_policy: bool, agents: list[str]
 ) -> MultiAgentOnPolicyAlgorithm | MultiAgentOffPolicyAlgorithm:
     """Creates a multi-agent algorithm, where the first two agents share an algorithm wrapped
     twice (so that its states are saved under two paths) and every other agent has a plain one.
     """
-    env = Mock(agents=agents, agent_idx={agent: i for i, agent in enumerate(agents)})
+    env = make_marl_env(agents)
     shared: ScheduledOnPolicyWrapper | ScheduledOffPolicyWrapper
     if on_policy:
         shared = ScheduledOnPolicyWrapper(ScheduledOnPolicyWrapper(make_ppo()))
@@ -285,9 +284,7 @@ def test_multi_agent_steps_schedulers_once_per_updated_algorithm(on_policy: bool
 @pytest.mark.parametrize("stack_num", [1, 2])
 def test_multi_agent_updates_replay_priorities_of_each_agent(stack_num: int) -> None:
     algorithms: list[OffPolicyAlgorithm] = [make_dqn(state_shape=stack_num) for _ in range(3)]
-    marl = MultiAgentOffPolicyAlgorithm(
-        algorithms=algorithms, env=Mock(agents=["a", "b", "c"], agent_idx={"a": 0, "b": 1, "c": 2})
-    )
+    marl = MultiAgentOffPolicyAlgorithm(algorithms=algorithms, env=make_marl_env(["a", "b", "c"]))
     for param in marl.parameters():
         param.data.zero_()  # so that all Q-values are 0
     buffer = PrioritizedReplayBuffer(size=6, alpha=1.0, beta=1.0, stack_num=stack_num)
@@ -308,37 +305,25 @@ def test_multi_agent_updates_replay_priorities_of_each_agent(stack_num: int) -> 
     )
 
 
-@pytest.mark.parametrize("make_algorithm", [make_ppo, make_imitation, make_random])
+@pytest.mark.parametrize("make_algorithm", [make_imitation, make_random])
 def test_multi_agent_keeps_replay_priorities_without_td_errors(
-    make_algorithm: Callable[[], OnPolicyAlgorithm | OffPolicyAlgorithm],
+    make_algorithm: Callable[[], OffPolicyAlgorithm],
 ) -> None:
-    algorithm = make_algorithm()
-    env = Mock(agents=["a", "b"], agent_idx={"a": 0, "b": 1})
+    marl = MultiAgentOffPolicyAlgorithm(
+        algorithms=[make_zero_dqn(), make_algorithm()],
+        env=make_marl_env(["a", "b"]),
+    )
     buffer = PrioritizedReplayBuffer(size=2, alpha=1.0, beta=1.0)
     add_episode(buffer, ["a", "b"], [[10.0, 0.0], [0.0, 10.0]])
     buffer.update_weight(np.arange(2), np.array([4.0, 9.0]))
+    with policy_within_training_step(marl.policy):
+        marl.update(buffer, sample_size=0)
 
-    marl: MultiAgentOnPolicyAlgorithm | MultiAgentOffPolicyAlgorithm
-    if isinstance(algorithm, OnPolicyAlgorithm):
-        marl = MultiAgentOnPolicyAlgorithm(algorithms=[make_ppo(), algorithm], env=env)
-        expected = [4.0, 9.0]
-        with policy_within_training_step(marl.policy):
-            marl.update(buffer, batch_size=None, repeat=1)
-    else:
-        dqn = make_dqn()
-        for param in dqn.parameters():
-            param.data.zero_()  # so that all Q-values are 0
-        marl = MultiAgentOffPolicyAlgorithm(algorithms=[dqn, algorithm], env=env)
-        expected = [10.0, 9.0]
-        with policy_within_training_step(marl.policy):
-            marl.update(buffer, sample_size=0)
-
-    np.testing.assert_allclose(buffer.weight[np.arange(2)], expected, rtol=1e-5)
+    np.testing.assert_allclose(buffer.weight[np.arange(2)], [10.0, 9.0], rtol=1e-5)
 
 
-@pytest.mark.parametrize("on_policy", [True, False])
-def test_multi_agent_calls_postprocessing_hooks_with_ordinary_buffer(on_policy: bool) -> None:
-    marl = make_multi_agent(on_policy, ["a", "b", "c", "d"])
+def test_multi_agent_calls_postprocessing_hooks_with_ordinary_buffer() -> None:
+    marl = make_multi_agent(False, ["a", "b", "c", "d"])
     with (
         patch.object(marl.get_algorithm("a"), "_postprocess_batch") as hook_a,
         patch.object(marl.get_algorithm("c"), "_postprocess_batch") as hook_c,
@@ -386,7 +371,7 @@ class DemonstrationWrapper(OffPolicyWrapperAlgorithm):
 def test_multi_agent_update_within_update_keeps_priorities_apart() -> None:
     marl = MultiAgentOffPolicyAlgorithm(
         algorithms=[make_zero_dqn(), make_zero_dqn()],
-        env=Mock(agents=["a", "b"], agent_idx={"a": 0, "b": 1}),
+        env=make_marl_env(["a", "b"]),
     )
     buffer = make_two_player_buffer(["a", "b"], [2.0, 7.0])
     demos = make_two_player_buffer(["b", "a"], [3.0, 5.0])
@@ -411,88 +396,90 @@ def test_agents_sharing_a_multi_agent_algorithm_keep_priorities_apart() -> None:
     action_space = gym.spaces.Discrete(2)
     inner = MultiAgentOffPolicyAlgorithm(
         algorithms=[RewardPriorities(action_space), RewardPriorities(action_space)],
-        env=Mock(agents=["a", "b"], agent_idx={"a": 0, "b": 1}),
+        env=make_marl_env(["a", "b"]),
     )
     outer = MultiAgentOffPolicyAlgorithm(
         algorithms=[inner, inner],
-        env=Mock(agents=["x", "y"], agent_idx={"x": slice(0, 2), "y": slice(2, 4)}),
+        env=make_marl_env(["x", "y"]),
     )
     buffer = PrioritizedReplayBuffer(size=4, alpha=1.0, beta=1.0)
     for i, (outer_id, inner_id) in enumerate([("x", "a"), ("y", "b"), ("x", "b"), ("y", "a")]):
         obs = Batch(agent_id=outer_id, obs=Batch(agent_id=inner_id, obs=[i]))
-        rew = [i + 1.0] * 4
+        rew = (i + 1) * np.array([[2.0, 3.0], [5.0, 7.0]])
         buffer.add(Batch(obs=obs, obs_next=obs, act=0, rew=rew, terminated=i == 3, truncated=False))
     with policy_within_training_step(outer.policy):
         outer.update(buffer, sample_size=0)
 
-    np.testing.assert_allclose(buffer.weight[np.arange(4)], [1.0, 2.0, 3.0, 4.0], rtol=1e-5)
+    np.testing.assert_allclose(buffer.weight[np.arange(4)], [2.0, 14.0, 9.0, 20.0], rtol=1e-5)
 
 
 @pytest.mark.parametrize("fail", [False, True])
-def test_multi_agent_postprocessing_hooks_see_the_reward_of_their_agent(fail: bool) -> None:
+def test_multi_agent_postprocessing_hooks_change_the_reward_of_their_agent(fail: bool) -> None:
     marl = MultiAgentOffPolicyAlgorithm(
-        algorithms=[make_zero_dqn(), make_zero_dqn()],
-        env=Mock(agents=["a", "b"], agent_idx={"a": 0, "b": 1}),
+        algorithms=[make_zero_dqn(), make_zero_dqn()], env=make_marl_env(["a", "b"])
     )
     buffer = ReplayBuffer(size=2)
-    rewards = [[2.0, -2.0], [-7.0, 7.0]]
-    add_episode(buffer, ["a", "b"], rewards)
-    seen = []
+    add_episode(buffer, ["a", "b"], [[2.0, -2.0], [-7.0, 7.0]])
 
-    def write_reward_back(
+    def change_reward(
         batch: RolloutBatchProtocol, buffer: ReplayBuffer, indices: np.ndarray
     ) -> None:
-        seen.append(buffer.rew.copy())
-        buffer.set_array_at_key(batch.rew, "rew", indices)
+        buffer.set_array_at_key(batch.rew + 1, "rew", indices)
+        buffer.set_array_at_key(buffer.rew * 2, "rew")
         if fail:
             raise ValueError("hook failed")
 
     with (
-        patch.object(marl.get_algorithm("a"), "_postprocess_batch", write_reward_back),
-        patch.object(marl.get_algorithm("b"), "_postprocess_batch", write_reward_back),
+        patch.object(marl.get_algorithm("a"), "_postprocess_batch", change_reward),
+        patch.object(marl.get_algorithm("b"), "_postprocess_batch", change_reward),
         policy_within_training_step(marl.policy),
         pytest.raises(ValueError, match="hook failed") if fail else nullcontext(),
     ):
         marl.update(buffer, sample_size=0)
 
-    np.testing.assert_array_equal(seen, [[2.0, -7.0]] if fail else [[2.0, -7.0], [-2.0, 7.0]])
-    np.testing.assert_array_equal(buffer.rew, rewards)
+    # If the first hook fails, the second one isn't called.
+    expected = [[6.0, -2.0], [-14.0, 7.0]] if fail else [[6.0, -4.0], [-14.0, 16.0]]
+    np.testing.assert_array_equal(buffer.rew, expected)
 
 
-class CustomPriorities:
-    """Writes fixed priorities to the batch instead of updating the networks."""
+class CopyingWrapper(OffPolicyWrapperAlgorithm):
+    """Copies the batch before or after the wrapped algorithm's pre-processing."""
 
-    def _update_with_batch(
-        self, batch: RolloutBatchProtocol, batch_size: int | None, repeat: int
+    def __init__(self, wrapped_algorithm: OffPolicyAlgorithm, copy_result: bool) -> None:
+        super().__init__(wrapped_algorithm)
+        self.copy_result = copy_result
+
+    def _preprocess_batch(
+        self, batch: RolloutBatchProtocol, buffer: ReplayBuffer, indices: np.ndarray
+    ) -> RolloutBatchProtocol:
+        if self.copy_result:
+            result = Batch(super()._preprocess_batch(batch, buffer, indices))
+        else:
+            result = super()._preprocess_batch(Batch(batch), buffer, indices)
+        return cast(RolloutBatchProtocol, result)
+
+    def _wrapper_update_with_batch(
+        self, batch: RolloutBatchProtocol, original_stats: TrainingStats
     ) -> TrainingStats:
-        batch.weight = np.array([2.0, 7.0])
-        return TrainingStats()
+        return original_stats
 
 
-class CustomActorCritic(CustomPriorities, ActorCriticOnPolicyAlgorithm):
-    pass
-
-
-class CustomPPO(CustomPriorities, PPO):  # type: ignore[misc]
-    _postprocess_batch = Algorithm._postprocess_batch
-
-
-@pytest.mark.parametrize("algorithm_class", [CustomActorCritic, CustomPPO])
-def test_custom_actor_critic_algorithms_can_update_replay_priorities(
-    algorithm_class: type[CustomActorCritic | CustomPPO],
+@pytest.mark.parametrize("copy_result", [False, True])
+def test_multi_agent_postprocessing_with_copied_batch(
+    copy_result: bool, caplog: pytest.LogCaptureFixture
 ) -> None:
-    policy, critic = make_actor_critic()
-    kwargs = {"optim_include_actor": True} if algorithm_class is CustomActorCritic else {}
-    algorithm = algorithm_class(
-        policy=policy, critic=critic, optim=AdamOptimizerFactory(), **kwargs
+    # The name of an agent must not be mistaken for the indices, which a copy doesn't have.
+    agents = ["_agent_indices", "b"]
+    marl = MultiAgentOffPolicyAlgorithm(
+        algorithms=[make_zero_dqn(), make_zero_dqn()], env=make_marl_env(agents)
     )
-    buffer = PrioritizedReplayBuffer(size=2, alpha=1.0, beta=1.0)
-    for i in range(2):
-        buffer.add(Batch(obs=[i], obs_next=[i], act=0, rew=1.0, terminated=i == 1, truncated=False))
-    with policy_within_training_step(policy):
-        algorithm.update(buffer, batch_size=None, repeat=1)
+    buffer = make_two_player_buffer(agents, [2.0, 7.0])
+    with policy_within_training_step(marl.policy):
+        CopyingWrapper(marl, copy_result).update(buffer, sample_size=0)
 
-    np.testing.assert_allclose(buffer.weight[np.arange(2)], [2.0, 7.0], rtol=1e-5)
+    assert ("Post-processing is skipped" in caplog.text) == copy_result
+    expected = [1.0, 1.0] if copy_result else [2.0, 7.0]
+    np.testing.assert_allclose(buffer.weight[np.arange(2)], expected, rtol=1e-5)
 
 
 @pytest.mark.parametrize("make_algorithm", [make_ppo, make_dqn])
