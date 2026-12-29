@@ -1,7 +1,7 @@
 from collections.abc import Callable
 from contextlib import nullcontext
 from pathlib import Path
-from typing import cast
+from typing import Literal
 from unittest.mock import Mock, patch
 
 import gymnasium as gym
@@ -355,11 +355,27 @@ def make_two_player_buffer(agents: list[str], rewards: list[float]) -> Prioritiz
 
 
 class DemonstrationWrapper(OffPolicyWrapperAlgorithm):
-    """Updates the wrapped algorithm with a second buffer before the first batch is post-processed."""
+    """Updates the wrapped algorithm with a second buffer before the first batch is post-processed.
 
-    def __init__(self, wrapped_algorithm: OffPolicyAlgorithm, demos: ReplayBuffer) -> None:
+    Optionally copies the batch before or after the wrapped algorithm's pre-processing.
+    """
+
+    def __init__(
+        self,
+        wrapped_algorithm: OffPolicyAlgorithm,
+        demos: ReplayBuffer,
+        copied: Literal["input", "result"] | None,
+    ) -> None:
         super().__init__(wrapped_algorithm)
         self.demos = demos
+        self.copied = copied
+
+    def _preprocess_batch(
+        self, batch: RolloutBatchProtocol, buffer: ReplayBuffer, indices: np.ndarray
+    ) -> RolloutBatchProtocol:
+        incoming = Batch(batch) if self.copied == "input" else batch
+        processed = super()._preprocess_batch(incoming, buffer, indices)
+        return Batch(processed) if self.copied == "result" else processed
 
     def _wrapper_update_with_batch(
         self, batch: RolloutBatchProtocol, original_stats: TrainingStats
@@ -368,17 +384,24 @@ class DemonstrationWrapper(OffPolicyWrapperAlgorithm):
         return original_stats
 
 
-def test_multi_agent_update_within_update_keeps_priorities_apart() -> None:
+@pytest.mark.parametrize("copied", [None, "input", "result"])
+def test_multi_agent_update_within_update_keeps_priorities_apart(
+    copied: Literal["input", "result"] | None, caplog: pytest.LogCaptureFixture
+) -> None:
+    # The name of an agent must not be mistaken for the indices, which a copy doesn't have.
+    agents = ["_agent_indices", "b"]
     marl = MultiAgentOffPolicyAlgorithm(
-        algorithms=[make_zero_dqn(), make_zero_dqn()],
-        env=make_marl_env(["a", "b"]),
+        algorithms=[make_zero_dqn(), make_zero_dqn()], env=make_marl_env(agents)
     )
-    buffer = make_two_player_buffer(["a", "b"], [2.0, 7.0])
-    demos = make_two_player_buffer(["b", "a"], [3.0, 5.0])
+    buffer = make_two_player_buffer(agents, [2.0, 7.0])
+    demos = make_two_player_buffer(agents[::-1], [3.0, 5.0])
     with policy_within_training_step(marl.policy):
-        DemonstrationWrapper(marl, demos).update(buffer, sample_size=0)
+        DemonstrationWrapper(marl, demos, copied).update(buffer, sample_size=0)
 
-    np.testing.assert_allclose(buffer.weight[np.arange(2)], [2.0, 7.0], rtol=1e-5)
+    skipped = copied == "result"
+    assert ("Post-processing is skipped" in caplog.text) == skipped
+    expected = [1.0, 1.0] if skipped else [2.0, 7.0]
+    np.testing.assert_allclose(buffer.weight[np.arange(2)], expected, rtol=1e-5)
     np.testing.assert_allclose(demos.weight[np.arange(2)], [3.0, 5.0], rtol=1e-5)
 
 
@@ -442,44 +465,44 @@ def test_multi_agent_postprocessing_hooks_change_the_reward_of_their_agent(fail:
     np.testing.assert_array_equal(buffer.rew, expected)
 
 
-class CopyingWrapper(OffPolicyWrapperAlgorithm):
-    """Copies the batch before or after the wrapped algorithm's pre-processing."""
-
-    def __init__(self, wrapped_algorithm: OffPolicyAlgorithm, copy_result: bool) -> None:
-        super().__init__(wrapped_algorithm)
-        self.copy_result = copy_result
-
-    def _preprocess_batch(
-        self, batch: RolloutBatchProtocol, buffer: ReplayBuffer, indices: np.ndarray
-    ) -> RolloutBatchProtocol:
-        if self.copy_result:
-            result = Batch(super()._preprocess_batch(batch, buffer, indices))
-        else:
-            result = super()._preprocess_batch(Batch(batch), buffer, indices)
-        return cast(RolloutBatchProtocol, result)
-
-    def _wrapper_update_with_batch(
-        self, batch: RolloutBatchProtocol, original_stats: TrainingStats
-    ) -> TrainingStats:
-        return original_stats
-
-
-@pytest.mark.parametrize("copy_result", [False, True])
-def test_multi_agent_postprocessing_with_copied_batch(
-    copy_result: bool, caplog: pytest.LogCaptureFixture
-) -> None:
-    # The name of an agent must not be mistaken for the indices, which a copy doesn't have.
-    agents = ["_agent_indices", "b"]
+def test_replaced_reward_must_fit_the_reward_storage() -> None:
+    """An integer reward must not silently lose the fraction of a replaced column."""
     marl = MultiAgentOffPolicyAlgorithm(
-        algorithms=[make_zero_dqn(), make_zero_dqn()], env=make_marl_env(agents)
+        algorithms=[make_zero_dqn(), make_zero_dqn()], env=make_marl_env(["a", "b"])
+    )
+    buffer = ReplayBuffer(size=2)
+    add_episode(buffer, ["a", "b"], [[7.0, -7.0], [-3.0, 3.0]])
+    data = Batch(buffer._meta)
+    data.rew = data.rew.astype(np.int64)
+    buffer.set_batch(data)
+
+    def halve_reward(
+        batch: RolloutBatchProtocol, buffer: ReplayBuffer, indices: np.ndarray
+    ) -> None:
+        buffer.set_array_at_key(buffer.rew / 2, "rew")
+
+    with (
+        patch.object(marl.get_algorithm("a"), "_postprocess_batch", halve_reward),
+        policy_within_training_step(marl.policy),
+        pytest.raises(TypeError, match="Cannot cast"),
+    ):
+        marl.update(buffer, sample_size=0)
+
+    assert buffer.rew.dtype == np.int64
+    np.testing.assert_array_equal(buffer.rew, [[7, -7], [-3, 3]])
+
+
+def test_on_policy_batch_of_multiple_agents_has_no_reserved_agent_name() -> None:
+    agents = ["_agent_indices", "b"]
+    marl = MultiAgentOnPolicyAlgorithm(
+        algorithms=[make_ppo(), make_ppo()], env=make_marl_env(agents)
     )
     buffer = make_two_player_buffer(agents, [2.0, 7.0])
-    with policy_within_training_step(marl.policy):
-        CopyingWrapper(marl, copy_result).update(buffer, sample_size=0)
+    batch, indices = buffer.sample(0)
+    processed = marl._preprocess_batch(batch, buffer, indices)
 
-    assert ("Post-processing is skipped" in caplog.text) == copy_result
-    expected = [1.0, 1.0] if copy_result else [2.0, 7.0]
-    np.testing.assert_allclose(buffer.weight[np.arange(2)], expected, rtol=1e-5)
+    for agent, rew in zip(agents, [2.0, 7.0], strict=True):
+        np.testing.assert_array_equal(getattr(processed, agent).rew, [rew])
 
 
 @pytest.mark.parametrize("make_algorithm", [make_ppo, make_dqn])
