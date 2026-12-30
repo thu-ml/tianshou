@@ -1,6 +1,5 @@
 import argparse
 import os
-from typing import Any
 
 import gymnasium as gym
 import numpy as np
@@ -176,16 +175,16 @@ def test_discrete_sac_determinism() -> None:
 @pytest.mark.parametrize("dtype", [torch.int64, torch.int8])
 def test_discrete_sac_policy_accepts_integer_logits(dtype: torch.dtype) -> None:
     """Custom actors may return integer scores, which `log_softmax` does not support."""
-    scores = torch.tensor([[0, 1]], dtype=dtype)
+    scores = torch.tensor([[0.0, 1.0]])
 
     class IntegerActor(torch.nn.Module):
-        def forward(
-            self, obs: Any, state: Any = None, info: Any = None
-        ) -> tuple[torch.Tensor, Any]:
-            return scores, state
+        def forward(self, obs: torch.Tensor, **_: object) -> tuple[torch.Tensor, None]:
+            return obs.to(dtype), None
 
     policy = DiscreteSACPolicy(actor=IntegerActor(), action_space=gym.spaces.Discrete(2))
-    out = policy(Batch(obs=np.zeros((1, 4)), info={}))
-    expected = torch.distributions.Categorical(logits=scores.float())
+    out = policy(Batch(obs=scores, info={}))
+    expected = torch.distributions.Categorical(logits=scores)
     torch.testing.assert_close(out.dist.probs, expected.probs)
     torch.testing.assert_close(out.dist.entropy(), expected.entropy())
+    # callers still get the actor's raw output
+    torch.testing.assert_close(out.logits, scores.to(dtype))
