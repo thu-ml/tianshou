@@ -428,21 +428,31 @@ class RewardPriorities(MARLRandomDiscreteMaskedOffPolicyAlgorithm):
         return MARLRandomTrainingStats()
 
 
-def test_agents_sharing_a_multi_agent_algorithm_keep_priorities_apart() -> None:
+def make_two_teams_sharing_agents(
+    buffer: ReplayBuffer,
+) -> tuple[MultiAgentOffPolicyAlgorithm, MultiAgentOffPolicyAlgorithm]:
+    """Creates the teams "x" and "y", which share the algorithm of the agents "a" and "b", and
+    adds an episode with one transition per agent of each team to the buffer.
+
+    :return: the algorithm of both teams and the one that they share
+    """
     action_space = gym.spaces.Discrete(2)
-    inner = MultiAgentOffPolicyAlgorithm(
+    team = MultiAgentOffPolicyAlgorithm(
         algorithms=[RewardPriorities(action_space), RewardPriorities(action_space)],
         env=make_marl_env(["a", "b"]),
     )
-    outer = MultiAgentOffPolicyAlgorithm(
-        algorithms=[inner, inner],
-        env=make_marl_env(["x", "y"]),
-    )
-    buffer = PrioritizedReplayBuffer(size=4, alpha=1.0, beta=1.0)
+    outer = MultiAgentOffPolicyAlgorithm(algorithms=[team, team], env=make_marl_env(["x", "y"]))
     for i, (outer_id, inner_id) in enumerate([("x", "a"), ("y", "b"), ("x", "b"), ("y", "a")]):
         obs = Batch(agent_id=outer_id, obs=Batch(agent_id=inner_id, obs=[i]))
         rew = (i + 1) * np.array([[2.0, 3.0], [5.0, 7.0]])
-        buffer.add(Batch(obs=obs, obs_next=obs, act=0, rew=rew, terminated=i == 3, truncated=False))
+        row = Batch(obs=obs, obs_next=obs, act=0, rew=rew, terminated=i == 3, truncated=False)
+        buffer.add(Batch.stack([row]), buffer_ids=[0])
+    return outer, team
+
+
+def test_agents_sharing_a_multi_agent_algorithm_keep_priorities_apart() -> None:
+    buffer = PrioritizedReplayBuffer(size=4, alpha=1.0, beta=1.0)
+    outer, _ = make_two_teams_sharing_agents(buffer)
     with policy_within_training_step(outer.policy):
         outer.update(buffer, sample_size=0)
 
@@ -530,18 +540,9 @@ def test_hook_that_sets_the_batch_keeps_the_rewards_of_later_episodes(fail: bool
 def test_teammate_sees_the_rewards_of_all_teams_in_the_sub_buffers(
     sampled_indices: list[int],
 ) -> None:
-    action_space = gym.spaces.Discrete(2)
-    team = MultiAgentOffPolicyAlgorithm(
-        algorithms=[RewardPriorities(action_space), RewardPriorities(action_space)],
-        env=make_marl_env(["a", "b"]),
-    )
-    outer = MultiAgentOffPolicyAlgorithm(algorithms=[team, team], env=make_marl_env(["x", "y"]))
-    buffer = VectorReplayBuffer(total_size=3, buffer_num=1)
-    rew = np.array([[1.0, 2.0], [4.0, 8.0]])
-    for i, (outer_id, inner_id) in enumerate([("x", "a"), ("y", "a"), ("x", "b")]):
-        obs = Batch(agent_id=outer_id, obs=Batch(agent_id=inner_id, obs=[i]))
-        row = Batch(obs=obs, obs_next=obs, act=0, rew=rew, terminated=i == 2, truncated=False)
-        buffer.add(Batch.stack([row]))
+    buffer = VectorReplayBuffer(total_size=4, buffer_num=1)
+    outer, team = make_two_teams_sharing_agents(buffer)
+    expected = buffer.rew.copy()
     worker = buffer.buffers[0]
     seen = []
 
@@ -558,7 +559,7 @@ def test_teammate_sees_the_rewards_of_all_teams_in_the_sub_buffers(
     ):
         outer.update(buffer, sample_size=len(sampled_indices))
 
-    np.testing.assert_array_equal(seen, [[rew] * 3])
+    np.testing.assert_array_equal(seen, [expected])
     assert np.shares_memory(worker.rew, buffer.rew)
 
 
