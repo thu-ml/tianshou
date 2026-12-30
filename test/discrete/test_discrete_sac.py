@@ -1,8 +1,10 @@
 import argparse
 import os
+from typing import Any
 
 import gymnasium as gym
 import numpy as np
+import pytest
 import torch
 from torch.utils.tensorboard import SummaryWriter
 
@@ -14,7 +16,7 @@ from tianshou.algorithm.modelfree.discrete_sac import (
 )
 from tianshou.algorithm.modelfree.sac import AutoAlpha
 from tianshou.algorithm.optim import AdamOptimizerFactory
-from tianshou.data import Collector, CollectStats, VectorReplayBuffer
+from tianshou.data import Batch, Collector, CollectStats, VectorReplayBuffer
 from tianshou.env import DummyVectorEnv
 from tianshou.trainer import OffPolicyTrainerParams
 from tianshou.utils import TensorboardLogger
@@ -169,3 +171,21 @@ def test_discrete_sac_determinism() -> None:
     AlgorithmDeterminismTest(
         "discrete_sac", main_fn, get_args(), ignored_messages=ignored_messages
     ).run()
+
+
+@pytest.mark.parametrize("dtype", [torch.int64, torch.int8])
+def test_discrete_sac_policy_accepts_integer_logits(dtype: torch.dtype) -> None:
+    """Custom actors may return integer scores, which `log_softmax` does not support."""
+    scores = torch.tensor([[0, 1]], dtype=dtype)
+
+    class IntegerActor(torch.nn.Module):
+        def forward(
+            self, obs: Any, state: Any = None, info: Any = None
+        ) -> tuple[torch.Tensor, Any]:
+            return scores, state
+
+    policy = DiscreteSACPolicy(actor=IntegerActor(), action_space=gym.spaces.Discrete(2))
+    out = policy(Batch(obs=np.zeros((1, 4)), info={}))
+    expected = torch.distributions.Categorical(logits=scores.float())
+    torch.testing.assert_close(out.dist.probs, expected.probs)
+    torch.testing.assert_close(out.dist.entropy(), expected.entropy())

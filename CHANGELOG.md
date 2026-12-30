@@ -176,9 +176,9 @@
   actors that output logits. Restoring an experiment with `Experiment.from_directory` keeps its
   saved actor factory. Loading old weights into a new default builder uses logits and can change
   actions.
-* `DiscreteSACPolicy` now computes the entropy correctly if the actor's logits are large relative
-  to their precision. With bfloat16 autocast, the logits `(64, 64)` used to give an entropy of
-  0.5 instead of 0.69, which also changed the critic targets.
+* `DiscreteSACPolicy` now computes the entropy correctly if the actor outputs floating-point
+  logits that are large relative to their precision. With bfloat16 autocast, the logits `(64, 64)`
+  used to give an entropy of 0.5 instead of 0.69, which also changed the critic targets.
 
 ## Replay and data collection
 

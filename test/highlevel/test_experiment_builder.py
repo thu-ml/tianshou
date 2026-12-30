@@ -1,12 +1,10 @@
 import subprocess
 import sys
-from unittest.mock import patch
 
 import pytest
 import torch
 
 from test.highlevel.env_factory import ContinuousTestEnvFactory, DiscreteTestEnvFactory
-from tianshou.algorithm.modelfree.discrete_sac import DiscreteSACPolicy
 from tianshou.data import Batch, CollectStats
 from tianshou.highlevel.config import (
     OffPolicyTrainingConfig,
@@ -168,14 +166,15 @@ def test_discrete_sac_default_actor_outputs_logits(customize_actor: bool) -> Non
         builder.with_actor_factory_default(hidden_sizes=(8,))
     world = builder.build().create_experiment_world()
     policy = world.algorithm.policy
-    assert isinstance(policy, DiscreteSACPolicy)
     assert isinstance(policy.actor, DiscreteActor)
 
     obs, _ = world.envs.training_envs.reset()
     scores = torch.tensor([[10.0, 0.0], [2**24, 2**24]])
-    with patch.object(policy.actor.last, "forward", return_value=scores):
-        dist = policy(Batch(obs=obs, info={})).dist
-    torch.testing.assert_close(dist.logits, scores.log_softmax(-1))
+    with policy.actor.last.register_forward_hook(lambda *_: scores.clone()):
+        out = policy(Batch(obs=obs, info={}))
+    torch.testing.assert_close(out.dist.logits, scores.log_softmax(-1))
+    # callers still get the actor's raw output
+    torch.testing.assert_close(out.logits, scores)
 
 
 def test_experiment_module_does_not_require_eval_extra() -> None:
