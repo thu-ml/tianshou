@@ -9,8 +9,8 @@ import torch.nn.functional as F
 from tianshou.algorithm import Algorithm
 from tianshou.algorithm.algorithm_base import (
     OfflineAlgorithm,
-    OffPolicyAlgorithm,
     Policy,
+    PriorityKeepingOffPolicyAlgorithm,
     TrainingStats,
 )
 from tianshou.algorithm.optim import OptimizerFactory
@@ -128,7 +128,7 @@ class ImitationLearningAlgorithmMixin:
 
 
 class OffPolicyImitationLearning(
-    OffPolicyAlgorithm[ImitationPolicy],
+    PriorityKeepingOffPolicyAlgorithm[ImitationPolicy],
     ImitationLearningAlgorithmMixin,
 ):
     """Implementation of off-policy vanilla imitation learning."""

@@ -74,6 +74,17 @@
   `IQN` and `FQF` now prefer legal actions even when their scores tie the mask's fill value.
 * `Trainer.execute_epoch()` now returns the statistics of the epoch's last training
   collection in `EpochStats.train_collect_stat`. It used to be `None` for online trainers.
+* Off-policy multi-agent updates now call each sampled agent's post-processing hook. DQN can
+  update replay priorities, and custom hooks also run on ordinary buffers.
+* With stacked frames, off-policy multi-agent updates now give each transition only to the agent
+  that acted in it. An agent's batch can therefore be smaller than before. If it contains a single
+  transition, layers like `BatchNorm1d` raise in training mode, so sample more turns per agent.
+* A reward column that a multi-agent hook replaces during pre-processing now also stays in the
+  buffer for the following updates, on-policy ones included. An integer reward only
+  accepts replacements allowed by NumPy's `safe` casting rule. Other dtypes raise `TypeError`.
+* `OffPolicyImitationLearning` and the random agent no longer overwrite replay priorities. If your
+  learner inherits from one of them and writes priorities to `batch.weight`, set
+  `_postprocess_batch = Algorithm._postprocess_batch`. Calling `super()` still reaches the no-op.
 * `MultiAgentPolicy` now collects training data with each agent's training settings.
   DQN agents use `eps_training`, and agents with `deterministic_eval` can still sample actions.
   Custom loops can use `with policy.within_training_step():`. The existing
