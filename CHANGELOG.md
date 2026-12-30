@@ -83,9 +83,8 @@
   buffer for the following updates, on-policy ones included. An integer reward only
   accepts replacements allowed by NumPy's `safe` casting rule. Other dtypes raise `TypeError`.
 * `OffPolicyImitationLearning` and the random agent no longer overwrite replay priorities. If your
-  learner inherits `KeepReplayPrioritiesMixin` (for example, via the random agent) and writes
-  priorities to `batch.weight`, set `_postprocess_batch = Algorithm._postprocess_batch`. Calling
-  `super()` still reaches the no-op.
+  learner inherits from one of them and writes priorities to `batch.weight`, set
+  `_postprocess_batch = Algorithm._postprocess_batch`. Calling `super()` still reaches the no-op.
 * `MultiAgentPolicy` now collects training data with each agent's training settings.
   DQN agents use `eps_training`, and agents with `deterministic_eval` can still sample actions.
   Custom loops can use `with policy.within_training_step():`. The existing

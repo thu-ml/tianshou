@@ -872,25 +872,6 @@ class Algorithm(torch.nn.Module, Generic[TPolicy, TTrainerParams], ABC):
         return trainer.run()
 
 
-class KeepReplayPrioritiesMixin:
-    """Mixin for algorithms that don't compute new priorities for a prioritized replay buffer.
-
-    After the update, the batch of such an algorithm still holds the importance weights from
-    sampling. :meth:`Algorithm._postprocess_batch` would write them to the buffer as priorities.
-
-    A subclass of such an algorithm that does compute priorities, and stores them in `batch.weight`,
-    can restore the default with ``_postprocess_batch = Algorithm._postprocess_batch``.
-    """
-
-    def _postprocess_batch(
-        self,
-        batch: RolloutBatchProtocol,
-        buffer: ReplayBuffer,
-        indices: np.ndarray,
-    ) -> None:
-        """Leaves the priorities in the buffer unchanged."""
-
-
 class OnPolicyAlgorithm(
     Algorithm[TPolicy, "OnPolicyTrainerParams"],
     Generic[TPolicy],
@@ -967,6 +948,26 @@ class OffPolicyAlgorithm(
             buffer=buffer,
             update_with_batch_fn=update_with_batch_fn,
         )
+
+
+class PriorityKeepingOffPolicyAlgorithm(OffPolicyAlgorithm[TPolicy], Generic[TPolicy], ABC):
+    """Base class for off-policy algorithms that don't compute new priorities for a prioritized
+    replay buffer.
+
+    After the update, the batch of such an algorithm still holds the importance weights from
+    sampling. :meth:`Algorithm._postprocess_batch` would write them to the buffer as priorities.
+
+    A subclass of such an algorithm that does compute priorities, and stores them in `batch.weight`,
+    can restore the default with ``_postprocess_batch = Algorithm._postprocess_batch``.
+    """
+
+    def _postprocess_batch(
+        self,
+        batch: RolloutBatchProtocol,
+        buffer: ReplayBuffer,
+        indices: np.ndarray,
+    ) -> None:
+        """Leaves the priorities in the buffer unchanged."""
 
 
 class OfflineAlgorithm(

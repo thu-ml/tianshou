@@ -540,26 +540,26 @@ def test_hook_that_sets_the_batch_keeps_the_rewards_of_later_episodes(fail: bool
 def test_teammate_sees_the_rewards_of_all_teams_in_the_sub_buffers(
     sampled_indices: list[int],
 ) -> None:
-    buffer = VectorReplayBuffer(total_size=4, buffer_num=1)
+    buffer = VectorReplayBuffer(total_size=8, buffer_num=2)
     outer, team = make_two_teams_sharing_agents(buffer)
-    expected = buffer.rew.copy()
+    expected = buffer[:].rew
     worker = buffer.buffers[0]
-    seen = []
 
-    def record_rewards(
+    def double_rewards(
         batch: RolloutBatchProtocol, buffer: ReplayBuffer, indices: np.ndarray
     ) -> RolloutBatchProtocol:
-        seen.append(worker.rew.copy())
+        np.testing.assert_array_equal(worker.rew, expected)
+        worker.rew[:] *= 2
         return batch
 
     with (
         patch.object(buffer, "sample_indices", return_value=np.array(sampled_indices)),
-        patch.object(team.get_algorithm("b"), "_preprocess_batch", record_rewards),
+        patch.object(team.get_algorithm("b"), "_preprocess_batch", double_rewards),
         policy_within_training_step(outer.policy),
     ):
         outer.update(buffer, sample_size=len(sampled_indices))
 
-    np.testing.assert_array_equal(seen, [expected])
+    np.testing.assert_array_equal(buffer[:].rew, 2 * expected)
     assert np.shares_memory(worker.rew, buffer.rew)
 
 
