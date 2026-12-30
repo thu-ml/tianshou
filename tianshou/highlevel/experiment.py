@@ -794,14 +794,11 @@ class OffPolicyExperimentBuilder(ExperimentBuilder[OffPolicyTrainingConfig], ABC
 
 
 class _BuilderMixinActorFactory(ActorFutureProviderProtocol):
-    def __init__(self, continuous_actor_type: ContinuousActorType, discrete_softmax: bool = True):
-        """
-        :param continuous_actor_type: the type of actor to create by default for continuous action spaces
-        :param discrete_softmax: whether, for discrete action spaces, the default actor shall output
-            probabilities (True) or logits (False)
-        """
+    _discrete_softmax = True
+    """whether, for discrete action spaces, the default actor outputs probabilities instead of logits"""
+
+    def __init__(self, continuous_actor_type: ContinuousActorType):
         self._continuous_actor_type = continuous_actor_type
-        self._discrete_softmax = discrete_softmax
         self._actor_future = ActorFuture()
         self._actor_factory: ActorFactory | None = None
 
@@ -916,8 +913,10 @@ class _BuilderMixinActorFactory_DiscreteOnly(_BuilderMixinActorFactory):
     and the actor component outputs logits.
     """
 
+    _discrete_softmax = False
+
     def __init__(self) -> None:
-        super().__init__(ContinuousActorType.UNSUPPORTED, discrete_softmax=False)
+        super().__init__(ContinuousActorType.UNSUPPORTED)
 
     def with_actor_factory_default(
         self,

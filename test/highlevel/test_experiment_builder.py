@@ -1,5 +1,6 @@
 import subprocess
 import sys
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -153,7 +154,11 @@ def test_experiment_builder_discrete_default_params(
 
 @pytest.mark.parametrize("customize_actor", [False, True])
 def test_discrete_sac_default_actor_outputs_logits(customize_actor: bool) -> None:
-    """The policy uses the actor's output as logits, so the actor must not apply a softmax itself."""
+    """The policy uses the actor's output as logits, so the actor must not apply a softmax itself.
+
+    The second row of scores checks that the policy normalizes large logits without losing precision,
+    which would change the entropy.
+    """
     builder = DiscreteSACExperimentBuilder(
         experiment_config=ExperimentConfig(persistence_enabled=False, watch=False, device="cpu"),
         env_factory=DiscreteTestEnvFactory(),
@@ -166,16 +171,11 @@ def test_discrete_sac_default_actor_outputs_logits(customize_actor: bool) -> Non
     assert isinstance(policy, DiscreteSACPolicy)
     assert isinstance(policy.actor, DiscreteActor)
 
-    # let the last layer output the logits (10, 0) for every observation
-    weight, bias = policy.actor.last.parameters()
-    with torch.no_grad():
-        weight.zero_()
-        bias.copy_(torch.tensor([10.0, 0.0]))
     obs, _ = world.envs.training_envs.reset()
-    probs = policy(Batch(obs=obs, info={})).dist.probs
-
-    expected = torch.tensor([10.0, 0.0]).softmax(-1).expand_as(probs)
-    torch.testing.assert_close(probs, expected)
+    scores = torch.tensor([[10.0, 0.0], [2**24, 2**24]])
+    with patch.object(policy.actor.last, "forward", return_value=scores):
+        dist = policy(Batch(obs=obs, info={})).dist
+    torch.testing.assert_close(dist.logits, scores.log_softmax(-1))
 
 
 def test_experiment_module_does_not_require_eval_extra() -> None:

@@ -73,7 +73,9 @@ class DiscreteSACPolicy(Policy):
         **kwargs: Any,
     ) -> Batch:
         logits_BA, hidden_BH = self.actor(batch.obs, state=state, info=batch.info)
-        dist = Categorical(logits=logits_BA)
+        # Categorical normalizes logits by subtracting their logsumexp, which gives a wrong entropy
+        # if the logits are large relative to their precision, e.g. (64, 64) in bfloat16
+        dist = Categorical(logits=logits_BA.log_softmax(-1))
         act_B = (
             dist.mode
             if self.deterministic_eval and not self.is_within_training_step

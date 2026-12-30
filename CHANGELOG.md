@@ -172,11 +172,13 @@
 * `DiscreteSACExperimentBuilder` now creates a default actor that outputs logits, which is what
   `DiscreteSACPolicy` expects. The actor used to output probabilities, so the policy applied
   softmax twice and never chose an action with a probability above `e / (e + n - 1)` for `n`
-  actions, e.g. 73% for two actions. This also applies to `with_actor_factory_default`.
-  Weights saved with the old default still load and keep their greedy actions, but sampled
-  actions follow the learned preferences more closely, so training results change.
-  Factories passed to `with_actor_factory` must create actors that output logits
-  (`softmax_output=False` for `ActorFactoryDiscreteNet`).
+  actions, e.g. 73% for two actions. Factories passed to `with_actor_factory` must also create
+  actors that output logits. Restoring an experiment with `Experiment.from_directory` keeps its
+  saved actor factory. Loading old weights into a new default builder uses logits and can change
+  actions.
+* `DiscreteSACPolicy` now computes the entropy correctly if the actor's logits are large relative
+  to their precision. With bfloat16 autocast, the logits `(64, 64)` used to give an entropy of
+  0.5 instead of 0.69, which also changed the critic targets.
 
 ## Replay and data collection
 
