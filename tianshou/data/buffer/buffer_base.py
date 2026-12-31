@@ -354,6 +354,18 @@ class ReplayBuffer:
         if len(self._meta.get_keys()) == 0:
             self._meta = create_value(buffer._meta, self.maxsize, stack=False)  # type: ignore
         self._meta[updated_indices] = buffer._meta[from_indices]
+        done_positions = np.flatnonzero(self.done[updated_indices])
+        unfinished = updated_indices
+        if len(done_positions) > 0:
+            # the copied data ends an episode, so the next one starts after it
+            last_done = updated_indices[done_positions[-1]]
+            self._ep_start_idx = (last_done + 1) % self.maxsize
+            self._ep_return, self._ep_len = 0.0, 0
+            unfinished = updated_indices[done_positions[-1] + 1 :]
+        if len(unfinished) > 0:
+            # count the copied transitions of the episode that is still running
+            self._ep_return += self.rew[unfinished].sum(axis=0, dtype=np.float64)  # type: ignore
+            self._ep_len += len(unfinished)
         return updated_indices
 
     def _update_state_pre_add(

@@ -2056,3 +2056,32 @@ def test_add_last_frame_requires_obs_next_only_when_stored() -> None:
     buffer = ReplayBuffer(2, save_only_last_obs=True, ignore_obs_next=True)
     buffer.add(batch, buffer_ids=[0])
     assert buffer[0].obs == 2
+
+
+@pytest.mark.parametrize(
+    ("copied_dones", "expected_start", "expected_len"),
+    [((False, False, True), 3, 2), ((False, True, False), 2, 3), ((False, False), 0, 4)],
+)
+def test_update_moves_episode_start(
+    copied_dones: tuple[bool, ...],
+    expected_start: int,
+    expected_len: int,
+) -> None:
+    def transition(done: bool) -> RolloutBatchProtocol:
+        return cast(
+            RolloutBatchProtocol,
+            Batch(obs=0, act=0, rew=1.0, terminated=done, truncated=False, obs_next=0),
+        )
+
+    source = ReplayBuffer(10)
+    for done in copied_dones:
+        source.add(transition(done))
+    target = ReplayBuffer(10)
+    target.update(source)
+
+    target.add(transition(False))
+    _, ep_return, ep_len, ep_start = target.add(transition(True))
+
+    assert ep_start[0] == expected_start
+    assert ep_len[0] == expected_len
+    assert ep_return[0] == expected_len

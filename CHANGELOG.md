@@ -2,6 +2,8 @@
 
 ## Algorithms and training
 
+* `ReplayBuffer.update` now updates the start index, length and return of the running episode from
+  the copied transitions. A following episode reported the start index from before the copy.
 * `C51Policy`, and thus `RainbowDQN`, now uses the noise of `NoisyLinear` layers when collecting
   training data. The collector computes actions in eval mode, in which these layers only use their
   mean weights, so noisy networks never explored: with `eps_training=0`, training data was collected
