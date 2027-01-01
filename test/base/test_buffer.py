@@ -2061,18 +2061,14 @@ def test_add_last_frame_requires_obs_next_only_when_stored() -> None:
 @pytest.mark.parametrize("capacity", [3, 8])
 @pytest.mark.parametrize("prefix_rew", [None, 1e16])
 @pytest.mark.parametrize(
-    "flags",
-    [
-        [(False, False), (False, False), (False, False), (False, False)],
-        [(False, False), (True, False), (False, False), (False, False)],
-        [(False, False), (False, True), (False, False), (False, False)],
-        [(False, False), (False, False), (False, False), (True, False)],
-    ],
+    ("terminated_at", "truncated_at"),
+    [(None, None), (0, None), (None, 1), (3, 1)],
 )
 def test_update_matches_add_episode_state(
     capacity: int,
     prefix_rew: float | None,
-    flags: list[tuple[bool, bool]],
+    terminated_at: int | None,
+    truncated_at: int | None,
 ) -> None:
     def make_row(rew: float, terminated: bool, truncated: bool) -> RolloutBatchProtocol:
         return cast(
@@ -2081,14 +2077,6 @@ def test_update_matches_add_episode_state(
         )
 
     rewards = [-1e16, 1.0, 2.0, 4.0]
-    imported = [
-        make_row(rew, terminated, truncated)
-        for rew, (terminated, truncated) in zip(rewards, flags, strict=True)
-    ]
-    source = ReplayBuffer(len(imported))
-    for row in imported:
-        source.add(row)
-
     target = ReplayBuffer(capacity)
     direct = ReplayBuffer(capacity)
     if prefix_rew is not None:
@@ -2096,7 +2084,13 @@ def test_update_matches_add_episode_state(
         target.add(prefix)
         direct.add(prefix)
 
-    slots = [direct.add(row)[0][0] for row in imported]
+    source = ReplayBuffer(len(rewards))
+    slots = []
+    for i, reward in enumerate(rewards):
+        row = make_row(reward, i == terminated_at, i == truncated_at)
+        source.add(row)
+        slots.append(direct.add(row)[0][0])
+
     np.testing.assert_array_equal(target.update(source), slots)
     assert target[:] == direct[:]
 
