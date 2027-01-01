@@ -135,6 +135,16 @@ def test_async_env(size: int = 10000, num: int = 8, sleep: float = 0.1) -> None:
             assert spent_time < 6.0 * sleep * num / (num + 1)
 
 
+@pytest.mark.parametrize("kwargs", [{"wait_num": 3}, {"timeout": 1.0}])
+def test_async_dummy_env_returns_all_ready_envs(kwargs: dict[str, Any]) -> None:
+    v = DummyVectorEnv([lambda: MoveToRightEnv(size=10) for _ in range(4)], **kwargs)
+    v.reset()
+    for _ in range(2):
+        info = v.step([1] * 4)[-1]
+        assert [i["env_id"] for i in info] == [0, 1, 2, 3]
+    v.close()
+
+
 def test_async_check_id(
     size: int = 100,
     num: int = 4,

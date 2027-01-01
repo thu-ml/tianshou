@@ -176,6 +176,8 @@
   sampling. Pass `random_seed` when creating a buffer to choose its sampling sequence.
   Training traces may change. Older vector checkpoints retain the manager's saved RNG,
   which may still be at the default seed (42).
+* `DummyVectorEnv.step()` with `wait_num` or `timeout` now returns every environment it stepped.
+  It used to skip every second one, so 4 environments with `wait_num=3` returned only 2 results.
 
 ## Documentation
 
