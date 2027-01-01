@@ -1,7 +1,9 @@
 import subprocess
 import sys
 
+import numpy as np
 import pytest
+import torch
 
 from test.highlevel.env_factory import ContinuousTestEnvFactory, DiscreteTestEnvFactory
 from tianshou.data import CollectStats
@@ -27,6 +29,8 @@ from tianshou.highlevel.experiment import (
     TD3ExperimentBuilder,
     TRPOExperimentBuilder,
 )
+from tianshou.utils.net.common import Net
+from tianshou.utils.net.continuous import ContinuousCritic
 
 
 def _negative_mean_return(stats: CollectStats) -> float:
@@ -171,3 +175,51 @@ def test_missing_eval_extra_is_reported_before_training(monkeypatch: pytest.Monk
     )
     with pytest.raises(ModuleNotFoundError, match="rliable"):
         builder.build_and_run(num_experiments=2)
+
+
+def test_continuous_critic_reuse_actor_with_action() -> None:
+    training_config = OffPolicyTrainingConfig(
+        max_epochs=1,
+        epoch_num_steps=16,
+        collection_step_num_env_steps=16,
+        num_training_envs=1,
+        num_test_envs=1,
+        batch_size=8,
+    )
+    builder = SACExperimentBuilder(
+        experiment_config=ExperimentConfig(persistence_enabled=False, watch=False, device="cpu"),
+        env_factory=ContinuousTestEnvFactory(),
+        training_config=training_config,
+    ).with_common_critic_factory_use_actor()
+    result = builder.build().run()
+    assert result.trainer_result is not None
+
+
+def test_continuous_critic_apply_preprocess_net_to_obs_only_validation() -> None:
+    preprocess = Net(state_shape=(3,), hidden_sizes=[16])
+    critic = ContinuousCritic(
+        preprocess_net=preprocess,
+        apply_preprocess_net_to_obs_only=True,
+        action_shape=(2,),
+    )
+    obs = torch.zeros((4, 3), dtype=torch.float32)
+    act = torch.ones((4, 2), dtype=torch.float32)
+    out = critic(obs, act)
+    assert out.shape == (4, 1)
+    out.sum().backward()
+    assert any(p.grad is not None for p in preprocess.parameters())
+
+    with pytest.raises(ValueError, match="requires act"):
+        critic(obs)
+
+    # Legacy pickled critics without _action_dim remain loadable with act=None.
+    legacy_critic = ContinuousCritic(
+        preprocess_net=preprocess,
+        apply_preprocess_net_to_obs_only=True,
+    )
+    state = legacy_critic.__dict__.copy()
+    state.pop("_action_dim", None)
+    restored = ContinuousCritic.__new__(ContinuousCritic)
+    restored.__setstate__(state)
+    assert restored._action_dim == 0
+    assert restored(np.zeros((2, 3), dtype=np.float32)).shape == (2, 1)

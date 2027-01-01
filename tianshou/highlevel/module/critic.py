@@ -172,8 +172,10 @@ class CriticFactoryReuseActor(CriticFactory):
                 last_size=last_size,
             ).to(device)
         elif envs.get_type().is_continuous():
+            action_shape = envs.get_action_shape() if use_action else 0
             return ContinuousCritic(
                 preprocess_net=actor.get_preprocess_net(),
+                action_shape=action_shape,
                 apply_preprocess_net_to_obs_only=True,
             ).to(device)
         else:
