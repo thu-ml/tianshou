@@ -291,6 +291,9 @@ class ReplayBuffer:
         batch = cast(RolloutBatchProtocol, batch)
         buf.set_batch(batch)
         buf._size = size
+        buf._insertion_idx = size % buf.maxsize
+        buf._ep_start_idx = size % buf.maxsize
+        buf.last_index = np.array([size - 1])
         return buf
 
     def reset(self, keep_statistics: bool = False) -> None:

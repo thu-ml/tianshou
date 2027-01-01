@@ -1716,6 +1716,66 @@ def test_from_data() -> None:
     os.remove(path)
 
 
+def test_from_data_updates_last_index_and_navigation() -> None:
+    obs_data = np.arange(10, dtype=np.float32).reshape(10, 1)
+    obs_next_data = np.arange(1, 11, dtype=np.float32).reshape(10, 1)
+    act_data = np.arange(10, dtype=np.int64)
+    rew_data = np.ones(10, dtype=np.float32)
+    terminated_finished = np.array([False] * 9 + [True], dtype=bool)
+    truncated_zeros = np.zeros(10, dtype=bool)
+    done_finished = np.logical_or(terminated_finished, truncated_zeros)
+
+    f, path = tempfile.mkstemp(suffix=".hdf5")
+    os.close(f)
+    try:
+        with h5py.File(path, "w") as hf:
+            obs = hf.create_dataset("obs", data=obs_data)
+            act = hf.create_dataset("act", data=act_data)
+            rew = hf.create_dataset("rew", data=rew_data)
+            terminated = hf.create_dataset("terminated", data=terminated_finished)
+            truncated = hf.create_dataset("truncated", data=truncated_zeros)
+            done = hf.create_dataset("done", data=done_finished)
+            obs_next = hf.create_dataset("obs_next", data=obs_next_data)
+
+            buf = ReplayBuffer.from_data(obs, act, rew, terminated, truncated, done, obs_next)
+            assert len(buf) == 10
+            assert buf.last_index[0] == 9
+            assert buf.prev(1) == 0
+            assert buf.next(8) == 9
+            assert buf.next(9) == 9
+            assert buf.prev(0) == 0
+
+            buf.stack_num = 2
+            buf._sample_avail = True
+            obs1 = buf[1].obs
+            obs0 = buf[0].obs
+            assert isinstance(obs1, np.ndarray)
+            assert isinstance(obs0, np.ndarray)
+            np.testing.assert_array_equal(obs1, np.array([[0.0], [1.0]], dtype=np.float32))
+            np.testing.assert_array_equal(obs0, np.array([[0.0], [0.0]], dtype=np.float32))
+            # Index 0 wraps onto itself under prev(), so only indices 1..9 have a prior frame.
+            np.testing.assert_array_equal(buf.sample_indices(0), np.arange(1, 10))
+            buf.stack_num = 3
+            obs2 = buf[2].obs
+            assert isinstance(obs2, np.ndarray)
+            np.testing.assert_array_equal(obs2, np.array([[0.0], [1.0], [2.0]], dtype=np.float32))
+            np.testing.assert_array_equal(buf.sample_indices(0), np.arange(2, 10))
+
+            terminated_unfinished = np.zeros(10, dtype=bool)
+            done_unfinished = np.zeros(10, dtype=bool)
+            term_u = hf.create_dataset("terminated_u", data=terminated_unfinished)
+            trunc_u = hf.create_dataset("truncated_u", data=truncated_zeros)
+            done_u = hf.create_dataset("done_u", data=done_unfinished)
+            buf_unfinished = ReplayBuffer.from_data(
+                obs, act, rew, term_u, trunc_u, done_u, obs_next
+            )
+            assert buf_unfinished.prev(0) == 0
+            assert buf_unfinished.next(9) == 9
+            np.testing.assert_array_equal(buf_unfinished.unfinished_index(), np.array([9]))
+    finally:
+        os.remove(path)
+
+
 def test_custom_key() -> None:
     batch = cast(
         RolloutBatchProtocol,
