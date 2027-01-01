@@ -182,6 +182,8 @@ class GAIL(PPO):
             gamma=gamma,
             return_scaling=return_scaling,
         )
+        if disc_update_num <= 0:
+            raise ValueError(f"disc_update_num must be positive, got {disc_update_num}")
         self.disc_net = disc_net
         self.disc_optim = self._create_optimizer(self.disc_net, disc_optim)
         self.disc_update_num = disc_update_num
@@ -222,7 +224,7 @@ class GAIL(PPO):
         losses = []
         acc_pis = []
         acc_exps = []
-        bsz = len(batch) // self.disc_update_num
+        bsz = max(1, len(batch) // self.disc_update_num)
         for b in batch.split(bsz, merge_last=True):
             logits_pi = self.disc(b)
             exp_b = self.expert_buffer.sample(bsz)[0]

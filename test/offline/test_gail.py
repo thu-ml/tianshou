@@ -4,6 +4,7 @@ import pickle
 
 import gymnasium as gym
 import numpy as np
+import pytest
 import torch
 from torch.distributions import Distribution, Independent, Normal
 from torch.utils.tensorboard import SummaryWriter
@@ -11,9 +12,10 @@ from torch.utils.tensorboard import SummaryWriter
 from test.determinism_test import AlgorithmDeterminismTest
 from test.offline.gather_pendulum_data import expert_file_name, gather_data
 from tianshou.algorithm import GAIL, Algorithm
+from tianshou.algorithm.imitation.gail import GailTrainingStats
 from tianshou.algorithm.modelfree.reinforce import ProbabilisticActorPolicy
 from tianshou.algorithm.optim import AdamOptimizerFactory
-from tianshou.data import Collector, CollectStats, VectorReplayBuffer
+from tianshou.data import Batch, Collector, CollectStats, ReplayBuffer, VectorReplayBuffer
 from tianshou.env import DummyVectorEnv
 from tianshou.trainer import OnPolicyTrainerParams
 from tianshou.utils import TensorboardLogger
@@ -228,3 +230,100 @@ def test_gail(args: argparse.Namespace = get_args(), enable_assertions: bool = T
 def test_gail_determinism() -> None:
     main_fn = lambda args: test_gail(args, enable_assertions=False)
     AlgorithmDeterminismTest("offline_gail", main_fn, get_args(), is_offline=True).run()
+
+
+def test_gail_update_with_small_batch_and_invalid_disc_update_num() -> None:
+    obs_dim, act_dim = 3, 1
+    action_space = gym.spaces.Box(low=-1.0, high=1.0, shape=(act_dim,))
+    actor = ContinuousActorProbabilistic(
+        preprocess_net=Net(state_shape=obs_dim, hidden_sizes=[8]),
+        action_shape=act_dim,
+        unbounded=True,
+    )
+    critic = ContinuousCritic(preprocess_net=Net(state_shape=obs_dim, hidden_sizes=[8]))
+    disc_net = ContinuousCritic(
+        preprocess_net=Net(
+            state_shape=obs_dim,
+            action_shape=act_dim,
+            hidden_sizes=[8],
+            concat=True,
+        ),
+    )
+
+    def dist(loc_scale: tuple[torch.Tensor, torch.Tensor]) -> Distribution:
+        loc, scale = loc_scale
+        return Independent(Normal(loc, scale), 1)
+
+    policy = ProbabilisticActorPolicy(actor=actor, dist_fn=dist, action_space=action_space)
+    expert_buffer = ReplayBuffer(10)
+    expert_buffer.add(
+        Batch(
+            obs=np.zeros((1, obs_dim), dtype=np.float32),
+            act=np.zeros((1, act_dim), dtype=np.float32),
+            rew=np.array([1.0], dtype=np.float32),
+            terminated=np.array([True]),
+            truncated=np.array([False]),
+            obs_next=np.ones((1, obs_dim), dtype=np.float32),
+        ),
+        buffer_ids=[0],
+    )
+
+    for invalid in (0, -2):
+        with pytest.raises(ValueError, match="disc_update_num"):
+            GAIL(
+                policy=policy,
+                critic=critic,
+                optim=AdamOptimizerFactory(lr=1e-3),
+                expert_buffer=expert_buffer,
+                disc_net=disc_net,
+                disc_optim=AdamOptimizerFactory(lr=1e-3),
+                disc_update_num=invalid,
+            )
+
+    gail = GAIL(
+        policy=policy,
+        critic=critic,
+        optim=AdamOptimizerFactory(lr=1e-3),
+        expert_buffer=expert_buffer,
+        disc_net=disc_net,
+        disc_optim=AdamOptimizerFactory(lr=1e-3),
+        disc_update_num=4,
+    )
+    rollout_buffer = ReplayBuffer(10)
+    for step in range(3):
+        rollout_buffer.add(
+            Batch(
+                obs=np.full((1, obs_dim), float(step), dtype=np.float32),
+                act=np.zeros((1, act_dim), dtype=np.float32),
+                rew=np.array([1.0], dtype=np.float32),
+                terminated=np.array([step == 2]),
+                truncated=np.array([False]),
+                obs_next=np.full((1, obs_dim), float(step + 1), dtype=np.float32),
+            ),
+            buffer_ids=[0],
+        )
+
+    with policy.within_training_step():
+        stats = gail.update(rollout_buffer, batch_size=None, repeat=1)
+    assert isinstance(stats, GailTrainingStats)
+    assert np.isfinite(stats.disc_loss.mean)
+    assert np.isfinite(stats.loss.mean)
+
+    # Single-step rollout buffer (len(batch) == 1 < disc_update_num) also updates cleanly.
+    single_step_buffer = ReplayBuffer(10)
+    single_step_buffer.add(
+        Batch(
+            obs=np.zeros((1, obs_dim), dtype=np.float32),
+            act=np.zeros((1, act_dim), dtype=np.float32),
+            rew=np.array([1.0], dtype=np.float32),
+            terminated=np.array([True]),
+            truncated=np.array([False]),
+            obs_next=np.ones((1, obs_dim), dtype=np.float32),
+        ),
+        buffer_ids=[0],
+    )
+    with policy.within_training_step():
+        single_stats = gail.update(single_step_buffer, batch_size=None, repeat=1)
+    assert isinstance(single_stats, GailTrainingStats)
+    assert np.isfinite(single_stats.disc_loss.mean)
+    assert np.isfinite(single_stats.loss.mean)
