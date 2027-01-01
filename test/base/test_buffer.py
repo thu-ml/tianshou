@@ -2058,30 +2058,47 @@ def test_add_last_frame_requires_obs_next_only_when_stored() -> None:
     assert buffer[0].obs == 2
 
 
+@pytest.mark.parametrize("capacity", [3, 8])
+@pytest.mark.parametrize("prefix_rew", [None, 1e16])
 @pytest.mark.parametrize(
-    ("copied_dones", "expected_start", "expected_len"),
-    [((False, False, True), 3, 2), ((False, True, False), 2, 3), ((False, False), 0, 4)],
+    "flags",
+    [
+        [(False, False), (False, False), (False, False), (False, False)],
+        [(False, False), (True, False), (False, False), (False, False)],
+        [(False, False), (False, True), (False, False), (False, False)],
+        [(False, False), (False, False), (False, False), (True, False)],
+    ],
 )
-def test_update_moves_episode_start(
-    copied_dones: tuple[bool, ...],
-    expected_start: int,
-    expected_len: int,
+def test_update_matches_add_episode_state(
+    capacity: int,
+    prefix_rew: float | None,
+    flags: list[tuple[bool, bool]],
 ) -> None:
-    def transition(done: bool) -> RolloutBatchProtocol:
+    def make_row(rew: float, terminated: bool, truncated: bool) -> RolloutBatchProtocol:
         return cast(
             RolloutBatchProtocol,
-            Batch(obs=0, act=0, rew=1.0, terminated=done, truncated=False, obs_next=0),
+            Batch(obs=0, act=0, rew=rew, terminated=terminated, truncated=truncated, obs_next=0),
         )
 
-    source = ReplayBuffer(10)
-    for done in copied_dones:
-        source.add(transition(done))
-    target = ReplayBuffer(10)
-    target.update(source)
+    rewards = [-1e16, 1.0, 2.0, 4.0]
+    imported = [
+        make_row(rew, terminated, truncated)
+        for rew, (terminated, truncated) in zip(rewards, flags, strict=True)
+    ]
+    source = ReplayBuffer(len(imported))
+    for row in imported:
+        source.add(row)
 
-    target.add(transition(False))
-    _, ep_return, ep_len, ep_start = target.add(transition(True))
+    target = ReplayBuffer(capacity)
+    direct = ReplayBuffer(capacity)
+    if prefix_rew is not None:
+        prefix = make_row(prefix_rew, False, False)
+        target.add(prefix)
+        direct.add(prefix)
 
-    assert ep_start[0] == expected_start
-    assert ep_len[0] == expected_len
-    assert ep_return[0] == expected_len
+    slots = [direct.add(row)[0][0] for row in imported]
+    np.testing.assert_array_equal(target.update(source), slots)
+    assert target[:] == direct[:]
+
+    terminal = make_row(0.0, True, False)
+    np.testing.assert_equal(target.add(terminal), direct.add(terminal))

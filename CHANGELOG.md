@@ -2,8 +2,6 @@
 
 ## Algorithms and training
 
-* `ReplayBuffer.update` now updates the start index, length and return of the running episode from
-  the copied transitions. A following episode reported the start index from before the copy.
 * `C51Policy`, and thus `RainbowDQN`, now uses the noise of `NoisyLinear` layers when collecting
   training data. The collector computes actions in eval mode, in which these layers only use their
   mean weights, so noisy networks never explored: with `eps_training=0`, training data was collected
@@ -174,6 +172,10 @@
 
 ## Replay and data collection
 
+* `ReplayBuffer.update` now updates the start index, length and return of the running episode from
+  the copied transitions in copy order. Copied transitions continue the running episode until a
+  `done` transition is encountered; a following episode previously reported the start index from
+  before the copy.
 * `PrioritizedReplayBuffer` now uses its own RNG, including for vector and frame-stack
   sampling. Pass `random_seed` when creating a buffer to choose its sampling sequence.
   Training traces may change. Older vector checkpoints retain the manager's saved RNG,
