@@ -208,13 +208,17 @@ def test_psrl_update_squares_rewards_in_float64(rewards: np.ndarray, mean: float
     assert policy.model.rew_std.item() == pytest.approx(1 / np.sqrt(3))
 
 
+@pytest.mark.parametrize("dtype", [np.float64, np.float32, np.float16, np.int64])
 @pytest.mark.parametrize(
     ("terminated", "truncated"), [(False, False), (False, True), (True, False), (True, True)]
 )
-def test_psrl_done_loop_only_on_termination(terminated: bool, truncated: bool) -> None:
-    """`add_done_loop` adds a self-loop only when the episode terminates."""
+def test_psrl_done_loop_only_on_termination(dtype: type, terminated: bool, truncated: bool) -> None:
+    """Only the model's counts change, with a self-loop for each action on termination."""
+    counts = np.arange(1, 9).reshape(2, 2, 2)
+    counts[0, 0, 1] = 2048  # A float16 counter would round 2048 + 1 back to 2048.
+    prior: np.ndarray = counts.astype(dtype)
     policy = PSRLPolicy(
-        trans_count_prior=np.ones((2, 2, 2)),
+        trans_count_prior=prior,
         rew_mean_prior=np.zeros((2, 2)),
         rew_std_prior=np.ones((2, 2)),
         action_space=gym.spaces.Discrete(2),
@@ -225,7 +229,15 @@ def test_psrl_done_loop_only_on_termination(terminated: bool, truncated: bool) -
     buffer.add(Batch(obs=0, act=0, rew=1.0, obs_next=1, terminated=terminated, truncated=truncated))
     with policy_within_training_step(policy):
         algorithm.update(buffer, batch_size=None, repeat=1)
+    np.testing.assert_array_equal(prior, counts)
+    counts[0, 0, 1] += 1
     # Each action at state 1 gets one self-loop and one zero reward only on termination.
     added = int(terminated)
-    np.testing.assert_array_equal(policy.model.trans_count[1, :, 1], 1 + added)
+    counts[1, :, 1] += added
+    np.testing.assert_array_equal(policy.model.trans_count, counts)
     np.testing.assert_array_equal(policy.model.rew_count[1], added)
+
+    probabilities = policy.model.sample_trans_prob()
+    if dtype in (np.float32, np.float64):
+        assert probabilities.dtype == dtype
+    np.testing.assert_allclose(probabilities.sum(axis=-1), 1.0, rtol=1e-6)

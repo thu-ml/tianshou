@@ -33,8 +33,8 @@ class PSRLModel:
         epsilon: float,
     ) -> None:
         """
-        :param trans_count_prior: dirichlet prior (alphas), with shape
-            (n_state, n_action, n_state).
+        :param trans_count_prior: Dirichlet prior (alphas), with shape
+            (n_state, n_action, n_state). The model updates its own copy.
         :param rew_mean_prior: means of the normal priors of rewards,
             with shape (n_state, n_action).
         :param rew_std_prior: standard deviations of the normal priors
@@ -48,9 +48,13 @@ class PSRLModel:
             Typically set between 0.9 and 0.99 for most reinforcement learning tasks
         :param epsilon: for precision control in value iteration.
         """
-        self.trans_count = trans_count_prior
+        # Updates are in-place. Keep the caller's prior intact and use at least
+        # float32 for Dirichlet sampling, preserving float64 inputs.
+        self.trans_count = np.array(
+            trans_count_prior, dtype=np.result_type(trans_count_prior.dtype, np.float32)
+        )
         self.n_state, self.n_action = rew_mean_prior.shape
-        # Keep the prior and the posterior in float64, separate from the caller's arrays,
+        # Keep the reward prior and posterior in float64, separate from the caller's arrays,
         # like the batch statistics passed to `observe`.
         self.rew_mean = np.array(rew_mean_prior, dtype=np.float64)
         self.rew_std_prior = np.array(rew_std_prior, dtype=np.float64)
@@ -184,8 +188,10 @@ class PSRLPolicy(Policy):
         observation_space: gym.Space | None = None,
     ) -> None:
         """
-        :param trans_count_prior: dirichlet prior (alphas), with shape
-            (n_state, n_action, n_state).
+        :param trans_count_prior: Dirichlet prior (alphas), with shape
+            (n_state, n_action, n_state). Policies can safely share the same prior array.
+            Save ``policy.model.trans_count`` to reuse the learned counts in another run.
+            Use ``policy.model.trans_count.copy()`` for an in-memory snapshot.
         :param rew_mean_prior: means of the normal priors of rewards,
             with shape (n_state, n_action).
         :param rew_std_prior: standard deviations of the normal priors
