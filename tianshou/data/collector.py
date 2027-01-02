@@ -10,7 +10,7 @@ import gymnasium as gym
 import numpy as np
 import torch
 from overrides import override
-from torch.distributions import Categorical, Distribution
+from torch.distributions import Categorical, Distribution, Independent, Normal
 
 from tianshou.algorithm import Algorithm
 from tianshou.algorithm.algorithm_base import Policy, episode_mc_return_to_go
@@ -24,7 +24,7 @@ from tianshou.data import (
     VectorReplayBuffer,
     to_numpy,
 )
-from tianshou.data.batch import alloc_by_keys_diff, create_value
+from tianshou.data.batch import alloc_by_keys_diff, create_value, get_len_of_dist
 from tianshou.data.buffer.buffer_base import MalformedBufferError
 from tianshou.data.stats import compute_dim_to_summary_stats
 from tianshou.data.types import (
@@ -80,6 +80,49 @@ class EpisodeBatchProtocol(RolloutBatchProtocol):
     """
 
 
+_COMMON_DIST_TYPES = (Categorical, Normal, Independent)
+_MATERIALIZED_COLLECT_STAT_FIELDS = frozenset(("pred_dist_std_array", "returns", "lens"))
+_INITIAL_STATS_CAPACITY = 64
+
+
+def _fast_batch_len(batch: Batch) -> int:
+    min_len: int | None = None
+    for obj in batch.__dict__.values():
+        if obj is None:
+            continue
+        t = type(obj)
+        if t is np.ndarray or t is torch.Tensor:
+            if obj.ndim > 0:
+                n = len(obj)
+                if min_len is None or n < min_len:
+                    min_len = n
+            else:
+                raise TypeError(f"Entry {obj} has no len()")
+        elif t is Batch:
+            n = len(obj)
+            if n == 0:
+                continue
+            if min_len is None or n < min_len:
+                min_len = n
+        elif t in _COMMON_DIST_TYPES:
+            n = get_len_of_dist(obj)
+            if min_len is None or n < min_len:
+                min_len = n
+        elif t is dict:
+            raise AttributeError("'dict' object has no attribute 'ndim'")
+        elif hasattr(obj, "__len__") and (isinstance(obj, Batch) or obj.ndim > 0):
+            n = len(obj)
+            if min_len is None or n < min_len:
+                min_len = n
+        elif isinstance(obj, Distribution):
+            n = get_len_of_dist(obj)
+            if min_len is None or n < min_len:
+                min_len = n
+        else:
+            raise TypeError(f"Entry {obj} has no len()")
+    return 0 if min_len is None else min_len
+
+
 def get_stddev_from_dist(dist: Distribution) -> torch.Tensor:
     """Return the standard deviation of the given distribution.
 
@@ -90,16 +133,26 @@ def get_stddev_from_dist(dist: Distribution) -> torch.Tensor:
     """
     if isinstance(dist, Categorical):
         # torch doesn't implement stddev for Categorical, so we compute it ourselves
-        probs = torch.atleast_2d(dist.probs)
+        probs = dist.probs
+        if probs.dtype not in (torch.float32, torch.float64):
+            probs = probs.float()
+        if probs.ndim == 1:
+            probs = probs.unsqueeze(0)
+        elif probs.ndim == 0:
+            probs = probs.unsqueeze(0).unsqueeze(0)
         n_actions = probs.shape[-1]
-        possible_actions = torch.arange(n_actions, device=dist.probs.device).float()
+        possible_actions = torch.arange(n_actions, dtype=probs.dtype, device=probs.device)
 
-        mean = torch.sum(probs * possible_actions, dim=1)
-        var = torch.sum(probs * (possible_actions - mean.unsqueeze(1)) ** 2, dim=1)
+        if probs.ndim == 2:
+            mean = torch.mv(probs, possible_actions)
+        else:
+            mean = torch.sum(probs * possible_actions, dim=-1)
+        diff = possible_actions - mean.unsqueeze(-1)
+        var = torch.sum(probs * (diff * diff), dim=-1)
         stddev = torch.sqrt(var)
         if len(dist.batch_shape) == 0:
             return stddev
-        return torch.atleast_2d(stddev).T
+        return stddev.unsqueeze(1) if stddev.ndim == 1 else stddev.T
 
     return dist.stddev if dist is not None else torch.tensor([])
 
@@ -149,6 +202,73 @@ class CollectStats(CollectStatsBase):
     pred_dist_std_array_stat: dict[int, SequenceSummaryStats] | None = None
     """Stats of the standard deviations of the predicted distributions (maps action dim to stats)"""
 
+    def __post_init__(self) -> None:
+        self._std_buf: np.ndarray | None = None
+        self._std_rows: int = 0
+        self._ret_buf: np.ndarray | None = None
+        self._ret_rows: int = 0
+        self._len_buf: np.ndarray | None = None
+        self._len_rows: int = 0
+
+    def _materialize_field(self, name: str) -> Any:
+        d = object.__getattribute__(self, "__dict__")
+        if name == "pred_dist_std_array":
+            buf = d.get("_std_buf")
+            if buf is not None:
+                rows = int(d.get("_std_rows", 0))
+                merged = buf[:rows].copy()
+                d["_std_buf"] = None
+                d["_std_rows"] = 0
+                object.__setattr__(self, "pred_dist_std_array", merged)
+                return merged
+            return d.get("pred_dist_std_array")
+        if name == "returns":
+            buf = d.get("_ret_buf")
+            if buf is not None:
+                rows = int(d.get("_ret_rows", 0))
+                merged = buf[:rows].copy()
+                d["_ret_buf"] = None
+                d["_ret_rows"] = 0
+                object.__setattr__(self, "returns", merged)
+                return merged
+            return d.get("returns")
+        buf = d.get("_len_buf")
+        if buf is not None:
+            rows = int(d.get("_len_rows", 0))
+            merged = buf[:rows].copy()
+            d["_len_buf"] = None
+            d["_len_rows"] = 0
+            object.__setattr__(self, "lens", merged)
+            return merged
+        return d.get("lens")
+
+    def __getattribute__(self, name: str) -> Any:
+        if name in _MATERIALIZED_COLLECT_STAT_FIELDS:
+            d = object.__getattribute__(self, "__dict__")
+            if name == "pred_dist_std_array":
+                if d.get("_std_buf") is not None:
+                    return self._materialize_field(name)
+            elif name == "returns":
+                if d.get("_ret_buf") is not None:
+                    return self._materialize_field(name)
+            elif d.get("_len_buf") is not None:
+                return self._materialize_field(name)
+        return object.__getattribute__(self, name)
+
+    def __setattr__(self, name: str, value: Any) -> None:
+        if name in _MATERIALIZED_COLLECT_STAT_FIELDS:
+            d = object.__getattribute__(self, "__dict__")
+            if name == "pred_dist_std_array":
+                d["_std_buf"] = None
+                d["_std_rows"] = 0
+            elif name == "returns":
+                d["_ret_buf"] = None
+                d["_ret_rows"] = 0
+            else:
+                d["_len_buf"] = None
+                d["_len_rows"] = 0
+        object.__setattr__(self, name, value)
+
     @classmethod
     def with_autogenerated_stats(
         cls,
@@ -178,19 +298,90 @@ class CollectStats(CollectStatsBase):
         step_batch: CollectStepBatchProtocol,
         refresh_sequence_stats: bool = False,
     ) -> None:
-        self.n_collected_steps += len(step_batch)
-        dist = step_batch.dist
-        action_std: torch.Tensor | None = None
+        step_len = (
+            _fast_batch_len(cast(Any, step_batch))
+            if isinstance(step_batch, Batch)
+            else len(step_batch)
+        )
+        d = object.__getattribute__(self, "__dict__")
+        d["n_collected_steps"] += step_len
+        dist = (
+            step_batch.__dict__.get("dist")
+            if isinstance(step_batch, Batch)
+            else getattr(step_batch, "dist", None)
+        )
 
         if dist is not None:
-            action_std = np.atleast_2d(to_numpy(get_stddev_from_dist(dist)))
-
-            if self.pred_dist_std_array is None:
-                self.pred_dist_std_array = np.atleast_2d(to_numpy(action_std))
+            stddev = get_stddev_from_dist(dist)
+            raw_std = (
+                stddev.detach().cpu().numpy()
+                if isinstance(stddev, torch.Tensor)
+                else np.asarray(stddev)
+            )
+            action_std = raw_std if raw_std.ndim >= 2 else np.atleast_2d(raw_std)
+            rows = action_std.shape[0]
+            buf = d.get("_std_buf")
+            if buf is None:
+                existing = d.get("pred_dist_std_array")
+                if existing is None:
+                    cap = max(_INITIAL_STATS_CAPACITY, rows * 2)
+                    new_buf = np.empty((cap, *action_std.shape[1:]), dtype=action_std.dtype)
+                    new_buf[:rows] = action_std
+                    d["_std_buf"] = new_buf
+                    d["_std_rows"] = rows
+                elif existing.size == 0 and existing.ndim <= 2:
+                    merged = np.concatenate((existing, action_std))
+                    cap = max(_INITIAL_STATS_CAPACITY, merged.shape[0] * 2)
+                    new_buf = np.empty((cap, *merged.shape[1:]), dtype=merged.dtype)
+                    new_buf[: merged.shape[0]] = merged
+                    d["_std_buf"] = new_buf
+                    d["_std_rows"] = merged.shape[0]
+                elif (
+                    existing.ndim == action_std.ndim
+                    and existing.shape[1:] == action_std.shape[1:]
+                    and (
+                        existing.dtype == action_std.dtype
+                        or np.result_type(existing.dtype, action_std.dtype) == existing.dtype
+                    )
+                ):
+                    existing_rows = existing.shape[0]
+                    nxt = existing_rows + rows
+                    cap = max(_INITIAL_STATS_CAPACITY, existing_rows * 2, nxt)
+                    new_buf = np.empty((cap, *existing.shape[1:]), dtype=existing.dtype)
+                    new_buf[:existing_rows] = existing
+                    new_buf[existing_rows:nxt] = action_std
+                    d["_std_buf"] = new_buf
+                    d["_std_rows"] = nxt
+                else:
+                    object.__setattr__(
+                        self,
+                        "pred_dist_std_array",
+                        np.concatenate((existing, action_std)),
+                    )
             else:
-                self.pred_dist_std_array = np.concatenate(
-                    (self.pred_dist_std_array, np.atleast_2d(to_numpy(action_std))),
-                )
+                cur = int(d.get("_std_rows", 0))
+                nxt = cur + rows
+                if (
+                    action_std.ndim == buf.ndim
+                    and action_std.shape[1:] == buf.shape[1:]
+                    and (
+                        action_std.dtype == buf.dtype
+                        or np.result_type(buf.dtype, action_std.dtype) == buf.dtype
+                    )
+                ):
+                    if nxt > buf.shape[0]:
+                        new_cap = max(buf.shape[0] * 2, nxt)
+                        new_buf = np.empty((new_cap, *buf.shape[1:]), dtype=buf.dtype)
+                        new_buf[:cur] = buf[:cur]
+                        buf = new_buf
+                        d["_std_buf"] = buf
+                    buf[cur:nxt] = action_std
+                    d["_std_rows"] = nxt
+                else:
+                    merged = np.concatenate((buf[:cur], action_std))
+                    d["_std_buf"] = None
+                    d["_std_rows"] = 0
+                    object.__setattr__(self, "pred_dist_std_array", merged)
         if refresh_sequence_stats:
             self.refresh_std_array_stats()
 
@@ -201,20 +392,117 @@ class CollectStats(CollectStatsBase):
         episode_return: float,
         refresh_sequence_stats: bool = False,
     ) -> None:
-        self.lens = np.concatenate((self.lens, [len(episode_batch)]), dtype=int)  # type: ignore
-        self.n_collected_episodes += 1
-        if self.returns.size == 0:
-            # TODO: needed for non-1dim arrays returns that happen in the MARL setting
-            #   There are multiple places that assume the returns to be 1dim, so this is a hack
-            #   Since MARL support is currently not a priority, we should either raise an error or
-            #   implement proper support for it. At the moment tests like `test_collector_with_multi_agent` fail
-            #   when assuming 1d returns
-            self.returns = np.array([episode_return], dtype=float)
+        ep_len = (
+            _fast_batch_len(cast(Any, episode_batch))
+            if isinstance(episode_batch, Batch)
+            else len(episode_batch)
+        )
+        d = object.__getattribute__(self, "__dict__")
+        d["n_collected_episodes"] += 1
+
+        lbuf = d.get("_len_buf")
+        if lbuf is None:
+            existing_lens = d.get("lens")
+            if existing_lens is None or existing_lens.ndim == 1:
+                n0 = existing_lens.size if existing_lens is not None else 0
+                cap = max(_INITIAL_STATS_CAPACITY, n0 * 2, n0 + 1)
+                lbuf = np.empty(cap, dtype=int)
+                if n0 > 0:
+                    lbuf[:n0] = existing_lens
+                lbuf[n0] = ep_len
+                d["_len_buf"] = lbuf
+                d["_len_rows"] = n0 + 1
+            else:
+                object.__setattr__(
+                    self,
+                    "lens",
+                    np.concatenate((existing_lens, [ep_len]), dtype=int),
+                )
         else:
-            self.returns = np.concatenate((self.returns, [episode_return]), dtype=float)  # type: ignore
+            cur = int(d.get("_len_rows", 0))
+            if cur >= lbuf.shape[0]:
+                new_buf = np.empty(lbuf.shape[0] * 2, dtype=int)
+                new_buf[:cur] = lbuf
+                lbuf = new_buf
+                d["_len_buf"] = lbuf
+            lbuf[cur] = ep_len
+            d["_len_rows"] = cur + 1
+
+        ret_arr = np.asarray(episode_return, dtype=float)
+        rbuf = d.get("_ret_buf")
+        if rbuf is None:
+            existing_ret = d.get("returns")
+            n0 = existing_ret.size if existing_ret is not None else 0
+            if n0 == 0:
+                rbuf = np.empty((_INITIAL_STATS_CAPACITY, *ret_arr.shape), dtype=float)
+                rbuf[0] = ret_arr
+                d["_ret_buf"] = rbuf
+                d["_ret_rows"] = 1
+            elif (
+                existing_ret is not None
+                and existing_ret.ndim == 1 + ret_arr.ndim
+                and existing_ret.shape[1:] == ret_arr.shape
+            ):
+                n0 = existing_ret.shape[0]
+                cap = max(_INITIAL_STATS_CAPACITY, n0 * 2, n0 + 1)
+                rbuf = np.empty((cap, *ret_arr.shape), dtype=float)
+                rbuf[:n0] = existing_ret
+                rbuf[n0] = ret_arr
+                d["_ret_buf"] = rbuf
+                d["_ret_rows"] = n0 + 1
+            else:
+                # TODO: needed for non-1dim arrays returns that happen in the MARL setting
+                #   There are multiple places that assume the returns to be 1dim, so this is a hack
+                #   Since MARL support is currently not a priority, we should either raise an error or
+                #   implement proper support for it. At the moment tests like `test_collector_with_multi_agent` fail
+                #   when assuming 1d returns
+                base_ret = existing_ret if existing_ret is not None else np.array([], dtype=float)
+                d["_ret_buf"] = None
+                d["_ret_rows"] = 0
+                object.__setattr__(
+                    self,
+                    "returns",
+                    np.concatenate((base_ret, [ret_arr]), dtype=float),
+                )
+        else:
+            cur = int(d.get("_ret_rows", 0))
+            if ret_arr.shape == rbuf.shape[1:]:
+                if cur >= rbuf.shape[0]:
+                    new_buf = np.empty((rbuf.shape[0] * 2, *rbuf.shape[1:]), dtype=float)
+                    new_buf[:cur] = rbuf
+                    rbuf = new_buf
+                    d["_ret_buf"] = rbuf
+                rbuf[cur] = ret_arr
+                d["_ret_rows"] = cur + 1
+            else:
+                d["_ret_buf"] = None
+                d["_ret_rows"] = 0
+                object.__setattr__(
+                    self,
+                    "returns",
+                    np.concatenate((rbuf[:cur], [ret_arr]), dtype=float),
+                )
+
         if refresh_sequence_stats:
             self.refresh_return_stats()
             self.refresh_len_stats()
+
+    def _get_lens_size(self) -> int:
+        d = object.__getattribute__(self, "__dict__")
+        lbuf = d.get("_len_buf")
+        if lbuf is not None:
+            return int(d.get("_len_rows", 0))
+        return int(self.lens.size)
+
+    def _correct_last_len(self, prev_size: int, expected_val: int, new_val: int) -> None:
+        d = object.__getattribute__(self, "__dict__")
+        lbuf = d.get("_len_buf")
+        if lbuf is not None:
+            if int(d.get("_len_rows", 0)) == prev_size + 1 and int(lbuf[prev_size]) == expected_val:
+                lbuf[prev_size] = new_val
+            return
+        if self.lens.size == prev_size + 1 and int(self.lens[-1]) == expected_val:
+            self.lens[-1] = new_val
 
     def set_collect_time(self, collect_time: float, update_collect_speed: bool = True) -> None:
         if collect_time < 0:
@@ -231,18 +519,42 @@ class CollectStats(CollectStatsBase):
                 self.collect_speed = self.n_collected_steps / collect_time
 
     def refresh_return_stats(self) -> None:
+        d = object.__getattribute__(self, "__dict__")
+        rbuf = d.get("_ret_buf")
+        if rbuf is not None:
+            rows = int(d.get("_ret_rows", 0))
+            merged = rbuf[:rows].copy()
+            d["_ret_buf"] = None
+            d["_ret_rows"] = 0
+            object.__setattr__(self, "returns", merged)
         if self.returns.size > 0:
             self.returns_stat = SequenceSummaryStats.from_sequence(self.returns)
         else:
             self.returns_stat = None
 
     def refresh_len_stats(self) -> None:
+        d = object.__getattribute__(self, "__dict__")
+        lbuf = d.get("_len_buf")
+        if lbuf is not None:
+            rows = int(d.get("_len_rows", 0))
+            merged = lbuf[:rows].copy()
+            d["_len_buf"] = None
+            d["_len_rows"] = 0
+            object.__setattr__(self, "lens", merged)
         if self.lens.size > 0:
             self.lens_stat = SequenceSummaryStats.from_sequence(self.lens)
         else:
             self.lens_stat = None
 
     def refresh_std_array_stats(self) -> None:
+        d = object.__getattribute__(self, "__dict__")
+        sbuf = d.get("_std_buf")
+        if sbuf is not None:
+            rows = int(d.get("_std_rows", 0))
+            merged = sbuf[:rows].copy()
+            d["_std_buf"] = None
+            d["_std_rows"] = 0
+            object.__setattr__(self, "pred_dist_std_array", merged)
         if self.pred_dist_std_array is not None and self.pred_dist_std_array.size > 0:
             # need to use .T because action dim supposed to be the first axis in compute_dim_to_summary_stats
             self.pred_dist_std_array_stat = compute_dim_to_summary_stats(self.pred_dist_std_array.T)
@@ -316,6 +628,9 @@ def _HACKY_create_info_batch(info_array: np.ndarray) -> Batch:
         raise ValueError(
             f"Expected info_array to have dtype=object, but got {info_array.dtype}.",
         )
+
+    if not info_array.any():
+        return Batch()
 
     truthy_info_indices = info_array.nonzero()[0]
     falsy_info_indices = set(range(len(info_array))) - set(truthy_info_indices)
@@ -1086,16 +1401,32 @@ class Collector(BaseCollector[TCollectStats], Generic[TCollectStats]):
                             )
                     # Step 11
                     # Finally, update the stats
-                    n_lens = collect_stats.lens.size
-                    collect_stats.update_at_episode_done(
-                        episode_batch=ep_batch,
-                        episode_return=cur_ep_return,
-                    )
-                    # The slice read back from the buffer is short if it wrapped or was reset,
-                    # so correct the length the hook recorded to the counted one
-                    recorded = collect_stats.lens.size == n_lens + 1
-                    if recorded and collect_stats.lens[-1] == len(ep_index_array):
-                        collect_stats.lens[-1] = ep_len_R[local_done_idx]
+                    counted_len = int(ep_len_R[local_done_idx])
+                    if type(collect_stats) is CollectStats:
+                        n_lens = collect_stats._get_lens_size()
+                        collect_stats.update_at_episode_done(
+                            episode_batch=ep_batch,
+                            episode_return=cur_ep_return,
+                        )
+                        # The slice read back from the buffer is short if it wrapped or was reset,
+                        # so correct the length the hook recorded to the counted one
+                        if counted_len != len(ep_index_array):
+                            collect_stats._correct_last_len(
+                                n_lens,
+                                len(ep_index_array),
+                                counted_len,
+                            )
+                    else:
+                        n_lens = collect_stats.lens.size
+                        collect_stats.update_at_episode_done(
+                            episode_batch=ep_batch,
+                            episode_return=cur_ep_return,
+                        )
+                        # The slice read back from the buffer is short if it wrapped or was reset,
+                        # so correct the length the hook recorded to the counted one
+                        recorded = collect_stats.lens.size == n_lens + 1
+                        if recorded and collect_stats.lens[-1] == len(ep_index_array):
+                            collect_stats.lens[-1] = counted_len
 
                 # Step 12
                 # Handling the case when we have more ready envs than desired and are not done yet
