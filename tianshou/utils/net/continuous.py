@@ -81,7 +81,9 @@ class ContinuousActorDeterministic(AbstractContinuousActorDeterministic):
         learning algorithm (support for RNNs is currently experimental).
         """
         action_BA, hidden_BH = self.preprocess(obs, state)
-        action_BA = self.max_action * torch.tanh(self.last(action_BA))
+        action_BA = torch.tanh(self.last(action_BA))
+        if self.max_action != 1.0:
+            action_BA = self.max_action * action_BA
         return action_BA, hidden_BH
 
 
@@ -222,13 +224,15 @@ class ContinuousActorProbabilistic(AbstractContinuousActorProbabilistic):
         logits, hidden = self.preprocess(obs, state)
         mu = self.mu(logits)
         if not self._unbounded:
-            mu = self.max_action * torch.tanh(mu)
+            mu = torch.tanh(mu)
+            if self.max_action != 1.0:
+                mu = self.max_action * mu
         if self._c_sigma:
             sigma = torch.clamp(self.sigma(logits), min=SIGMA_MIN, max=SIGMA_MAX).exp()
         else:
             shape = [1] * len(mu.shape)
             shape[1] = -1
-            sigma = (self.sigma_param.view(shape) + torch.zeros_like(mu)).exp()
+            sigma = self.sigma_param.exp().view(shape).expand(mu.shape)
         return (mu, sigma), hidden
 
 
@@ -282,20 +286,22 @@ class RecurrentActorProb(nn.Module):
         info: dict[str, Any] | None = None,
     ) -> tuple[tuple[torch.Tensor, torch.Tensor], dict[str, torch.Tensor]]:
         """Almost the same as :class:`~tianshou.utils.net.common.Recurrent`."""
-        if info is None:
-            info = {}
-        device = torch_device(self)
-        obs = torch.as_tensor(
-            obs,
-            device=device,
-            dtype=torch.float32,
-        )
+        device = self.mu.weight.device
+        if not (
+            isinstance(obs, torch.Tensor) and obs.dtype == torch.float32 and obs.device == device
+        ):
+            obs = torch.as_tensor(
+                obs,
+                device=device,
+                dtype=torch.float32,
+            )
         # obs [bsz, len, dim] (training) or [bsz, dim] (evaluation)
         # In short, the tensor's shape in training phase is longer than which
         # in evaluation phase.
         if len(obs.shape) == 2:
             obs = obs.unsqueeze(-2)
-        self.nn.flatten_parameters()
+        if device.type == "cuda":
+            self.nn.flatten_parameters()
         if state is None:
             obs, (hidden, cell) = self.nn(obs)
         else:
@@ -311,13 +317,15 @@ class RecurrentActorProb(nn.Module):
         logits = obs[:, -1]
         mu = self.mu(logits)
         if not self._unbounded:
-            mu = self.max_action * torch.tanh(mu)
+            mu = torch.tanh(mu)
+            if self.max_action != 1.0:
+                mu = self.max_action * mu
         if self._c_sigma:
             sigma = torch.clamp(self.sigma(logits), min=SIGMA_MIN, max=SIGMA_MAX).exp()
         else:
             shape = [1] * len(mu.shape)
             shape[1] = -1
-            sigma = (self.sigma_param.view(shape) + torch.zeros_like(mu)).exp()
+            sigma = self.sigma_param.exp().view(shape).expand(mu.shape)
         # please ensure the first dim is batch size: [bsz, len, ...]
         return (mu, sigma), {
             "hidden": hidden.transpose(0, 1).detach(),
@@ -360,27 +368,34 @@ class RecurrentCritic(nn.Module):
         info: dict[str, Any] | None = None,
     ) -> torch.Tensor:
         """Almost the same as :class:`~tianshou.utils.net.common.Recurrent`."""
-        if info is None:
-            info = {}
-        device = torch_device(self)
-        obs = torch.as_tensor(
-            obs,
-            device=device,
-            dtype=torch.float32,
-        )
+        device = self.fc2.weight.device
+        if not (
+            isinstance(obs, torch.Tensor) and obs.dtype == torch.float32 and obs.device == device
+        ):
+            obs = torch.as_tensor(
+                obs,
+                device=device,
+                dtype=torch.float32,
+            )
         # obs [bsz, len, dim] (training) or [bsz, dim] (evaluation)
         # In short, the tensor's shape in training phase is longer than which
         # in evaluation phase.
         assert len(obs.shape) == 3
-        self.nn.flatten_parameters()
+        if device.type == "cuda":
+            self.nn.flatten_parameters()
         obs, (hidden, cell) = self.nn(obs)
         obs = obs[:, -1]
         if act is not None:
-            act = torch.as_tensor(
-                act,
-                device=device,
-                dtype=torch.float32,
-            )
+            if not (
+                isinstance(act, torch.Tensor)
+                and act.dtype == torch.float32
+                and act.device == device
+            ):
+                act = torch.as_tensor(
+                    act,
+                    device=device,
+                    dtype=torch.float32,
+                )
             obs = torch.cat([obs, act], dim=1)
         return self.fc2(obs)
 
@@ -489,9 +504,13 @@ class VAE(nn.Module):
             # state.shape[0] may be batch_size
             # latent vector clipped to [-0.5, 0.5]
             device = torch_device(self)
-            latent_z = (
-                torch.randn(state.shape[:-1] + (self.latent_dim,)).to(device).clamp(-0.5, 0.5)
-            )
+            latent_z = torch.randn(
+                state.shape[:-1] + (self.latent_dim,),
+                device=device,
+            ).clamp_(-0.5, 0.5)
 
         # decode z with state!
-        return self.max_action * torch.tanh(self.decoder(torch.cat([state, latent_z], -1)))
+        decoded = torch.tanh(self.decoder(torch.cat([state, latent_z], -1)))
+        if self.max_action != 1.0:
+            decoded = self.max_action * decoded
+        return decoded
