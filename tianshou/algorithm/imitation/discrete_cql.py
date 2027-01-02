@@ -1,12 +1,14 @@
 from dataclasses import dataclass
 
-import numpy as np
 import torch
-import torch.nn.functional as F
 
 from tianshou.algorithm import QRDQN
 from tianshou.algorithm.algorithm_base import OfflineAlgorithm
-from tianshou.algorithm.modelfree.qrdqn import QRDQNPolicy
+from tianshou.algorithm.modelfree.qrdqn import (
+    QRDQNPolicy,
+    _gather_action_quantiles,
+    quantile_huber_loss,
+)
 from tianshou.algorithm.modelfree.reinforce import SimpleLossTrainingStats
 from tianshou.algorithm.optim import OptimizerFactory
 from tianshou.data import to_torch
@@ -76,19 +78,12 @@ class DiscreteCQL(OfflineAlgorithm[QRDQNPolicy], QRDQN[QRDQNPolicy]):  # type: i
         weight = batch.pop("weight", 1.0)
         all_dist = self.policy(batch).logits
         act = to_torch(batch.act, dtype=torch.long, device=all_dist.device)
-        curr_dist = all_dist[np.arange(len(act)), act, :].unsqueeze(2)
+        curr_dist = _gather_action_quantiles(all_dist, act)
         target_dist = batch.returns.unsqueeze(1)
-        # calculate each element's difference between curr_dist and target_dist
-        dist_diff = F.smooth_l1_loss(target_dist, curr_dist, reduction="none")
-        huber_loss = (
-            (dist_diff * (self.tau_hat - (target_dist - curr_dist).detach().le(0.0).float()).abs())
-            .sum(-1)
-            .mean(1)
-        )
-        qr_loss = (huber_loss * weight).mean()
+        qr_loss, priorities = quantile_huber_loss(target_dist, curr_dist, self.tau_hat, weight)
         # ref: https://github.com/ku2482/fqf-iqn-qrdqn.pytorch/
         # blob/master/fqf_iqn_qrdqn/agent/qrdqn_agent.py L130
-        batch.weight = dist_diff.detach().abs().sum(-1).mean(1)  # prio-buffer
+        batch.weight = priorities  # prio-buffer
         # add CQL loss
         q = self.policy.compute_q_value(all_dist, None)
         dataset_expec = q.gather(1, act.unsqueeze(1)).mean()

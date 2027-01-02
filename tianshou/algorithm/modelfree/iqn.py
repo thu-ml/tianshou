@@ -3,10 +3,13 @@ from typing import Any, cast
 import gymnasium as gym
 import numpy as np
 import torch
-import torch.nn.functional as F
 
 from tianshou.algorithm import QRDQN
-from tianshou.algorithm.modelfree.qrdqn import QRDQNPolicy
+from tianshou.algorithm.modelfree.qrdqn import (
+    QRDQNPolicy,
+    _gather_action_quantiles,
+    quantile_huber_loss,
+)
 from tianshou.algorithm.modelfree.reinforce import SimpleLossTrainingStats
 from tianshou.algorithm.optim import OptimizerFactory
 from tianshou.data import Batch
@@ -152,24 +155,13 @@ class IQN(QRDQN[IQNPolicy]):
         self._periodically_update_lagged_network_weights()
         weight = batch.pop("weight", 1.0)
         action_batch = self.policy(batch)
-        curr_dist, taus = action_batch.logits, action_batch.taus
-        act = batch.act
-        curr_dist = curr_dist[np.arange(len(act)), act, :].unsqueeze(2)
+        logits, taus = action_batch.logits, action_batch.taus
+        curr_dist = _gather_action_quantiles(logits, batch.act)
         target_dist = batch.returns.unsqueeze(1)
-        # calculate each element's difference between curr_dist and target_dist
-        dist_diff = F.smooth_l1_loss(target_dist, curr_dist, reduction="none")
-        huber_loss = (
-            (
-                dist_diff
-                * (taus.unsqueeze(2) - (target_dist - curr_dist).detach().le(0.0).float()).abs()
-            )
-            .sum(-1)
-            .mean(1)
-        )
-        loss = (huber_loss * weight).mean()
+        loss, priorities = quantile_huber_loss(target_dist, curr_dist, taus.unsqueeze(2), weight)
         # ref: https://github.com/ku2482/fqf-iqn-qrdqn.pytorch/
         # blob/master/fqf_iqn_qrdqn/agent/qrdqn_agent.py L130
-        batch.weight = dist_diff.detach().abs().sum(-1).mean(1)  # prio-buffer
+        batch.weight = priorities  # prio-buffer
         self.optim.step(loss)
 
         return SimpleLossTrainingStats(loss=loss.item())

@@ -4,12 +4,15 @@ from typing import Any, cast
 import gymnasium as gym
 import numpy as np
 import torch
-import torch.nn.functional as F
 from overrides import override
 
 from tianshou.algorithm import QRDQN, Algorithm
 from tianshou.algorithm.modelfree.dqn import DiscreteQLearningPolicy
-from tianshou.algorithm.modelfree.qrdqn import QRDQNPolicy
+from tianshou.algorithm.modelfree.qrdqn import (
+    QRDQNPolicy,
+    _gather_action_quantiles,
+    quantile_huber_loss,
+)
 from tianshou.algorithm.modelfree.reinforce import SimpleLossTrainingStats
 from tianshou.algorithm.optim import OptimizerFactory
 from tianshou.data import Batch, ReplayBuffer
@@ -183,27 +186,18 @@ class FQF(QRDQN[FQFPolicy]):
         out = self.policy(batch)
         curr_dist_orig = out.logits
         taus, tau_hats = out.fractions.taus, out.fractions.tau_hats
-        act = batch.act
-        curr_dist = curr_dist_orig[np.arange(len(act)), act, :].unsqueeze(2)
+        curr_dist = _gather_action_quantiles(curr_dist_orig, batch.act)
         target_dist = batch.returns.unsqueeze(1)
-        # calculate each element's difference between curr_dist and target_dist
-        dist_diff = F.smooth_l1_loss(target_dist, curr_dist, reduction="none")
-        huber_loss = (
-            (
-                dist_diff
-                * (tau_hats.unsqueeze(2) - (target_dist - curr_dist).detach().le(0.0).float()).abs()
-            )
-            .sum(-1)
-            .mean(1)
+        quantile_loss, priorities = quantile_huber_loss(
+            target_dist, curr_dist, tau_hats.unsqueeze(2), weight
         )
-        quantile_loss = (huber_loss * weight).mean()
         # ref: https://github.com/ku2482/fqf-iqn-qrdqn.pytorch/
         # blob/master/fqf_iqn_qrdqn/agent/qrdqn_agent.py L130
-        batch.weight = dist_diff.detach().abs().sum(-1).mean(1)  # prio-buffer
+        batch.weight = priorities  # prio-buffer
         # calculate fraction loss
         with torch.no_grad():
-            sa_quantile_hats = curr_dist_orig[np.arange(len(act)), act, :]
-            sa_quantiles = out.quantiles_tau[np.arange(len(act)), act, :]
+            sa_quantile_hats = curr_dist.detach().squeeze(1)
+            sa_quantiles = _gather_action_quantiles(out.quantiles_tau, batch.act).squeeze(1)
             # ref: https://github.com/ku2482/fqf-iqn-qrdqn.pytorch/
             # blob/master/fqf_iqn_qrdqn/agent/fqf_agent.py L169
             values_1 = sa_quantiles - sa_quantile_hats[:, :-1]
@@ -211,13 +205,11 @@ class FQF(QRDQN[FQFPolicy]):
                 [sa_quantile_hats[:, :1], sa_quantiles[:, :-1]],
                 dim=1,
             )
-
             values_2 = sa_quantiles - sa_quantile_hats[:, 1:]
             signs_2 = sa_quantiles < torch.cat(
                 [sa_quantiles[:, 1:], sa_quantile_hats[:, -1:]],
                 dim=1,
             )
-
             gradient_of_taus = torch.where(signs_1, values_1, -values_1) + torch.where(
                 signs_2,
                 values_2,
