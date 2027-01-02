@@ -3,7 +3,11 @@ from typing import cast
 import numpy as np
 import torch
 
-from tianshou.algorithm.modelfree.dqn import DiscreteQLearningPolicy, QLearningOffPolicyAlgorithm
+from tianshou.algorithm.modelfree.dqn import (
+    DiscreteQLearningPolicy,
+    QLearningOffPolicyAlgorithm,
+    _uses_default_discrete_q_forward,
+)
 from tianshou.algorithm.modelfree.reinforce import SimpleLossTrainingStats
 from tianshou.algorithm.optim import OptimizerFactory
 from tianshou.data import ReplayBuffer, to_torch, to_torch_as
@@ -90,10 +94,24 @@ class BDQN(QLearningOffPolicyAlgorithm[BDQNPolicy]):
     ) -> SimpleLossTrainingStats:
         self._periodically_update_lagged_network_weights()
         weight = batch.pop("weight", 1.0)
-        act = to_torch(batch.act, dtype=torch.long, device=batch.returns.device).unsqueeze(-1)
-        q = self.policy(batch).logits.gather(-1, act)
-        td_error = (batch.returns.gather(-1, act) - q).squeeze(-1)
-        loss = (td_error.pow(2).mean(-1) * weight).mean()
+        if _uses_default_discrete_q_forward(self.policy):
+            obs = batch.obs
+            obs_arr = obs.obs if hasattr(obs, "obs") else obs
+            q_all, _ = self.policy.model(obs_arr, state=None, info=batch.get("info"))
+            act = to_torch(batch.act, dtype=torch.long, device=q_all.device).unsqueeze(-1)
+            q = q_all.gather(-1, act)
+        else:
+            act = to_torch(batch.act, dtype=torch.long, device=batch.returns.device).unsqueeze(-1)
+            q = self.policy(batch).logits.gather(-1, act)
+        if isinstance(batch.returns, torch.Tensor) and batch.returns.stride(-1) == 0:
+            target_q = batch.returns.select(-1, 0).unsqueeze(-1)
+        else:
+            target_q = batch.returns.gather(-1, act)
+        td_error = (target_q - q).squeeze(-1)
+        if isinstance(weight, (int, float)) and weight == 1.0:
+            loss = td_error.pow(2).mean()
+        else:
+            loss = (td_error.pow(2).mean(-1) * weight).mean()
         # Sum of absolute per-branch TD errors (eq. 8 of arXiv:1711.08946), so that
         # errors of opposite sign in different branches do not cancel.
         batch.weight = td_error.abs().sum(-1)  # prio-buffer

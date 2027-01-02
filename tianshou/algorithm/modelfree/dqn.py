@@ -3,6 +3,7 @@ from abc import ABC, abstractmethod
 from typing import Any, Generic, TypeVar, cast
 
 import gymnasium as gym
+import numba
 import numpy as np
 import torch
 from gymnasium.spaces.discrete import Discrete
@@ -19,7 +20,7 @@ from tianshou.algorithm.modelfree.reinforce import (
     SimpleLossTrainingStats,
 )
 from tianshou.algorithm.optim import OptimizerFactory
-from tianshou.data import Batch, ReplayBuffer, to_numpy, to_torch_as
+from tianshou.data import Batch, ReplayBuffer, to_numpy, to_torch, to_torch_as
 from tianshou.data.types import (
     ActBatchProtocol,
     BatchWithReturnsProtocol,
@@ -34,6 +35,200 @@ mark_used(ActBatchProtocol)
 
 TModel = TypeVar("TModel", bound=torch.nn.Module | Net)
 log = logging.getLogger(__name__)
+
+
+@numba.njit(fastmath=False)
+def _masked_argmax_2d_f32(
+    scores: np.ndarray,
+    mask: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    b_size, n_actions = scores.shape
+    act = np.empty(b_size, dtype=np.int64)
+    has_action = np.empty(b_size, dtype=np.bool_)
+    for b in range(b_size):
+        first_legal = -1
+        best_idx = -1
+        best_val = np.float32(0.0)
+        has_nan = False
+        for a in range(n_actions):
+            if mask[b, a]:
+                if first_legal < 0:
+                    first_legal = a
+                v = scores[b, a]
+                if np.isnan(v):
+                    has_nan = True
+                elif best_idx < 0 or v > best_val:
+                    best_val = v
+                    best_idx = a
+        if first_legal < 0:
+            act[b] = 0
+            has_action[b] = False
+        elif has_nan:
+            act[b] = first_legal
+            has_action[b] = True
+        else:
+            act[b] = best_idx
+            has_action[b] = True
+    return act, has_action
+
+
+@numba.njit(fastmath=False)
+def _masked_argmax_2d_f64(
+    scores: np.ndarray,
+    mask: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    b_size, n_actions = scores.shape
+    act = np.empty(b_size, dtype=np.int64)
+    has_action = np.empty(b_size, dtype=np.bool_)
+    for b in range(b_size):
+        first_legal = -1
+        best_idx = -1
+        best_val = 0.0
+        has_nan = False
+        for a in range(n_actions):
+            if mask[b, a]:
+                if first_legal < 0:
+                    first_legal = a
+                v = scores[b, a]
+                if np.isnan(v):
+                    has_nan = True
+                elif best_idx < 0 or v > best_val:
+                    best_val = v
+                    best_idx = a
+        if first_legal < 0:
+            act[b] = 0
+            has_action[b] = False
+        elif has_nan:
+            act[b] = first_legal
+            has_action[b] = True
+        else:
+            act[b] = best_idx
+            has_action[b] = True
+    return act, has_action
+
+
+@numba.njit(fastmath=False)
+def _masked_argmax_3d_f32(
+    scores: np.ndarray,
+    mask: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    b_size, n_branches, n_actions = scores.shape
+    act = np.empty((b_size, n_branches), dtype=np.int64)
+    has_action = np.empty((b_size, n_branches), dtype=np.bool_)
+    for b in range(b_size):
+        for m in range(n_branches):
+            first_legal = -1
+            best_idx = -1
+            best_val = np.float32(0.0)
+            has_nan = False
+            for a in range(n_actions):
+                if mask[b, m, a]:
+                    if first_legal < 0:
+                        first_legal = a
+                    v = scores[b, m, a]
+                    if np.isnan(v):
+                        has_nan = True
+                    elif best_idx < 0 or v > best_val:
+                        best_val = v
+                        best_idx = a
+            if first_legal < 0:
+                act[b, m] = 0
+                has_action[b, m] = False
+            elif has_nan:
+                act[b, m] = first_legal
+                has_action[b, m] = True
+            else:
+                act[b, m] = best_idx
+                has_action[b, m] = True
+    return act, has_action
+
+
+@numba.njit(fastmath=False)
+def _masked_argmax_3d_f64(
+    scores: np.ndarray,
+    mask: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    b_size, n_branches, n_actions = scores.shape
+    act = np.empty((b_size, n_branches), dtype=np.int64)
+    has_action = np.empty((b_size, n_branches), dtype=np.bool_)
+    for b in range(b_size):
+        for m in range(n_branches):
+            first_legal = -1
+            best_idx = -1
+            best_val = 0.0
+            has_nan = False
+            for a in range(n_actions):
+                if mask[b, m, a]:
+                    if first_legal < 0:
+                        first_legal = a
+                    v = scores[b, m, a]
+                    if np.isnan(v):
+                        has_nan = True
+                    elif best_idx < 0 or v > best_val:
+                        best_val = v
+                        best_idx = a
+            if first_legal < 0:
+                act[b, m] = 0
+                has_action[b, m] = False
+            elif has_nan:
+                act[b, m] = first_legal
+                has_action[b, m] = True
+            else:
+                act[b, m] = best_idx
+                has_action[b, m] = True
+    return act, has_action
+
+
+def _can_use_fused_masked_argmax(
+    scores: torch.Tensor,
+    mask: np.ndarray | torch.Tensor,
+) -> bool:
+    return (
+        scores.device.type == "cpu"
+        and scores.dtype in (torch.float32, torch.float64)
+        and scores.ndim in (2, 3)
+        and scores.shape[0] > 0
+        and scores.shape[-1] > 0
+        and (not isinstance(mask, torch.Tensor) or mask.device == scores.device)
+        and mask.shape == scores.shape
+    )
+
+
+def _as_bool_mask_numpy(mask: np.ndarray | torch.Tensor) -> np.ndarray:
+    if isinstance(mask, np.ndarray) and mask.dtype == np.bool_ and mask.flags.c_contiguous:
+        return mask
+    if isinstance(mask, torch.Tensor):
+        t = mask if mask.dtype == torch.bool else (mask != 0)
+        if not t.is_contiguous():
+            t = t.contiguous()
+        return t.cpu().numpy()
+    return np.ascontiguousarray(mask != 0, dtype=np.bool_)
+
+
+def _fused_masked_argmax(
+    scores: torch.Tensor,
+    mask: np.ndarray | torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    s_np = scores.detach()
+    if not s_np.is_contiguous():
+        s_np = s_np.contiguous()
+    m_np = _as_bool_mask_numpy(mask)
+    if scores.ndim == 2:
+        kernel = _masked_argmax_2d_f32 if scores.dtype == torch.float32 else _masked_argmax_2d_f64
+    else:
+        kernel = _masked_argmax_3d_f32 if scores.dtype == torch.float32 else _masked_argmax_3d_f64
+    act_np, has_action_np = kernel(s_np.numpy(), m_np)
+    return torch.from_numpy(act_np), torch.from_numpy(has_action_np)
+
+
+def _uses_default_discrete_q_forward(policy: "DiscreteQLearningPolicy[Any]") -> bool:
+    cls = type(policy)
+    return (
+        cls.compute_q_value is DiscreteQLearningPolicy.compute_q_value
+        and cls.forward is DiscreteQLearningPolicy.forward
+        and "forward" not in policy.__dict__
+        and "compute_q_value" not in policy.__dict__
+    )
 
 
 class DiscreteQLearningPolicy(Policy, Generic[TModel]):
@@ -136,18 +331,56 @@ class DiscreteQLearningPolicy(Policy, Generic[TModel]):
         # TODO: this is convoluted! See also other places where this is done.
         obs_arr = obs.obs if hasattr(obs, "obs") else obs
         logits, hidden = model(obs_arr, state=state, info=batch.info)
-        scores = self.compute_q_value(logits, mask)
-        act = self._greedy_action(scores, mask)
+        if mask is None and _uses_default_discrete_q_forward(self):
+            act = to_numpy(logits.argmax(dim=-1))
+        elif _uses_default_discrete_q_forward(self):
+            act = self._greedy_action(logits, mask)
+        else:
+            scores = self.compute_q_value(logits, mask)
+            act = self._greedy_action(scores, mask)
         result = Batch(logits=logits, act=act, state=hidden)
         return cast(ModelOutputBatchProtocol, result)
+
+    def _greedy_action_indices(
+        self,
+        scores: torch.Tensor,
+        mask: np.ndarray | torch.Tensor | None,
+        *,
+        return_has_action: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        if mask is None:
+            act = scores.argmax(dim=-1)
+            if return_has_action:
+                return act, torch.ones(act.shape, dtype=torch.bool, device=act.device)
+            return act
+        if _can_use_fused_masked_argmax(scores, mask):
+            act_t, has_action_t = _fused_masked_argmax(scores, mask)
+            return (act_t, has_action_t) if return_has_action else act_t
+        legal = (
+            mask != 0
+            if isinstance(mask, torch.Tensor) and mask.device == scores.device
+            else torch.as_tensor(mask != 0, device=scores.device)
+        )
+        dtype = scores.dtype
+        minimum = torch.finfo(dtype).min if dtype.is_floating_point else torch.iinfo(dtype).min
+        masked_scores = scores.masked_fill(~legal, minimum)
+        best = masked_scores == masked_scores.amax(dim=-1, keepdim=True)
+        act = torch.where(legal, best.int(), -1).argmax(dim=-1)
+        if return_has_action:
+            return act, legal.any(dim=-1)
+        return act
 
     @staticmethod
     def _greedy_action(scores: torch.Tensor, mask: np.ndarray | None) -> np.ndarray:
         """Select from masked scores, preferring legal actions on ties with the fill value."""
-        if mask is not None:
-            legal = torch.as_tensor(mask != 0, device=scores.device)
-            best = scores == scores.amax(dim=-1, keepdim=True)
-            scores = torch.where(legal, best.int(), -1)
+        if mask is None:
+            return to_numpy(scores.argmax(dim=-1))
+        if _can_use_fused_masked_argmax(scores, mask):
+            act_t, _ = _fused_masked_argmax(scores, mask)
+            return to_numpy(act_t)
+        legal = torch.as_tensor(mask != 0, device=scores.device)
+        best = scores == scores.amax(dim=-1, keepdim=True)
+        scores = torch.where(legal, best.int(), -1)
         return to_numpy(scores.argmax(dim=-1))
 
     def compute_q_value(self, logits: torch.Tensor, mask: np.ndarray | None) -> torch.Tensor:
@@ -161,7 +394,7 @@ class DiscreteQLearningPolicy(Policy, Generic[TModel]):
 
     def _sample_unmasked_actions(self, shape: tuple[int, ...]) -> np.ndarray:
         action_num = int(cast(Discrete, self.action_space).n)
-        return np.random.rand(*shape, action_num).argmax(axis=-1)
+        return np.random.randint(action_num, size=shape)
 
     def add_exploration_noise(
         self,
@@ -183,7 +416,7 @@ class DiscreteQLearningPolicy(Policy, Generic[TModel]):
                 rand_act = np.where(mask, scores, -1.0).argmax(axis=-1)
                 rand_act = np.where(mask.any(axis=-1), rand_act, act)
             act[rand_mask] = rand_act[rand_mask]
-            return act  # type: ignore[return-value]
+            return act
         raise NotImplementedError(
             f"Currently only numpy array is supported for action, but got {type(act)}"
         )
@@ -264,18 +497,54 @@ class QLearningOffPolicyAlgorithm(
         self, buffer: ReplayBuffer, indices: np.ndarray, *, is_double: bool
     ) -> torch.Tensor:
         """Return one next-action value per sample, or per branch for BDQN."""
-        batch = Batch(obs=buffer[indices].obs_next, info=[None] * len(indices))
-        result = self.policy(batch, model=None if is_double else self.model_old)
-        target_q = result.logits
+        if not _uses_default_discrete_q_forward(self.policy):
+            batch = Batch(obs=buffer[indices].obs_next, info=[None] * len(indices))
+            result = self.policy(batch, model=None if is_double else self.model_old)
+            target_q = result.logits
+            if is_double and self.use_target_network:
+                target_q = self.policy(batch, model=self.model_old).logits
+            act = torch.as_tensor(result.act, dtype=torch.long, device=target_q.device)
+            next_q = target_q.gather(-1, act.unsqueeze(-1)).squeeze(-1)
+            mask = getattr(batch.obs, "mask", None)
+            if mask is not None:
+                # An empty action set contributes zero, even if all raw logits are -inf.
+                has_action = torch.as_tensor(mask.any(-1), dtype=torch.bool, device=next_q.device)
+                next_q.masked_fill_(~has_action, 0.0)
+            return next_q
+
+        obs_next = buffer[indices].obs_next
+        mask = getattr(obs_next, "mask", None)
+        obs_arr = obs_next.obs if hasattr(obs_next, "obs") else obs_next
+        first_model = (
+            self.policy.model if (is_double or not self.use_target_network) else self.model_old
+        )
+        assert first_model is not None
+        online_logits, _ = first_model(obs_arr, state=None, info=None)
+        has_action_t: torch.Tensor | None = None
+        if mask is None:
+            act = online_logits.argmax(dim=-1)
+        elif isinstance(online_logits, torch.Tensor) and _can_use_fused_masked_argmax(
+            online_logits, mask
+        ):
+            act, has_action_t = _fused_masked_argmax(online_logits, mask)
+        else:
+            act_res = self.policy._greedy_action_indices(
+                online_logits, mask, return_has_action=True
+            )
+            act, has_action_t = cast(tuple[torch.Tensor, torch.Tensor], act_res)
         if is_double and self.use_target_network:
-            target_q = self.policy(batch, model=self.model_old).logits
-        act = torch.as_tensor(result.act, dtype=torch.long, device=target_q.device)
+            assert self.model_old is not None
+            target_q, _ = self.model_old(obs_arr, state=None, info=None)
+        else:
+            target_q = online_logits
+        if act.device != target_q.device:
+            act = act.to(device=target_q.device)
         next_q = target_q.gather(-1, act.unsqueeze(-1)).squeeze(-1)
-        mask = getattr(batch.obs, "mask", None)
-        if mask is not None:
-            # An empty action set contributes zero, even if all raw logits are -inf.
-            has_action = torch.as_tensor(mask.any(-1), dtype=torch.bool, device=next_q.device)
-            next_q.masked_fill_(~has_action, 0.0)
+        if has_action_t is not None:
+            if has_action_t.device != next_q.device:
+                has_action_t = has_action_t.to(device=next_q.device)
+            if not has_action_t.all():
+                next_q.masked_fill_(~has_action_t, 0.0)
         return next_q
 
     def _preprocess_batch(
@@ -386,9 +655,19 @@ class DQN(
     ) -> SimpleLossTrainingStats:
         self._periodically_update_lagged_network_weights()
         weight = batch.pop("weight", 1.0)
-        q = self.policy(batch).logits
-        q = q[np.arange(len(q)), batch.act]
-        returns = to_torch_as(batch.returns.flatten(), q)
+        if _uses_default_discrete_q_forward(self.policy):
+            obs = batch.obs
+            obs_arr = obs.obs if hasattr(obs, "obs") else obs
+            q_all, _ = self.policy.model(obs_arr, state=None, info=batch.get("info"))
+            act = to_torch(batch.act, dtype=torch.long, device=q_all.device)
+            if q_all.ndim == 2 and act.numel() == q_all.shape[0]:
+                q = q_all.gather(1, act.reshape(-1, 1)).squeeze(1)
+            else:
+                q = q_all[np.arange(len(q_all)), batch.act]
+        else:
+            q = self.policy(batch).logits
+            q = q[np.arange(len(q)), batch.act]
+        returns = to_torch_as(batch.returns, q).reshape(-1)
         td_error = returns - q
 
         if self.huber_loss_delta is not None:
@@ -397,7 +676,10 @@ class DQN(
             )
         else:
             per_sample_loss = td_error.pow(2)
-        loss = (per_sample_loss * weight).mean()
+        if isinstance(weight, (int, float)) and weight == 1.0:
+            loss = per_sample_loss.mean()
+        else:
+            loss = (per_sample_loss * weight).mean()
 
         batch.weight = td_error  # prio-buffer
         self.optim.step(loss)
