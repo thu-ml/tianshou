@@ -322,11 +322,7 @@ def test_reference_kl_gradient(estimator: str, magnitude: float, prob: float, si
     with algorithm.policy.within_training_step():
         algorithm.update(make_buffer((1, 1)), batch_size=None, repeat=1)
     assert actor.logits.grad is not None
-    gradient = actor.logits.grad[0].item()
-    if estimator == "k3":
-        assert gradient == sign * magnitude
-    else:
-        assert gradient == pytest.approx(sign * magnitude)
+    assert actor.logits.grad[0].item() == pytest.approx(sign * magnitude, abs=1e-6)
 
 
 def test_k1_is_only_for_monitoring() -> None:

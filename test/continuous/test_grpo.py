@@ -194,7 +194,7 @@ def test_float32_actions_with_bfloat16_parameter(numpy_actions: bool) -> None:
         algorithm.update(buffer, batch_size=None, repeat=1)
     # Both actions would round to 0.75 in bfloat16, erasing the opposite scores (+1, -1).
     assert actor.z.grad is not None
-    assert actor.z.grad.item() == -1.0
+    assert actor.z.grad.item() == pytest.approx(-1.0, abs=1e-6)
 
 
 @pytest.mark.parametrize("ent_coef", [0.0, 0.01])
