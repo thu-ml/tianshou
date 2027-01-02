@@ -1,6 +1,7 @@
 import os
 import pickle
 import tempfile
+from pathlib import Path
 from typing import Any, cast
 
 import h5py
@@ -1703,6 +1704,7 @@ def test_from_data() -> None:
         obs_next = f.create_dataset("obs_next", data=obs_next_data)
         buf = ReplayBuffer.from_data(obs, act, rew, terminated, truncated, done, obs_next)
     assert len(buf) == 10
+    np.testing.assert_array_equal(buf.get_episode_indices(3), np.arange(10))
     batch = buf[3]
     cur_obs = batch.obs
     assert isinstance(cur_obs, np.ndarray)
@@ -1872,6 +1874,64 @@ def _prioritized_buffer(total_size: int, buffer_num: int, **kwargs: Any) -> Prio
     if buffer_num == 1:
         return PrioritizedReplayBuffer(total_size, alpha=0.5, beta=0.5, **kwargs)
     return PrioritizedVectorReplayBuffer(total_size, buffer_num, alpha=0.5, beta=0.5, **kwargs)
+
+
+def test_get_episode_indices() -> None:
+    buffer = ReplayBuffer(4)
+    with pytest.raises(IndexError):
+        buffer.get_episode_indices(0)
+
+    for step in range(7):
+        buffer.add(
+            cast(
+                RolloutBatchProtocol,
+                Batch(obs=step, act=0, rew=1.0, terminated=step == 0, truncated=step == 4),
+            )
+        )
+        if step == 2:
+            np.testing.assert_array_equal(buffer.get_episode_indices(0), [0])
+            np.testing.assert_array_equal(buffer.get_episode_indices(2), [1, 2])
+        if step == 4:
+            # The episode occupies the whole ring, including the truncation at slot 0.
+            np.testing.assert_array_equal(buffer.get_episode_indices(2), [1, 2, 3, 0])
+
+    # The next, unfinished episode has overwritten the first two steps.
+    np.testing.assert_array_equal(buffer.get_episode_indices(0), [3, 0])
+    np.testing.assert_array_equal(buffer.get_episode_indices(1), [1, 2])
+
+
+@pytest.mark.parametrize("restore", [None, "pickle", "hdf5"])
+def test_get_episode_indices_from_prioritized_vector_sample(
+    restore: str | None, tmp_path: Path
+) -> None:
+    buffer = _prioritized_buffer(8, 2)
+    for step in range(6):
+        row = cast(
+            RolloutBatchProtocol,
+            Batch(obs=[step], act=[0], rew=[1.0], terminated=[step in (2, 5)], truncated=[False]),
+        )
+        buffer.add(row, buffer_ids=[1])
+        if step == 0:
+            buffer.add(row, buffer_ids=[0])
+            # Resume collection before either episode has ended.
+            if restore == "pickle":
+                buffer = pickle.loads(pickle.dumps(buffer))
+            elif restore == "hdf5":
+                path = str(tmp_path / "buffer.hdf5")
+                buffer.save_hdf5(path)
+                buffer = PrioritizedVectorReplayBuffer.load_hdf5(path)
+
+    # A global sample index can exceed len(buffer). Unwritten slots can be below it.
+    _, indices = buffer.sample(0)
+    for index in indices:
+        expected = {0: [0], 6: [6]}.get(index, [7, 4, 5])
+        np.testing.assert_array_equal(buffer.get_episode_indices(index), expected)
+    observations = buffer[buffer.get_episode_indices(4)].obs
+    assert isinstance(observations, np.ndarray)
+    np.testing.assert_array_equal(observations, [3, 4, 5])
+    for invalid in (-1, 1, 8):
+        with pytest.raises(IndexError):
+            buffer.get_episode_indices(invalid)
 
 
 @pytest.mark.parametrize("buffer_num", [1, 3])

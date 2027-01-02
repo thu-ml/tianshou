@@ -249,6 +249,20 @@ The sample size can be specified, or set to 0 to retrieve all available data.
 methods enable traversal along the temporal sequence, respecting episode boundaries. 
 This is essential for computing n-step returns and other time-dependent quantities.
 
+To retrieve the episode containing a sampled transition, use
+{meth}`~tianshou.data.buffer.buffer_base.ReplayBuffer.get_episode_indices` on the buffer you sampled from.
+The indices follow time order across wraparound. In a vector buffer they stay within
+the sampled subbuffer. The lookup relies on a done flag between episodes, so an
+unmarked reset or join will be treated as a continuation.
+
+```python
+_, indices = buffer.sample(1)
+episode = buffer[buffer.get_episode_indices(indices[0])]
+```
+
+Read the episode before writing more data, since slots can be reused. The result can be
+partial if earlier steps were overwritten or the episode is still in progress.
+
 **persistence**: Buffers support saving and loading via pickle or HDF5 format, enabling dataset collection and offline learning.
 
 ### Buffer Variants

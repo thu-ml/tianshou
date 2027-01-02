@@ -2,6 +2,8 @@
 
 ## Algorithms and training
 
+* `ReplayBuffer.get_episode_indices(index)` returns the retained part of a sampled
+  transition's episode in chronological order, including in vector buffers (#881).
 * `C51Policy`, and thus `RainbowDQN`, now uses the noise of `NoisyLinear` layers when collecting
   training data. The collector computes actions in eval mode, in which these layers only use their
   mean weights, so noisy networks never explored: with `eps_training=0`, training data was collected
