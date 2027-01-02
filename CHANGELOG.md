@@ -191,6 +191,14 @@
   sampling. Pass `random_seed` when creating a buffer to choose its sampling sequence.
   Training traces may change. Older vector checkpoints retain the manager's saved RNG,
   which may still be at the default seed (42).
+* `ReplayBuffer.from_data` now records the last loaded transition as the newest one, so
+  `next()`, `prev()`, frame stacking and n-step returns stop at episode and dataset boundaries.
+  Before, they treated the first transition as the end of an episode and ran on from the last
+  transition into the first. `next()` and `prev()` also accept numeric `done` flags, such as
+  `uint8` or `float32` HDF5 datasets, which previously raised `TypeError` or wrapped unsigned
+  arithmetic on NumPy 2, and `prev()` no longer wraps unsigned index arrays. Buffers saved to
+  HDF5 after calling the old `ReplayBuffer.from_data()` keep the stale `last_index` when loaded
+  with `load_hdf5()`; re-import them from the raw HDF5 columns.
 
 ## Documentation
 
