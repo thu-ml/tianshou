@@ -180,6 +180,12 @@
   and make the optimizer ascend the loss. If you're resuming the same linear schedule from an
   older checkpoint, check its optimizer's parameter groups after loading. Set any negative
   learning rate to zero before the first update.
+* `SAC(deterministic_eval=...)` and `REDQ(deterministic_eval=...)` now set the policy's
+  `deterministic_eval` flag. The value used to be stored on the algorithm and never read, so
+  evaluation always followed the policy's own flag. The parameter now defaults to `None`, which
+  keeps the policy's setting. Code that passed `deterministic_eval=False` now evaluates with
+  sampled actions. The algorithm no longer has a `deterministic_eval` attribute; read
+  `algorithm.policy.deterministic_eval` instead.
 
 ## Replay and data collection
 

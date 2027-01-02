@@ -7,12 +7,13 @@ import torch
 from torch.distributions import Categorical, Distribution, Independent, Normal
 
 from test.base.env import MoveToRightEnv
-from tianshou.algorithm import PPO
+from tianshou.algorithm import PPO, REDQ, SAC
 from tianshou.algorithm.algorithm_base import (
     RandomActionPolicy,
     episode_mc_return_to_go,
 )
 from tianshou.algorithm.modelfree.c51 import C51Policy
+from tianshou.algorithm.modelfree.redq import REDQPolicy
 from tianshou.algorithm.modelfree.reinforce import ProbabilisticActorPolicy
 from tianshou.algorithm.modelfree.sac import SACPolicy
 from tianshou.algorithm.multiagent.marl import MultiAgentPolicy
@@ -167,6 +168,53 @@ def test_sac_maps_noisy_actions(action_scaling: bool, noise: float, scaled: floa
     )
     noisy = policy.add_exploration_noise(np.zeros((1, 1), dtype=np.float32), Batch())
     np.testing.assert_array_equal(policy.map_action(noisy), [[scaled if action_scaling else noise]])
+
+
+@pytest.mark.parametrize("algorithm_name", ["sac", "redq"])
+@pytest.mark.parametrize("algorithm_deterministic_eval", [None, False, True])
+@pytest.mark.parametrize("policy_deterministic_eval", [False, True])
+def test_deterministic_eval_reaches_policy(
+    algorithm_name: str,
+    policy_deterministic_eval: bool,
+    algorithm_deterministic_eval: bool | None,
+) -> None:
+    space = gym.spaces.Box(-1.0, 1.0, shape=(1,))
+    actor = ContinuousActorProbabilistic(
+        preprocess_net=Net(state_shape=(3,), hidden_sizes=[4]), action_shape=(1,)
+    )
+    critic = ContinuousCritic(
+        preprocess_net=Net(state_shape=(3,), action_shape=(1,), hidden_sizes=[4], concat=True)
+    )
+    optim = AdamOptimizerFactory()
+    policy: SACPolicy | REDQPolicy
+    if algorithm_name == "sac":
+        policy = SACPolicy(
+            actor=actor, action_space=space, deterministic_eval=policy_deterministic_eval
+        )
+        SAC(
+            policy=policy,
+            policy_optim=optim,
+            critic=critic,
+            critic_optim=optim,
+            deterministic_eval=algorithm_deterministic_eval,
+        )
+    else:
+        policy = REDQPolicy(
+            actor=actor, action_space=space, deterministic_eval=policy_deterministic_eval
+        )
+        REDQ(
+            policy=policy,
+            policy_optim=optim,
+            critic=critic,
+            critic_optim=optim,
+            deterministic_eval=algorithm_deterministic_eval,
+        )
+    expected = (
+        policy_deterministic_eval
+        if algorithm_deterministic_eval is None
+        else algorithm_deterministic_eval
+    )
+    assert policy.deterministic_eval is expected
 
 
 def test_rainbow_collects_training_data_with_noisy_layers() -> None:
