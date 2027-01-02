@@ -312,8 +312,10 @@ def _copy_info_value(value: Any) -> Any:
     if isinstance(value, np.ndarray):
         result = value.copy()
         if value.dtype == object:
-            for index, item in np.ndenumerate(value):
-                result[index] = _copy_info_value(item)
+            # Assign through the data view so masked cells stay masked.
+            cells = np.asarray(result)
+            for index, item in np.ndenumerate(cells):
+                cells[index] = _copy_info_value(item)
         return result
     return value
 

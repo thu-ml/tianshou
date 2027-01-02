@@ -1212,36 +1212,70 @@ def test_collector_reset_info_rows(
     assert info[0] is not info[1]
 
 
-@pytest.mark.parametrize("n_episode", [1, 2])
-def test_collector_info_dtype_before_worker_selection(n_episode: int) -> None:
-    """Worker 0 keeps the common dtype when worker 1 is skipped or retires first."""
-    metrics = np.array(
-        [
-            {"features": np.array([1, 0], dtype=np.float16)},
-            {"features": np.array([0, 1], dtype=np.float32)},
-        ],
-        dtype=object,
-    )
+class DictInfoEnv(BaseVectorEnv):
+    """Supply info columns for just the workers returned by reset or step."""
 
-    class FeatureEnv(DummyVectorEnv):
-        def reset(self, *args: Any, **kwargs: Any) -> tuple[np.ndarray, Any]:
-            obs, _ = super().reset(*args, **kwargs)
-            return obs, {"metrics": metrics}
+    def __init__(
+        self,
+        sizes: Sequence[int],
+        columns: Callable[[np.ndarray], dict[str, Any]],
+        *,
+        dict_step_info: bool = True,
+        wait_num: int | None = None,
+    ) -> None:
+        super().__init__(
+            [partial(MoveToRightEnv, size=n) for n in sizes],
+            WaitNumDummyEnvWorker,
+            wait_num=wait_num,
+        )
+        self.columns = columns
+        self.dict_step_info = dict_step_info
 
-        def step(self, *args: Any, **kwargs: Any) -> tuple:
-            *transition, info = super().step(*args, **kwargs)
-            return *transition, {"metrics": metrics[: len(info)]}
+    def reset(
+        self, env_id: int | list[int] | np.ndarray | None = None, **kwargs: Any
+    ) -> tuple[np.ndarray, Any]:
+        obs, _ = super().reset(env_id, **kwargs)
+        ids = np.asarray(self._wrap_id(env_id))
+        return obs, {"env_id": ids, "key": 10 + ids, **self.columns(ids)}
 
-    env = FeatureEnv([partial(MoveToRightEnv, size=size) for size in (n_episode, 1)])
+    def step(self, *args: Any, **kwargs: Any) -> tuple:
+        *transition, info = super().step(*args, **kwargs)
+        if not self.dict_step_info:
+            return *transition, info
+        columns = Batch(info).to_dict()
+        columns.update(self.columns(columns["env_id"]))
+        return *transition, columns
+
+
+def test_collector_reset_preserves_masked_routes() -> None:
+    routes = np.ma.array([["DOWN", "LEFT"], ["DOWN", "LEFT"]], mask=[[True, False], [False, True]])
+    env = DictInfoEnv([1, 1], lambda ids: {"routes": routes[ids]})
+    with closing(Collector[CollectStats](MaxActionPolicy(), env)) as collector:
+        _, info = collector.reset()
+    assert [row["routes"].tolist() for row in info] == [[None, "LEFT"], ["DOWN", None]]
+
+
+def test_collector_info_dtype_before_worker_selection() -> None:
+    """Each policy call gets the common dtype of all workers in the preceding reset or step."""
+    dtypes = (np.float32, np.float16, np.float64)
+
+    def feature_columns(ids: np.ndarray) -> dict[str, np.ndarray]:
+        metrics = [{"features": np.array([i], dtype=dtypes[i])} for i in ids]
+        return {"metrics": np.array(metrics, dtype=object)}
+
+    env = DictInfoEnv([1, 2, 1], feature_columns)
     policy = MaxActionPolicy(need_state=False)
     with (
         closing(Collector[CollectStats](policy, env)) as collector,
         patch.object(policy, "forward", wraps=policy.forward) as forward,
     ):
-        collector.collect(n_episode=n_episode, reset_before_collect=True)
-    features = forward.call_args.args[0].info.metrics.features
-    np.testing.assert_array_equal(features, [[1, 0]])
-    assert features.dtype == np.float32
+        collector.collect(n_episode=2, reset_before_collect=True)
+    first, second = (call.args[0].info.metrics.features for call in forward.call_args_list)
+    # Worker 2 resets but never steps. Worker 0 retires after the first step.
+    np.testing.assert_array_equal(first, [[0], [1]])
+    assert first.dtype == np.float64
+    np.testing.assert_array_equal(second, [[1]])
+    assert second.dtype == np.float32
 
 
 @pytest.mark.parametrize("collector_class", [Collector, AsyncCollector])
@@ -1263,27 +1297,8 @@ def test_collector_partial_reset_with_dict_info(
         metrics = {"players": scratch[: len(ids), None]}
         return {"metrics": metrics, "dense": dense[: len(ids)]}
 
-    class DictInfoEnv(BaseVectorEnv):
-        def reset(
-            self, env_id: int | list[int] | np.ndarray | None = None, **kwargs: Any
-        ) -> tuple[np.ndarray, Any]:
-            obs, _ = super().reset(env_id, **kwargs)
-            ids = np.asarray(self._wrap_id(env_id))
-            return obs, {"env_id": ids, "key": 10 + ids, **reused_columns(ids)}
-
-        def step(self, *args: Any, **kwargs: Any) -> tuple:
-            *transition, info = super().step(*args, **kwargs)
-            if not dict_step_info:
-                return *transition, info
-            columns = Batch(info).to_dict()
-            columns.update(reused_columns(columns["env_id"]))
-            return *transition, columns
-
-    # Workers 0 and 2 reset after one step. Worker 1 continues and worker 3, if
-    # present, is still waiting when the policy is called for the second time.
-    env = DictInfoEnv(
-        [partial(MoveToRightEnv, size=n) for n in sizes], WaitNumDummyEnvWorker, wait_num=3
-    )
+    # Worker 3, if present, is still waiting on the second policy call.
+    env = DictInfoEnv(sizes, reused_columns, dict_step_info=dict_step_info, wait_num=3)
     policy = MaxActionPolicy(need_state=False)
     buffer = VectorReplayBuffer(40, len(env))
     with (
