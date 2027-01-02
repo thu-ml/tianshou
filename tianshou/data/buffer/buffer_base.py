@@ -603,17 +603,30 @@ class ReplayBuffer:
             if stack_num == 1:  # the most common case
                 return val[index]
 
+            # Stack the small index arrays first. A single gather then produces
+            # the final frames without retaining one batch of images per step.
+            gather_once = (
+                stack_num > 1
+                and type(val) is np.ndarray
+                and val.dtype.kind in "buifc"
+                and val.dtype.isnative
+                and type(index) is np.ndarray
+                and index.dtype.kind == "i"
+            )
+
             stack = list[Any]()
             indices = np.array(index) if isinstance(index, list) else index
             # NOTE: stack_num > 1, so the range is not empty and indices is turned into
             # np.ndarray by self.prev
             for _ in range(stack_num):
-                stack = [val[indices], *stack]
+                stack.append(indices if gather_once else val[indices])
                 indices = self.prev(indices)
+            stack.reverse()
             indices = cast(np.ndarray, indices)
             if isinstance(val, Batch):
                 return Batch.stack(stack, axis=indices.ndim)
-            return np.stack(stack, axis=indices.ndim)
+            stacked = np.stack(stack, axis=indices.ndim)
+            return val[stacked] if gather_once else stacked
 
         except IndexError as exception:
             if not (isinstance(val, Batch) and len(val.keys()) == 0):

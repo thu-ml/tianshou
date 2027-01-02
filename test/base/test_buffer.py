@@ -221,13 +221,34 @@ def test_ignore_obs_next(size: int = 10) -> None:
     assert data.obs_next
 
 
+def test_stack_matrix_index() -> None:
+    """Array subclasses retain the existing frame-by-frame gather path."""
+    buffer = ReplayBuffer(size=4, stack_num=3)
+    for step in range(4):
+        buffer.add(
+            Batch(
+                obs=step,
+                act=0,
+                rew=0.0,
+                terminated=False,
+                truncated=False,
+                info={},
+            )
+        )
+
+    indices = np.asmatrix([[0, 1], [2, 3]])
+    expected = np.array([[[0, 0, 0], [0, 0, 1]], [[0, 1, 2], [1, 2, 3]]])
+    np.testing.assert_array_equal(buffer.get(indices, "obs"), expected, strict=True)
+
+
 def test_stack(size: int = 5, bufsize: int = 9, stack_num: int = 4, cached_num: int = 3) -> None:
     env = MoveToRightEnv(size)
     buf = ReplayBuffer(bufsize, stack_num=stack_num)
     buf2 = ReplayBuffer(bufsize, stack_num=stack_num, sample_avail=True)
     buf3 = ReplayBuffer(bufsize, stack_num=stack_num, save_only_last_obs=True)
     obs, info = env.reset(options={"state": 1})
-    for _ in range(16):
+    frames = np.arange(16 * 6, dtype=np.uint8).reshape(16, 2, 3)
+    for frame in frames:
         obs_next, rew, terminated, truncated, info = env.step(1)
         done = terminated or truncated
         buf.add(
@@ -247,7 +268,7 @@ def test_stack(size: int = 5, bufsize: int = 9, stack_num: int = 4, cached_num: 
             cast(
                 RolloutBatchProtocol,
                 Batch(
-                    obs=obs,
+                    obs=frame,
                     act=1,
                     rew=rew,
                     terminated=terminated,
@@ -290,6 +311,11 @@ def test_stack(size: int = 5, bufsize: int = 9, stack_num: int = 4, cached_num: 
     )
     assert np.allclose(buf.get(indices, "obs"), buf3.get(indices, "obs"))
     assert np.allclose(buf.get(indices, "obs"), buf3.get(indices, "obs_next"))
+    # Step 7 is the oldest retained. Step 8 starts a new episode in slot 8.
+    grid = np.array([[7, 0], [2, 0]])
+    steps = np.array([[[7, 7, 7, 7], [8, 8, 8, 9]], [[8, 9, 10, 11], [8, 8, 8, 9]]])
+    expected = frames[steps]
+    np.testing.assert_array_equal(buf2.get(grid, "obs"), expected, strict=True)
     _, indices = buf2.sample(0)
     assert indices.tolist() == [2, 6]
     _, indices = buf2.sample(1)
@@ -297,6 +323,8 @@ def test_stack(size: int = 5, bufsize: int = 9, stack_num: int = 4, cached_num: 
     batch, indices = buf2.sample(-1)  # neg bsz -> no data
     assert indices.tolist() == []
     assert len(batch) == 0
+    assert isinstance(batch.obs, np.ndarray)
+    np.testing.assert_array_equal(batch.obs, expected[0, :0], strict=True)
     with pytest.raises(IndexError):
         buf[bufsize * 2]
 
