@@ -32,6 +32,7 @@ from tianshou.data.types import (
     DistBatchProtocol,
     ObsBatchProtocol,
     RolloutBatchProtocol,
+    TNestedDictValue,
 )
 from tianshou.env import BaseVectorEnv, DummyVectorEnv
 from tianshou.utils.determinism import TraceLogger
@@ -302,13 +303,19 @@ def _detached_copy(
     return hidden_state
 
 
-def _as_info_array(info: np.ndarray | dict[str, np.ndarray | dict], num_envs: int) -> np.ndarray:
+def _as_info_array(info: np.ndarray | dict[str, TNestedDictValue], num_envs: int) -> np.ndarray:
     """Return one info dict per worker, including for EnvPool's dict of arrays."""
     if not isinstance(info, dict):
         return info
-    if not info:
-        return np.array([{} for _ in range(num_envs)], dtype=object)
-    return np.array(Batch(info).to_list_of_dicts())
+
+    # Index the original columns because Batch loses the row count for empty dicts.
+    def row(columns: dict[str, TNestedDictValue], index: int) -> dict[str, Any]:
+        return {
+            key: row(value, index) if isinstance(value, dict) else value[index]
+            for key, value in columns.items()
+        }
+
+    return np.array([row(info, i) for i in range(num_envs)], dtype=object)
 
 
 def _HACKY_create_info_batch(info_array: np.ndarray) -> Batch:
@@ -1400,9 +1407,7 @@ class AsyncCollector(Collector[CollectStats]):
 
             # update based on the current transition in all envs
             self._current_obs_in_all_envs_EO[ready_env_ids_R] = last_obs_RO
-            # this is a list, so loop over
-            for idx, ready_env_id in enumerate(ready_env_ids_R):
-                self._current_info_in_all_envs_E[ready_env_id] = last_info_R[idx]
+            self._current_info_in_all_envs_E[ready_env_ids_R] = last_info_R
 
             if (n_step and step_count >= n_step) or (
                 n_episode and num_collected_episodes >= n_episode

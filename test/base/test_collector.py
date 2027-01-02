@@ -1176,14 +1176,27 @@ class WaitNumDummyEnvWorker(DummyEnvWorker):
         return workers[:wait_num]
 
 
-def test_collector_empty_reset_info() -> None:
+@pytest.mark.parametrize(
+    ("columns", "expected"),
+    [
+        ({}, [{}, {}]),
+        ({"metrics": np.array([{}, {}], dtype=object)}, [{"metrics": {}}, {"metrics": {}}]),
+        (
+            {"players": {"to_dict": np.array([4, 7])}},
+            [{"players": {"to_dict": 4}}, {"players": {"to_dict": 7}}],
+        ),
+    ],
+    ids=["empty", "empty_metrics", "nested_method_name"],
+)
+def test_collector_reset_info_rows(columns: dict, expected: list[dict]) -> None:
+    """Empty metrics and keys named like Batch methods must survive the conversion."""
     env = DummyVectorEnv([partial(MoveToRightEnv, size=1) for _ in range(2)])
     with (
         closing(Collector[CollectStats](MaxActionPolicy(), env)) as collector,
-        patch.object(env, "reset", return_value=(np.zeros((2, 1)), {})),
+        patch.object(env, "reset", return_value=(np.zeros((2, 1)), columns)),
     ):
         _, info = collector.reset()
-    assert info.tolist() == [{}, {}]
+    assert info.tolist() == expected
     assert info[0] is not info[1]
 
 
@@ -1222,7 +1235,10 @@ def test_collector_partial_reset_with_dict_info(
     info = forward.call_args_list[1].args[0].info
     np.testing.assert_array_equal(info.env_id, [0, 1, 2])
     np.testing.assert_array_equal(info.key, [10, 1, 12])
-    np.testing.assert_array_equal(cast(Batch, buffer[:].info).key, 1)
+    for worker_id, child in enumerate(buffer.buffers):
+        step_info = cast(Batch, child[:].info)
+        np.testing.assert_array_equal(step_info.env_id, worker_id)
+        np.testing.assert_array_equal(step_info.key, 1)
 
 
 @pytest.mark.parametrize("collector_class", [Collector, AsyncCollector])
