@@ -42,6 +42,7 @@ The users can decide for themselves how to structure their `Batch` objects, and 
 the functionality.
 """
 
+import operator
 import pprint
 import warnings
 from collections.abc import Callable, Collection, Iterable, Iterator, KeysView, Sequence
@@ -708,7 +709,10 @@ class Batch(BatchProtocol):
         return self.__dict__.pop(key, default)
 
     def to_list_of_dicts(self) -> list[dict[str, Any]]:
-        return [entry.to_dict() for entry in self]
+        items = self.__dict__
+        if not items:
+            return []
+        return _batch_to_list_of_dicts(self, len(self))
 
     def __setattr__(self, key: str, value: Any) -> None:
         """Set self.key = value."""
@@ -778,6 +782,10 @@ class Batch(BatchProtocol):
     def __eq__(self, other: Any) -> bool:
         if not isinstance(other, self.__class__):
             return False
+
+        fast_result = _batches_equal(self, other)
+        if fast_result is not None:
+            return fast_result
 
         this_batch_no_torch_tensor = self.to_numpy()
         other_batch_no_torch_tensor = other.to_numpy()
@@ -854,7 +862,12 @@ class Batch(BatchProtocol):
 
     def __add__(self, other: Self | Number | np.number) -> Self:
         """Algebraic addition with another Batch instance out-of-place."""
-        return deepcopy(self).__iadd__(other)
+        if isinstance(other, Batch):
+            _check_keys_for_add(self, other)
+            return _add_batches(self, other)
+        if _is_number(other):
+            return _apply_batch_scalar(self, other, operator.add, "__iadd__")
+        raise TypeError("Only addition of Batch or number is supported.")
 
     def __imul__(self, value: Number | np.number) -> Self:
         """Algebraic multiplication with a scalar value in-place."""
@@ -867,7 +880,8 @@ class Batch(BatchProtocol):
 
     def __mul__(self, value: Number | np.number) -> Self:
         """Algebraic multiplication with a scalar value out-of-place."""
-        return deepcopy(self).__imul__(value)
+        assert _is_number(value), "Only multiplication by a number is supported."
+        return _apply_batch_scalar(self, value, operator.mul, "__imul__")
 
     def __itruediv__(self, value: Number | np.number) -> Self:
         """Algebraic division with a scalar value in-place."""
@@ -880,7 +894,8 @@ class Batch(BatchProtocol):
 
     def __truediv__(self, value: Number | np.number) -> Self:
         """Algebraic division with a scalar value out-of-place."""
-        return deepcopy(self).__itruediv__(value)
+        assert _is_number(value), "Only division by a number is supported."
+        return _apply_batch_scalar(self, value, operator.truediv, "__itruediv__")
 
     def __repr__(self) -> str:
         """Return str(self)."""
@@ -898,17 +913,18 @@ class Batch(BatchProtocol):
         return self_str
 
     def to_numpy(self: Self) -> Self:
-        result = deepcopy(self)
-        result.to_numpy_()
-        return result
+        if type(self).to_numpy is not Batch.to_numpy:
+            result = deepcopy(self)
+            result.to_numpy_()
+            return result
+        return _to_numpy_batch(self)
 
     def to_numpy_(self) -> None:
-        def arr_to_numpy(arr: TArr) -> TArr:
-            if isinstance(arr, torch.Tensor):
-                return arr.detach().cpu().numpy()
-            return arr
-
-        self.apply_values_transform(arr_to_numpy, inplace=True)
+        for key, val in self.__dict__.items():
+            if isinstance(val, torch.Tensor):
+                self.__dict__[key] = val.detach().cpu().numpy()
+            elif isinstance(val, Batch):
+                val.to_numpy_()
 
     def to_torch(
         self: Self,
@@ -1135,6 +1151,8 @@ class Batch(BatchProtocol):
 
     @staticmethod
     def empty(batch: TBatch, index: IndexType | None = None) -> TBatch:
+        if index is None and isinstance(batch, Batch) and type(batch).empty_ is Batch.empty_:
+            return cast(TBatch, _empty_batch(batch))
         return deepcopy(batch).empty_(index)
 
     def update(self, batch: dict | Self | None = None, **kwargs: Any) -> None:
@@ -1193,13 +1211,20 @@ class Batch(BatchProtocol):
         if size == -1:
             size = length
         assert size >= 1  # size can be greater than length, return whole batch
-        indices = np.random.permutation(length) if shuffle else np.arange(length)
         merge_last = merge_last and length % size > 0
-        for idx in range(0, length, size):
-            if merge_last and idx + size + size >= length:
-                yield self[indices[idx:]]
-                break
-            yield self[indices[idx : idx + size]]
+        if shuffle:
+            indices = np.random.permutation(length)
+            for idx in range(0, length, size):
+                if merge_last and idx + size + size >= length:
+                    yield self[indices[idx:]]
+                    break
+                yield self[indices[idx : idx + size]]
+        else:
+            for idx in range(0, length, size):
+                if merge_last and idx + size + size >= length:
+                    yield self[idx:]
+                    break
+                yield self[idx : idx + size]
 
     @overload
     def apply_values_transform(
@@ -1356,12 +1381,236 @@ def _apply_batch_values_func_recursively(
 
     See docstring of the corresponding method in the Batch class for more details.
     """
-    result = batch if inplace else deepcopy(batch)
+    result = batch if inplace else batch.__class__()
+    result_dict = result.__dict__
     for key, val in batch.__dict__.items():
         if isinstance(val, Batch):
-            result[key] = _apply_batch_values_func_recursively(val, values_transform, inplace=False)
+            result_dict[key] = _apply_batch_values_func_recursively(
+                val,
+                values_transform,
+                inplace=False,
+            )
         else:
-            result[key] = values_transform(val)
+            new_val = values_transform(val)
+            if (
+                isinstance(new_val, Batch | torch.Tensor)
+                or new_val is None
+                or (
+                    isinstance(new_val, np.ndarray)
+                    and issubclass(new_val.dtype.type, np.bool_ | np.number)
+                )
+            ):
+                result_dict[key] = new_val
+            else:
+                result_dict[key] = _parse_value(new_val)
     if not inplace:
         return result
     return None
+
+
+def _empty_batch(batch: TBatch) -> TBatch:
+    """Allocate a fresh Batch with all leaf entries zeroed or set to None."""
+    result = batch.__class__()
+    result_dict = result.__dict__
+    for batch_key, obj in batch.__dict__.items():
+        if isinstance(obj, torch.Tensor):
+            result_dict[batch_key] = torch.zeros(obj.shape, dtype=obj.dtype, device=obj.device)
+        elif obj is None:
+            result_dict[batch_key] = None
+        elif isinstance(obj, np.ndarray):
+            if obj.dtype == object:
+                result_dict[batch_key] = np.full(obj.shape, fill_value=None, dtype=object)
+            elif issubclass(obj.dtype.type, np.bool_ | np.number):
+                result_dict[batch_key] = np.zeros(obj.shape, dtype=obj.dtype)
+            else:
+                arr = obj.copy()
+                arr[...] = 0
+                result_dict[batch_key] = arr
+        elif isinstance(obj, Batch):
+            if len(obj.get_keys()) == 0:
+                result_dict[batch_key] = obj.__class__()
+            elif type(obj).empty_ is Batch.empty_:
+                result_dict[batch_key] = _empty_batch(obj)
+            else:
+                result_dict[batch_key] = deepcopy(obj).empty_(index=None)
+        else:
+            warnings.warn(
+                "You are calling Batch.empty on a NumPy scalar, "
+                "which may cause undefined behaviors.",
+            )
+            if _is_number(obj):
+                result_dict[batch_key] = obj.__class__(0)
+            else:
+                result_dict[batch_key] = None
+    return result
+
+
+def _to_numpy_batch(batch: TBatch) -> TBatch:
+    """Recursively convert all torch.Tensor leaves in a Batch to numpy.ndarray."""
+    result = batch.__class__()
+    result_dict = result.__dict__
+    for batch_key, obj in batch.__dict__.items():
+        if isinstance(obj, torch.Tensor):
+            result_dict[batch_key] = obj.detach().cpu().numpy()
+        elif isinstance(obj, Batch):
+            if type(obj).to_numpy is Batch.to_numpy:
+                result_dict[batch_key] = _to_numpy_batch(obj)
+            else:
+                result_dict[batch_key] = obj.to_numpy()
+        else:
+            result_dict[batch_key] = obj
+    return result
+
+
+def _add_batches(left: TBatch, right: BatchProtocol) -> TBatch:
+    """Out-of-place recursive addition of two key-compatible Batch trees."""
+    result = left.__class__()
+    result_dict = result.__dict__
+    right_dict = right.__dict__
+    for batch_key, obj in left.__dict__.items():
+        if isinstance(obj, Batch):
+            if len(obj.get_keys()) == 0:
+                result_dict[batch_key] = obj.__class__()
+            elif type(obj).__iadd__ is not Batch.__iadd__ or type(obj).__add__ is not Batch.__add__:
+                result_dict[batch_key] = deepcopy(obj).__iadd__(right_dict[batch_key])
+            else:
+                other_obj = right_dict[batch_key]
+                result_dict[batch_key] = _add_batches(obj, other_obj)
+        else:
+            result_dict[batch_key] = obj + right_dict[batch_key]
+    return result
+
+
+def _apply_batch_scalar(
+    batch: TBatch,
+    value: Number | np.number,
+    op: Callable[[Any, Number | np.number], Any],
+    inplace_method: str,
+) -> TBatch:
+    """Out-of-place single-pass recursive scalar arithmetic on a Batch tree."""
+    result = batch.__class__()
+    result_dict = result.__dict__
+    for batch_key, obj in batch.__dict__.items():
+        if isinstance(obj, Batch):
+            if len(obj.get_keys()) == 0:
+                result_dict[batch_key] = obj.__class__()
+            elif getattr(type(obj), inplace_method) is not getattr(Batch, inplace_method):
+                result_dict[batch_key] = getattr(deepcopy(obj), inplace_method)(value)
+            else:
+                result_dict[batch_key] = _apply_batch_scalar(obj, value, op, inplace_method)
+        else:
+            result_dict[batch_key] = op(obj, value)
+    return result
+
+
+def _batch_to_list_of_dicts(batch: BatchProtocol, length: int) -> list[dict[str, Any]]:
+    """Materialize a list of per-row dictionaries without intermediate Batch slices."""
+    result: list[dict[str, Any]] = [{} for _ in range(length)]
+    for key, obj in batch.__dict__.items():
+        if obj is None:
+            for entry in result:
+                entry[key] = None
+        elif isinstance(obj, Batch):
+            if len(obj.get_keys()) == 0:
+                for entry in result:
+                    entry[key] = {}
+            else:
+                for entry, sub in zip(
+                    result,
+                    _batch_to_list_of_dicts(obj, length),
+                    strict=False,
+                ):
+                    entry[key] = sub
+        elif isinstance(obj, Distribution):
+            for i, entry in enumerate(result):
+                entry[key] = get_sliced_dist(obj, i)
+        elif (
+            isinstance(obj, np.ndarray | torch.Tensor)
+            and obj.ndim == 1
+            and (isinstance(obj, np.ndarray) or obj.device.type == "cpu")
+        ):
+            for entry, val in zip(result, obj, strict=False):
+                entry[key] = val
+        else:
+            for i, entry in enumerate(result):
+                entry[key] = obj[i]
+    return result
+
+
+def _arrays_equal(a: np.ndarray, b: np.ndarray) -> bool:
+    if a.dtype != b.dtype:
+        return False
+    if a.ndim == 0:
+        a = a.reshape(1)
+    if b.ndim == 0:
+        b = b.reshape(1)
+    if a.shape != b.shape:
+        return False
+    if a is b and not issubclass(a.dtype.type, np.floating | np.complexfloating):
+        return True
+    return bool(np.array_equal(a, b))
+
+
+def _leaf_equal(left: Any, right: Any) -> bool | None:
+    if isinstance(left, np.ndarray):
+        if left.dtype == object:
+            return None
+        if isinstance(right, np.ndarray):
+            if right.dtype == object:
+                return None
+            return _arrays_equal(left, right)
+        if isinstance(right, torch.Tensor):
+            return _arrays_equal(left, right.detach().cpu().numpy())
+        return False
+    if isinstance(left, torch.Tensor):
+        if isinstance(right, torch.Tensor):
+            if left.dtype != right.dtype:
+                return False
+            left_cmp = left.reshape(1) if left.ndim == 0 else left
+            right_cmp = right.reshape(1) if right.ndim == 0 else right
+            if left_cmp.shape != right_cmp.shape:
+                return False
+            if left_cmp.device == right_cmp.device:
+                return bool(torch.equal(left_cmp, right_cmp))
+            return _arrays_equal(
+                left_cmp.detach().cpu().numpy(),
+                right_cmp.detach().cpu().numpy(),
+            )
+        if isinstance(right, np.ndarray):
+            if right.dtype == object:
+                return None
+            return _arrays_equal(left.detach().cpu().numpy(), right)
+        return False
+    if left is None:
+        return right is None
+    if right is None:
+        return False
+    return None
+
+
+def _batches_equal(left: Batch, right: Batch) -> bool | None:
+    """Fast structural equality returning None when DeepDiff fallback is required."""
+    left_dict = left.__dict__
+    right_dict = right.__dict__
+    if len(left_dict) != len(right_dict):
+        return False
+    saw_fallback = False
+    for key, left_val in left_dict.items():
+        if key not in right_dict:
+            return False
+        right_val = right_dict[key]
+        if isinstance(left_val, Batch):
+            if not isinstance(right_val, Batch) or type(left_val) is not type(right_val):
+                return False
+            sub = _batches_equal(left_val, right_val)
+            if sub is False:
+                return False
+            if sub is None:
+                saw_fallback = True
+        else:
+            leaf = _leaf_equal(left_val, right_val)
+            if leaf is False:
+                return False
+            if leaf is None:
+                saw_fallback = True
+    return None if saw_fallback else True
