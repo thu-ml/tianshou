@@ -115,8 +115,10 @@
   Truncated episodes used to get it too, which added a self-transition and a zero reward
   for every action at the state where the episode was cut off.
 * `PSRL` now copies `trans_count_prior` so training one policy leaves the caller's array
-  and other policies initialized from it unchanged. Integer and `float16` priors now
-  support both transition updates and Dirichlet sampling.
+  and other policies initialized from it unchanged. To reuse the learned transition counts
+  in another run, save `policy.model.trans_count`. Use `policy.model.trans_count.copy()`
+  for an in-memory snapshot. Integer and `float16` priors now support both transition
+  updates and Dirichlet sampling.
 * `HERReplayBuffer` and `HERVectorReplayBuffer` created with `ignore_obs_next=True` now
   compute relabeled rewards for the new goal. They used the original goal, so the rewards
   of relabeled transitions never reflected the goals they were relabeled with.

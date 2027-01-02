@@ -190,6 +190,8 @@ class PSRLPolicy(Policy):
         """
         :param trans_count_prior: Dirichlet prior (alphas), with shape
             (n_state, n_action, n_state). Policies can safely share the same prior array.
+            Save ``policy.model.trans_count`` to reuse the learned counts in another run.
+            Use ``policy.model.trans_count.copy()`` for an in-memory snapshot.
         :param rew_mean_prior: means of the normal priors of rewards,
             with shape (n_state, n_action).
         :param rew_std_prior: standard deviations of the normal priors
