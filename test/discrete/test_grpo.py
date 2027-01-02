@@ -217,7 +217,8 @@ def test_group_id_with_shadowed_get(in_info: bool) -> None:
     )
     buffer = ReplayBuffer(size=4)
     for task, action, reward in [("A", 0, 3.0), ("B", 0, 14.0), ("A", 1, 1.0), ("B", 1, 10.0)]:
-        fields = {"task": task, "get": 1 if task == "A" else 2}
+        fields: dict[str, Any] = {"task": task, "get": 1 if task == "A" else 2}
+        extra: dict[str, Any] = {"info": fields} if in_info else fields
         buffer.add(
             Batch(
                 obs=[0],
@@ -226,7 +227,7 @@ def test_group_id_with_shadowed_get(in_info: bool) -> None:
                 rew=reward,
                 terminated=True,
                 truncated=False,
-                **({"info": fields} if in_info else fields),
+                **extra,
             )
         )
 
