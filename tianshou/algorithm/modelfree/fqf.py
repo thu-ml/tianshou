@@ -8,6 +8,7 @@ import torch.nn.functional as F
 from overrides import override
 
 from tianshou.algorithm import QRDQN, Algorithm
+from tianshou.algorithm.algorithm_base import get_loss_weight
 from tianshou.algorithm.modelfree.dqn import DiscreteQLearningPolicy
 from tianshou.algorithm.modelfree.qrdqn import QRDQNPolicy
 from tianshou.algorithm.modelfree.reinforce import SimpleLossTrainingStats
@@ -179,7 +180,7 @@ class FQF(QRDQN[FQFPolicy]):
         batch: RolloutBatchProtocol,
     ) -> FQFTrainingStats:
         self._periodically_update_lagged_network_weights()
-        weight = batch.pop("weight", 1.0)
+        weight = get_loss_weight(batch, pop=True)
         out = self.policy(batch)
         curr_dist_orig = out.logits
         taus, tau_hats = out.fractions.taus, out.fractions.tau_hats

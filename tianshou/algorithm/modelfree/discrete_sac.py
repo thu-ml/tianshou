@@ -6,7 +6,7 @@ import numpy as np
 import torch
 from torch.distributions import Categorical
 
-from tianshou.algorithm.algorithm_base import Policy
+from tianshou.algorithm.algorithm_base import Policy, get_loss_weight
 from tianshou.algorithm.modelfree.sac import Alpha, SACTrainingStats
 from tianshou.algorithm.modelfree.td3 import ActorDualCriticsOffPolicyAlgorithm
 from tianshou.algorithm.optim import OptimizerFactory
@@ -155,7 +155,7 @@ class DiscreteSAC(ActorDualCriticsOffPolicyAlgorithm[DiscreteSACPolicy, DistBatc
         return target_q.sum(dim=-1) + self.alpha.value * dist.entropy()
 
     def _update_with_batch(self, batch: RolloutBatchProtocol) -> TDiscreteSACTrainingStats:  # type: ignore
-        weight = batch.pop("weight", 1.0)
+        weight = get_loss_weight(batch, pop=True)
         target_q = batch.returns.flatten()
         act = to_torch(batch.act[:, np.newaxis], device=target_q.device, dtype=torch.long)
 

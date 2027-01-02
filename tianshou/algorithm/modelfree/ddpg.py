@@ -16,6 +16,7 @@ from tianshou.algorithm.algorithm_base import (
     TArrOrActBatch,
     TPolicy,
     TrainingStats,
+    get_loss_weight,
 )
 from tianshou.algorithm.optim import OptimizerFactory
 from tianshou.data import Batch, ReplayBuffer
@@ -268,7 +269,7 @@ class ActorCriticOffPolicyAlgorithm(
         :param optimizer: the optimizer for the critic's parameters.
         :return: a pair (`td`, `loss`), where `td` is the tensor of errors (current - target) and `loss` is the MSE loss.
         """
-        weight = getattr(batch, "weight", 1.0)
+        weight = get_loss_weight(batch)
         current_q = critic(batch.obs, batch.act).flatten()
         target_q = batch.returns.flatten()
         td = current_q - target_q

@@ -14,6 +14,7 @@ from tianshou.algorithm.algorithm_base import (
     OffPolicyAlgorithm,
     Policy,
     TArrOrActBatch,
+    get_loss_weight,
 )
 from tianshou.algorithm.modelfree.reinforce import (
     SimpleLossTrainingStats,
@@ -385,7 +386,7 @@ class DQN(
         batch: RolloutBatchProtocol,
     ) -> SimpleLossTrainingStats:
         self._periodically_update_lagged_network_weights()
-        weight = batch.pop("weight", 1.0)
+        weight = get_loss_weight(batch, pop=True)
         q = self.policy(batch).logits
         q = q[np.arange(len(q)), batch.act]
         returns = to_torch_as(batch.returns.flatten(), q)

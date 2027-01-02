@@ -6,6 +6,7 @@ import numpy as np
 import torch
 from torch.distributions import Independent, Normal
 
+from tianshou.algorithm.algorithm_base import get_loss_weight
 from tianshou.algorithm.modelfree.ddpg import (
     ActorCriticOffPolicyAlgorithm,
     ContinuousPolicyWithExplorationNoise,
@@ -270,7 +271,7 @@ class REDQ(ActorCriticOffPolicyAlgorithm[REDQPolicy, DistLogProbBatchProtocol]):
 
     def _update_with_batch(self, batch: RolloutBatchProtocol) -> REDQTrainingStats:  # type: ignore
         # critic ensemble
-        weight = getattr(batch, "weight", 1.0)
+        weight = get_loss_weight(batch)
         current_qs = self.critic(batch.obs, batch.act).flatten(1)
         target_q = batch.returns.flatten()
         td = current_qs - target_q

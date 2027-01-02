@@ -7,6 +7,7 @@ import torch
 
 from tianshou.algorithm import DQN
 from tianshou.algorithm.modelfree.dqn import DiscreteQLearningPolicy
+from tianshou.algorithm.modelfree.reinforce import SimpleLossTrainingStats
 from tianshou.algorithm.optim import TorchOptimizerFactory
 from tianshou.data import (
     Batch,
@@ -14,7 +15,7 @@ from tianshou.data import (
     VectorReplayBuffer,
     to_torch_as,
 )
-from tianshou.data.types import PrioBatchProtocol
+from tianshou.data.types import PrioBatchProtocol, RolloutBatchProtocol
 from tianshou.utils.torch_utils import policy_within_training_step
 
 
@@ -29,9 +30,19 @@ class _ActionValues(torch.nn.Module):
         return to_torch_as(obs, self.bias) + self.bias, state
 
 
-def _make_dqn(**kwargs: Any) -> DQN:
+def _make_dqn(algo_class: type[DQN] = DQN, **kwargs: Any) -> DQN:
     policy = DiscreteQLearningPolicy(model=_ActionValues(), action_space=gym.spaces.Discrete(3))
-    return DQN(policy=policy, optim=TorchOptimizerFactory(torch.optim.SGD, lr=1.0), **kwargs)
+    return algo_class(policy=policy, optim=TorchOptimizerFactory(torch.optim.SGD, lr=1.0), **kwargs)
+
+
+class _InPlacePriorityDQN(DQN):
+    """Writes its TD errors into the tensor that held the sampled weights."""
+
+    def _update_with_batch(self, batch: RolloutBatchProtocol) -> SimpleLossTrainingStats:
+        storage = batch.weight
+        stats = super()._update_with_batch(batch)
+        batch.weight = storage.copy_(batch.weight.detach())
+        return stats
 
 
 @pytest.mark.parametrize(
@@ -117,10 +128,14 @@ def _prioritized_terminal_rows() -> PrioritizedVectorReplayBuffer:
         (2, [0.0, 1.5, 0.0], [1.0, 3.0]),
     ],
 )
+@pytest.mark.parametrize("algo_class", [DQN, _InPlacePriorityDQN])
 def test_prioritized_full_buffer_update_uses_unit_loss_weights(
-    sample_size: int | None, expected_grad: list[float], expected_priorities: list[float]
+    sample_size: int | None,
+    expected_grad: list[float],
+    expected_priorities: list[float],
+    algo_class: type[DQN],
 ) -> None:
-    algo = _make_dqn()
+    algo = _make_dqn(algo_class)
     buffer = _prioritized_terminal_rows()
     np.testing.assert_allclose(buffer.sample(0)[0].weight, [1.0, 0.25])
     with policy_within_training_step(algo.policy):

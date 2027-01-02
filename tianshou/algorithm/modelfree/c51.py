@@ -5,6 +5,7 @@ import gymnasium as gym
 import numpy as np
 import torch
 
+from tianshou.algorithm.algorithm_base import get_loss_weight
 from tianshou.algorithm.modelfree.dqn import (
     DiscreteQLearningPolicy,
     QLearningOffPolicyAlgorithm,
@@ -181,7 +182,7 @@ class C51(QLearningOffPolicyAlgorithm[C51Policy]):
         self._periodically_update_lagged_network_weights()
         with torch.no_grad():
             target_dist = self._target_dist(batch)
-        weight = batch.pop("weight", 1.0)
+        weight = get_loss_weight(batch, pop=True)
         curr_dist = self.policy(batch).logits
         act = batch.act
         curr_dist = curr_dist[np.arange(len(act)), act, :]

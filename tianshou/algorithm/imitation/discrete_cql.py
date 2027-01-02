@@ -5,7 +5,7 @@ import torch
 import torch.nn.functional as F
 
 from tianshou.algorithm import QRDQN
-from tianshou.algorithm.algorithm_base import OfflineAlgorithm
+from tianshou.algorithm.algorithm_base import OfflineAlgorithm, get_loss_weight
 from tianshou.algorithm.modelfree.qrdqn import QRDQNPolicy
 from tianshou.algorithm.modelfree.reinforce import SimpleLossTrainingStats
 from tianshou.algorithm.optim import OptimizerFactory
@@ -73,7 +73,7 @@ class DiscreteCQL(OfflineAlgorithm[QRDQNPolicy], QRDQN[QRDQNPolicy]):  # type: i
         batch: RolloutBatchProtocol,
     ) -> DiscreteCQLTrainingStats:
         self._periodically_update_lagged_network_weights()
-        weight = batch.pop("weight", 1.0)
+        weight = get_loss_weight(batch, pop=True)
         all_dist = self.policy(batch).logits
         act = to_torch(batch.act, dtype=torch.long, device=all_dist.device)
         curr_dist = all_dist[np.arange(len(act)), act, :].unsqueeze(2)

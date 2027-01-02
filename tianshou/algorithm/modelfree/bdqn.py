@@ -3,6 +3,7 @@ from typing import cast
 import numpy as np
 import torch
 
+from tianshou.algorithm.algorithm_base import get_loss_weight
 from tianshou.algorithm.modelfree.dqn import DiscreteQLearningPolicy, QLearningOffPolicyAlgorithm
 from tianshou.algorithm.modelfree.reinforce import SimpleLossTrainingStats
 from tianshou.algorithm.optim import OptimizerFactory
@@ -89,7 +90,7 @@ class BDQN(QLearningOffPolicyAlgorithm[BDQNPolicy]):
         batch: BatchWithReturnsProtocol,
     ) -> SimpleLossTrainingStats:
         self._periodically_update_lagged_network_weights()
-        weight = batch.pop("weight", 1.0)
+        weight = get_loss_weight(batch, pop=True)
         act = to_torch(batch.act, dtype=torch.long, device=batch.returns.device).unsqueeze(-1)
         q = self.policy(batch).logits.gather(-1, act)
         td_error = (batch.returns.gather(-1, act) - q).squeeze(-1)
