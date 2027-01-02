@@ -52,6 +52,16 @@
   now accept `float16` inputs. These are promoted to `float32` before calling Numba.
   N-step targets retain the model output's dtype and device. Prioritized replay also
   promotes half-precision TD errors before exponentiation to avoid overflow.
+* An update over the whole prioritized replay buffer (`sample_size=None` or `0`) now uses unit
+  loss weights. These sizes do not sample by priority, so there is no priority bias to
+  correct, but the importance weights still scaled each loss and moved value-based learners
+  toward low-priority transitions. The built-in losses read their weight through the new
+  `get_loss_weight` in `tianshou.algorithm.algorithm_base`, which returns 1.0 for such an
+  update, marked by a per-row `full_prioritized_pass` key on the update batch.
+  `batch.weight` itself is unchanged, so n-step preprocessing and priority feedback
+  work as before. A custom loss that reads `batch.weight` directly keeps the importance
+  weights unless it calls `get_loss_weight`. Updates with a positive `sample_size`, and the
+  weights returned by `sample(0)` and `sample(None)`, are unchanged.
 * `PPO` and `GAIL` skip advantage normalization for one-sample policy minibatches.
   Keeping the raw advantage prevents a NaN actor loss and preserves the policy gradient.
 * `BranchingNet` passes flattened observations to its heads when `common_hidden_sizes`

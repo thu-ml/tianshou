@@ -6,6 +6,7 @@ import torch
 import torch.nn.functional as F
 
 from tianshou.algorithm import QRDQN
+from tianshou.algorithm.algorithm_base import get_loss_weight
 from tianshou.algorithm.modelfree.qrdqn import QRDQNPolicy
 from tianshou.algorithm.modelfree.reinforce import SimpleLossTrainingStats
 from tianshou.algorithm.optim import OptimizerFactory
@@ -150,7 +151,7 @@ class IQN(QRDQN[IQNPolicy]):
         batch: RolloutBatchProtocol,
     ) -> SimpleLossTrainingStats:
         self._periodically_update_lagged_network_weights()
-        weight = batch.pop("weight", 1.0)
+        weight = get_loss_weight(batch, pop=True)
         action_batch = self.policy(batch)
         curr_dist, taus = action_batch.logits, action_batch.taus
         act = batch.act

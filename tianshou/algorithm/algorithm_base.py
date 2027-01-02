@@ -57,6 +57,26 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+FULL_PRIORITIZED_PASS_KEY = "full_prioritized_pass"
+"""Batch key that marks each row of an update over the whole prioritized buffer."""
+
+
+def get_loss_weight(batch: BatchProtocol, pop: bool = False) -> Any:
+    """Returns the importance weight that a loss should apply to the batch.
+
+    An update over the whole prioritized buffer (`sample_size` 0 or None) uses every
+    eligible transition once, so there is no priority bias to correct and the weight is 1.0.
+    `batch.weight` itself is kept for n-step preprocessing and priority feedback.
+    Otherwise the weight is `batch.weight`, or 1.0 if the batch has none.
+
+    :param batch: the batch whose loss is computed.
+    :param pop: whether to remove `weight` from the batch, for losses that later assign
+        the new priorities to `batch.weight`.
+    """
+    weight = batch.pop("weight", 1.0) if pop else getattr(batch, "weight", 1.0)
+    return 1.0 if hasattr(batch, FULL_PRIORITIZED_PASS_KEY) else weight
+
+
 TArrOrActBatch = TypeVar("TArrOrActBatch", bound="np.ndarray | ActBatchProtocol")
 
 
@@ -702,6 +722,14 @@ class Algorithm(torch.nn.Module, Generic[TPolicy, TTrainerParams], ABC):
         start_time = time.time()
         batch, indices = buffer.sample(sample_size)
         TraceLogger.log(logger, lambda: f"Updating with batch: indices={pickle_hash(indices)}")
+        if (
+            sample_size in (None, 0)
+            and hasattr(buffer, "update_weight")
+            and hasattr(batch, "weight")
+        ):
+            # A full-buffer update does not sample by priority, so get_loss_weight gives the
+            # loss unit weight. The mark is per row so that per-agent slices keep it.
+            setattr(batch, FULL_PRIORITIZED_PASS_KEY, np.ones(len(indices), dtype=bool))
         batch = self._preprocess_batch(batch, buffer, indices)
         with torch_train_mode(self):
             training_stat = update_with_batch_fn(batch)

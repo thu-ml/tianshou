@@ -16,6 +16,7 @@ from tianshou.algorithm.algorithm_base import (
     OnPolicyWrapperAlgorithm,
     TrainingStats,
 )
+from tianshou.algorithm.imitation.discrete_bcq import DiscreteBCQ, DiscreteBCQPolicy
 from tianshou.algorithm.modelfree.dqn import DiscreteQLearningPolicy
 from tianshou.algorithm.modelfree.reinforce import ProbabilisticActorPolicy
 from tianshou.algorithm.multiagent.marl import (
@@ -23,9 +24,13 @@ from tianshou.algorithm.multiagent.marl import (
     MultiAgentOnPolicyAlgorithm,
     MultiAgentPolicy,
 )
-from tianshou.algorithm.optim import AdamOptimizerFactory, LRSchedulerFactoryLinear
-from tianshou.data import Batch, ReplayBuffer
-from tianshou.data.types import RolloutBatchProtocol
+from tianshou.algorithm.optim import (
+    AdamOptimizerFactory,
+    LRSchedulerFactoryLinear,
+    TorchOptimizerFactory,
+)
+from tianshou.data import Batch, PrioritizedReplayBuffer, ReplayBuffer
+from tianshou.data.types import PrioBatchProtocol, RolloutBatchProtocol
 from tianshou.utils.net.common import Net
 from tianshou.utils.net.discrete import DiscreteActor, DiscreteCritic, IntrinsicCuriosityModule
 from tianshou.utils.torch_utils import policy_within_training_step
@@ -71,6 +76,49 @@ def create_replay_buffer(rew: float = 1.0) -> ReplayBuffer:
             Batch(obs=[i], obs_next=[i + 1], act=i % 2, rew=rew, terminated=i == 3, truncated=False)
         )
     return buffer
+
+
+@pytest.mark.parametrize("first_sample_size", [0, None, 2])
+@pytest.mark.parametrize("weight_dtype", [None, torch.bfloat16])
+def test_learner_without_priorities_keeps_sampled_weight_feedback(
+    first_sample_size: int | None,
+    weight_dtype: torch.dtype | None,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # DiscreteBCQ returns no priorities, so the preprocessed sampled weights are written back.
+    policy = DiscreteBCQPolicy(
+        model=Net(state_shape=1, action_shape=2, hidden_sizes=()),
+        imitator=Net(state_shape=1, action_shape=2, hidden_sizes=()),
+        action_space=gym.spaces.Discrete(2),
+        target_update_freq=0,
+    )
+    algo = DiscreteBCQ(
+        policy=policy,
+        optim=TorchOptimizerFactory(torch.optim.SGD, lr=1.0),
+        target_update_freq=0,
+    )
+    buffer = PrioritizedReplayBuffer(size=2, alpha=1.0, beta=1.0, weight_norm=False, random_seed=0)
+    for act, rew in ((0, 2.0), (1, -3.0)):
+        buffer.add(
+            Batch(obs=[0.0], obs_next=[0.0], act=act, rew=rew, terminated=True, truncated=False)
+        )
+    buffer.update_weight(np.arange(2), np.array([1.0, 4.0]))
+    if weight_dtype is not None:
+        sample = buffer.sample
+
+        def sample_with_tensor_weight(
+            batch_size: int | None,
+        ) -> tuple[PrioBatchProtocol, np.ndarray]:
+            batch, indices = sample(batch_size)
+            batch.weight = torch.as_tensor(batch.weight, dtype=weight_dtype)
+            return batch, indices
+
+        monkeypatch.setattr(buffer, "sample", sample_with_tensor_weight)
+    with policy_within_training_step(algo.policy):
+        algo.update(buffer, sample_size=first_sample_size)
+        np.testing.assert_allclose(buffer.weight[np.arange(2)], [1.0, 0.25], rtol=1e-5)
+        algo.update(buffer, sample_size=1)
+    np.testing.assert_allclose(buffer.weight[np.arange(2)], [0.25, 0.25], rtol=1e-5)
 
 
 def test_linear_lr_scheduler_stays_at_zero_after_the_last_update() -> None:
