@@ -107,6 +107,7 @@ class ContinuousCritic(AbstractContinuousCritic):
         linear_layer: TLinearLayer = nn.Linear,
         flatten_input: bool = True,
         apply_preprocess_net_to_obs_only: bool = False,
+        action_shape: TActionShape = 0,
     ) -> None:
         """
         :param preprocess_net: feature extractor, typically a :class:`~tianshou.utils.net.common.Net`.
@@ -115,11 +116,14 @@ class ContinuousCritic(AbstractContinuousCritic):
         :param flatten_input: whether to flatten the input to the value head.
         :param apply_preprocess_net_to_obs_only: whether to preprocess observations before
             concatenating actions. This lets the critic reuse the actor's feature extractor.
+        :param action_shape: shape of the action concatenated after ``preprocess_net`` when
+            ``apply_preprocess_net_to_obs_only`` is enabled.
         """
         super().__init__(output_dim=1)
         self.preprocess = preprocess_net
         self.apply_preprocess_net_to_obs_only = apply_preprocess_net_to_obs_only
-        input_dim = preprocess_net.get_output_dim()
+        self._action_dim = int(np.prod(action_shape)) if apply_preprocess_net_to_obs_only else 0
+        input_dim = preprocess_net.get_output_dim() + self._action_dim
         self.last = MLP(
             input_dim=input_dim,
             output_dim=1,
@@ -133,7 +137,10 @@ class ContinuousCritic(AbstractContinuousCritic):
             ContinuousCritic,
             self,
             state,
-            new_default_properties={"apply_preprocess_net_to_obs_only": False},
+            new_default_properties={
+                "apply_preprocess_net_to_obs_only": False,
+                "_action_dim": 0,
+            },
         )
 
     def forward(
@@ -159,6 +166,11 @@ class ContinuousCritic(AbstractContinuousCritic):
                 dtype=torch.float32,
             ).flatten(1)
             obs = torch.cat([obs, act], dim=1)
+        elif self._action_dim > 0:
+            raise ValueError(
+                "ContinuousCritic with action_shape > 0 and "
+                "apply_preprocess_net_to_obs_only=True requires act to be provided.",
+            )
         if not self.apply_preprocess_net_to_obs_only:
             obs, _ = self.preprocess(obs)
         return self.last(obs)
