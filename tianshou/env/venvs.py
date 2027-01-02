@@ -303,7 +303,8 @@ class BaseVectorEnv:
             while not ready_conns:
                 ready_conns = self.worker_class.wait(self.waiting_conn, self.wait_num, self.timeout)
             result = []
-            for conn in ready_conns:
+            # `wait` may return `self.waiting_conn` itself, which is modified in the loop
+            for conn in list(ready_conns):
                 waiting_index = self.waiting_conn.index(conn)
                 self.waiting_conn.pop(waiting_index)
                 env_id = self.waiting_id.pop(waiting_index)
