@@ -348,8 +348,13 @@ class NoisyLinear(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if self.training:
-            weight = self.mu_W + self.sigma_W * (self.eps_q.ger(self.eps_p))
-            bias = self.mu_bias + self.sigma_bias * self.eps_q.clone()
+            batch_size = 1 if x.ndim == 1 else x.numel() // x.shape[-1]
+            if batch_size <= min(self.out_features, 32):
+                base = F.linear(x, self.mu_W, self.mu_bias)
+                noise = F.linear(x * self.eps_p, self.sigma_W, self.sigma_bias)
+                return torch.addcmul(base, noise, self.eps_q)
+            weight = torch.addcmul(self.mu_W, self.sigma_W, torch.outer(self.eps_q, self.eps_p))
+            bias = torch.addcmul(self.mu_bias, self.sigma_bias, self.eps_q)
         else:
             weight = self.mu_W
             bias = self.mu_bias
