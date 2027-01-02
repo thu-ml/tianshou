@@ -1,6 +1,7 @@
 from argparse import Namespace
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import gymnasium as gym
 import numpy as np
@@ -8,21 +9,22 @@ import pytest
 import torch
 from gymnasium.spaces import Box
 from torch import nn
-from torch.distributions import (
-    Distribution,
-    Independent,
-    Normal,
-    TanhTransform,
-    TransformedDistribution,
-)
+from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
+from torch.distributions import Distribution, Independent, Normal
 
 from test.determinism_test import AlgorithmDeterminismTest
-from test.discrete.test_grpo import make_one_step_buffer, numpy_action_hook, run_training_loop
+from test.discrete.test_grpo import (
+    make_one_step_buffer,
+    numpy_action_hook,
+    preprocess,
+    run_training_loop,
+)
 from tianshou.algorithm import GRPO, GRPOTrainingStats
 from tianshou.algorithm.modelfree.reinforce import ProbabilisticActorPolicy
 from tianshou.algorithm.optim import AdamOptimizerFactory, OptimizerFactory, TorchOptimizerFactory
-from tianshou.data import Batch, ReplayBuffer
-from tianshou.data.types import TObs
+from tianshou.data import Batch, Collector, CollectStats, ReplayBuffer, VectorReplayBuffer
+from tianshou.data.types import DistBatchProtocol, TObs
+from tianshou.env import DummyVectorEnv
 from tianshou.utils.net.common import ActionReprNet, Net
 from tianshou.utils.net.continuous import ContinuousActorProbabilistic
 
@@ -197,13 +199,74 @@ def test_float32_actions_with_bfloat16_parameter(numpy_actions: bool) -> None:
     assert actor.z.grad.item() == pytest.approx(-1.0, abs=1e-6)
 
 
+class ConstantGaussianActor(ActionReprNet[None]):
+    def __init__(self, device: str = "cpu") -> None:
+        super().__init__()
+        self.mu = nn.Parameter(torch.full((), 12.0, device=device))
+
+    def forward(
+        self, obs: TObs, state: None = None, info: dict[str, Any] | None = None
+    ) -> tuple[tuple[torch.Tensor, torch.Tensor], None]:
+        mean = self.mu.expand(len(obs), 1)
+        return (mean, torch.full_like(mean, 0.01)), state
+
+
+@pytest.mark.parametrize("numpy_actions", [True, False])
+def test_replay_action_device(numpy_actions: bool) -> None:
+    def dist_fn(params: tuple[torch.Tensor, torch.Tensor]) -> Normal:
+        mean, std = params
+        if not numpy_actions:
+            # Tensor actions can be sampled on a different device from the actor.
+            mean, std = mean.cpu(), std.cpu()
+        return Normal(mean, std, validate_args=False)
+
+    def return_numpy(module: nn.Module, inputs: tuple[Any, ...], result: DistBatchProtocol) -> None:
+        # Fake tensors have no storage to convert with .numpy().
+        result.act = np.zeros(result.act.shape, dtype=np.float64)
+
+    buffer = make_one_step_buffer([[12.01], [11.99]], [1.0, -1.0])
+    raw, indices = buffer.sample(0)
+    raw.act = np.asarray(raw.act, dtype=np.float32)
+    with FakeTensorMode(), torch.no_grad():
+        policy = ProbabilisticActorPolicy(
+            actor=ConstantGaussianActor(device="cuda:0"),
+            dist_fn=dist_fn,
+            action_space=Box(-1.0, 1.0, (1,)),
+            action_bound_method="tanh",
+        )
+        if numpy_actions:
+            policy.register_forward_hook(return_numpy)
+        algorithm = GRPO(policy=policy, optim=AdamOptimizerFactory())
+        batch = algorithm._preprocess_batch(raw, buffer, indices)
+        expected_device = torch.device("cuda:0" if numpy_actions else "cpu")
+        assert isinstance(batch.act, torch.Tensor)
+        assert batch.act.device == batch.logp_old.device == expected_device
+        assert batch.act.dtype == (torch.float64 if numpy_actions else torch.float32)
+
+        # Fake CUDA on CPU cannot index with NumPy, backpropagate or read scalars.
+        # Feed the full batch through the real log_prob and loss computations.
+        with (
+            patch.object(Batch, "split", return_value=iter([batch])),
+            patch.object(algorithm.optim, "step") as step,
+            patch.object(FakeTensor, "item", return_value=0.0),
+        ):
+            stats = algorithm._update_with_batch(batch, batch_size=None, repeat=1)
+        assert stats.gradient_steps == 1
+        step.assert_called_once()
+        assert step.call_args.args[0].device == expected_device
+
+
 @pytest.mark.parametrize("ent_coef", [0.0, 0.01])
-def test_transformed_distribution_entropy(ent_coef: float) -> None:
+def test_distribution_without_entropy(ent_coef: float) -> None:
+    class NoEntropyNormal(Normal):
+        def entropy(self) -> torch.Tensor:
+            raise NotImplementedError
+
     policy = ProbabilisticActorPolicy(
         actor=ContinuousActorProbabilistic(
             preprocess_net=Net(state_shape=3, hidden_sizes=[8]), action_shape=2, unbounded=True
         ),
-        dist_fn=lambda params: TransformedDistribution(Normal(*params), TanhTransform()),
+        dist_fn=lambda params: NoEntropyNormal(*params),
         action_space=Box(-1.0, 1.0, (2,)),
         action_scaling=False,
         action_bound_method=None,
@@ -219,6 +282,49 @@ def test_transformed_distribution_entropy(ent_coef: float) -> None:
     assert stats.ent_loss.mean == 0.0
     for param in policy.parameters():
         assert param.grad is not None and torch.isfinite(param.grad).all()
+
+
+def test_tanh_action_mapping_preserves_raw_actions() -> None:
+    class OneStepEnv(gym.Env[np.ndarray, np.ndarray]):
+        observation_space = Box(-1.0, 1.0, (1,))
+        action_space = Box(-1.0, 1.0, (1,))
+
+        def reset(self, **kwargs: Any) -> tuple[np.ndarray, dict]:
+            return np.zeros(1, dtype=np.float32), {}
+
+        def step(self, action: np.ndarray) -> tuple[np.ndarray, float, bool, bool, dict]:
+            received.append(action.copy())
+            return np.zeros(1, dtype=np.float32), float(len(received)), True, False, {}
+
+    torch.manual_seed(7)
+    received: list[np.ndarray] = []
+    actor = ConstantGaussianActor()
+    policy = ProbabilisticActorPolicy(
+        actor=actor,
+        dist_fn=lambda params: Normal(*params),
+        action_space=OneStepEnv.action_space,
+        action_bound_method="tanh",
+        action_scaling=True,
+    )
+    algorithm = GRPO(policy=policy, optim=AdamOptimizerFactory())
+    buffer = VectorReplayBuffer(2, 1)
+    collector = Collector[CollectStats](algorithm, DummyVectorEnv([OneStepEnv]), buffer)
+    try:
+        collected = collector.collect(n_episode=2, reset_before_collect=True)
+    finally:
+        collector.close()
+    np.testing.assert_array_equal(received, np.ones((2, 1)))
+    assert collected.pred_dist_std_array is not None
+    np.testing.assert_allclose(collected.pred_dist_std_array, 0.01)
+    np.testing.assert_allclose(buffer.act, 12.0, atol=0.1)
+    batch = preprocess(algorithm, buffer)
+    assert torch.isfinite(batch.logp_old).all()
+    with policy.within_training_step():
+        stats = algorithm.update(buffer, batch_size=None, repeat=1)
+    assert isinstance(stats, GRPOTrainingStats)
+    assert stats.gradient_steps == 1
+    assert np.isfinite(stats.loss.mean)
+    assert actor.mu.grad is not None and torch.isfinite(actor.mu.grad) and actor.mu.grad != 0
 
 
 def make_pendulum(action_space: gym.Space) -> GRPO:

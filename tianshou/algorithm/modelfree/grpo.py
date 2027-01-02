@@ -16,6 +16,7 @@ from tianshou.algorithm.optim import OptimizerFactory
 from tianshou.data import Batch, ReplayBuffer, SequenceSummaryStats
 from tianshou.data.types import GRPOBatchProtocol, RolloutBatchProtocol
 from tianshou.utils.lagged_network import EvalModeModuleWrapper
+from tianshou.utils.torch_utils import torch_device
 
 __all__ = [
     "GRPO",
@@ -227,7 +228,14 @@ class GRPO(OnPolicyAlgorithm[ProbabilisticActorPolicy]):
     transition weighting gives longer episodes proportionally more influence.
     Set ``kl_coef`` above zero to penalize divergence from a frozen reference.
     With the default ``ent_coef=0.0``, GRPO skips ``dist.entropy()`` and supports
-    distributions without closed-form entropy, such as a tanh-transformed Normal.
+    custom distributions without closed-form entropy.
+
+    For bounded continuous actions, use a raw ``Normal`` distribution with
+    ``ProbabilisticActorPolicy(..., action_bound_method="tanh")``. The collector
+    stores pre-tanh actions in replay, so ``log_prob`` and its gradients stay
+    finite even when the environment action saturates at ±1. Applying
+    ``TanhTransform`` directly to the distribution breaks the collector's default
+    ``stddev`` logging and can produce ``NaN`` log probabilities at ±1.
     """
 
     def __init__(
@@ -461,8 +469,11 @@ class GRPO(OnPolicyAlgorithm[ProbabilisticActorPolicy]):
         with torch.no_grad(), _eval_mode(self.policy):
             for chunk in batch.split(self.max_batchsize, shuffle=False, merge_last=True):
                 result = self.policy(chunk)
-                sample = torch.as_tensor(result.act)
-                actions = torch.as_tensor(chunk.act, dtype=sample.dtype, device=sample.device)
+                if isinstance(result.act, torch.Tensor):
+                    dtype, device = result.act.dtype, result.act.device
+                else:
+                    dtype, device = torch.as_tensor(result.act).dtype, torch_device(self.policy)
+                actions = torch.as_tensor(chunk.act, dtype=dtype, device=device)
                 acts.append(actions)
                 logp_old.append(self._compute_log_prob(result.dist, actions))
                 if self.kl_coef > 0.0 and self.ref_policy is not None:

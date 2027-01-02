@@ -30,14 +30,16 @@ from tianshou.utils.torch_utils import torch_train_mode
 
 
 class TwoActionActor(ActionReprNet[None]):
-    def __init__(self) -> None:
+    def __init__(self, dropout_p: float = 0.0) -> None:
         super().__init__()
         self.logits = nn.Parameter(torch.zeros(2))
+        self.dropout = nn.Dropout(p=dropout_p)
 
     def forward(
         self, obs: TObs, state: None = None, info: dict[str, Any] | None = None
     ) -> tuple[torch.Tensor, None]:
-        return self.logits.expand(len(obs), -1), state
+        logits = torch.stack((self.dropout(self.logits[0]), self.logits[1]))
+        return logits.expand(len(obs), -1), state
 
 
 def make_policy() -> DiscreteActorPolicy:
@@ -322,7 +324,8 @@ def test_reference_kl_gradient(estimator: str, magnitude: float, prob: float, si
     with algorithm.policy.within_training_step():
         algorithm.update(make_buffer((1, 1)), batch_size=None, repeat=1)
     assert actor.logits.grad is not None
-    assert actor.logits.grad[0].item() == pytest.approx(sign * magnitude, abs=1e-6)
+    expected = sign * magnitude
+    assert actor.logits.grad.tolist() == pytest.approx([expected, -expected], abs=1e-6)
 
 
 def test_k1_is_only_for_monitoring() -> None:
@@ -537,19 +540,9 @@ def test_eval_mode_restores_shared_dropout() -> None:
 
 
 def test_update_uses_eval_mode_with_gradients() -> None:
-    class DropoutActor(ActionReprNet[None]):
-        def __init__(self) -> None:
-            super().__init__()
-            self.z = nn.Parameter(torch.tensor(math.log(3.0)))
-            self.dropout = nn.Dropout(p=1.0)
-
-        def forward(
-            self, obs: TObs, state: None = None, info: dict[str, Any] | None = None
-        ) -> tuple[torch.Tensor, None]:
-            logits = torch.stack((self.dropout(self.z), torch.zeros_like(self.z)))
-            return logits.expand(len(obs), -1), state
-
-    actor = DropoutActor()
+    actor = TwoActionActor(dropout_p=1.0)
+    with torch.no_grad():
+        actor.logits[0] = math.log(3.0)
     algorithm = make_algorithm(
         policy=DiscreteActorPolicy(actor=actor, action_space=Discrete(2)),
         optim=AdamOptimizerFactory(lr=0.0),
@@ -560,8 +553,7 @@ def test_update_uses_eval_mode_with_gradients() -> None:
     assert isinstance(stats, GRPOTrainingStats)
     assert stats.clip_fraction.mean == 0.0
     assert stats.approx_kl.mean == 0.0
-    assert actor.z.grad is not None and torch.isfinite(actor.z.grad)
-    assert actor.z.grad.item() == pytest.approx(-0.5)
+    torch.testing.assert_close(actor.logits.grad, torch.tensor([-0.5, 0.5]), atol=1e-6, rtol=0)
     assert actor.dropout.training
 
 
