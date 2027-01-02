@@ -2,6 +2,13 @@
 
 ## Algorithms and training
 
+* When the n-step successor has no legal actions, `C51` and `RainbowDQN` project
+  the accumulated reward alone. This prevents bootstrapping from an invalid action
+  at a time limit and skips undefined terminal distributions. Custom models that
+  split inputs internally should allow for smaller target batches after filtering.
+  A lone legal successor is passed twice. When a split could leave a replica
+  with fewer than two rows, the entire filtered target batch must fit on the
+  primary device of each affected `DataParallel` layer.
 * `C51Policy`, and thus `RainbowDQN`, now uses the noise of `NoisyLinear` layers when collecting
   training data. The collector computes actions in eval mode, in which these layers only use their
   mean weights, so noisy networks never explored: with `eps_training=0`, training data was collected
