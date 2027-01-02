@@ -169,6 +169,11 @@
   and make the optimizer ascend the loss. If you're resuming the same linear schedule from an
   older checkpoint, check its optimizer's parameter groups after loading. Set any negative
   learning rate to zero before the first update.
+* Target networks now receive the running statistics of the normalization layers (`BatchNorm`,
+  `InstanceNorm`) of their source network. Only parameters used to be copied, so a target network
+  with `BatchNorm` kept its initial statistics for the whole training and gave wrong target values
+  (except in `RainbowDQN`, whose target network runs in train mode). In version 1, `DQN` and its
+  variants copied the full state. Networks without such layers are not affected.
 
 ## Replay and data collection
 
