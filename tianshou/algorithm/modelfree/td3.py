@@ -3,7 +3,9 @@ from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any
 
+import numpy as np
 import torch
+from gymnasium.spaces import Box
 
 from tianshou.algorithm.algorithm_base import (
     TPolicy,
@@ -184,7 +186,8 @@ class TD3(
     def _target_q_compute_action(self, obs_batch: Batch) -> ActStateBatchProtocol:
         # compute action using lagged actor
         act_batch = self.policy(obs_batch, model=self.actor_old)
-        act_ = act_batch.act
+        # copy it, because the actor may return a view of its parameters or inputs
+        act_ = act_batch.act.clone()
 
         # add noise
         noise = torch.randn(size=act_.shape, device=act_.device) * self.policy_noise
@@ -192,6 +195,20 @@ class TD3(
             noise = noise.clamp(-self.noise_clip, self.noise_clip)
         act_ += noise
 
+        # clip to the range of valid actions (arXiv:1802.09477, Appendix D), i.e. the limits of
+        # the action space before the bounding and scaling of `map_action`;
+        # with "tanh" and no scaling, noise can still lead out of a space smaller than [-1, 1]
+        space = self.policy.action_space
+        method = self.policy.action_bound_method
+        if isinstance(space, Box) and method != "tanh":
+            if self.policy.action_scaling:
+                act_.clamp_(-1.0, 1.0)
+            else:
+                limits = act_.new_tensor(np.asarray((space.low, space.high), dtype=float))
+                if method == "clip":
+                    limits.clamp_(-1.0, 1.0)
+                # the actor output is flat, even if the action space is multi-dimensional
+                act_.clamp_(*limits.reshape(2, *act_.shape[1:]))
         act_batch.act = act_
         return act_batch
 

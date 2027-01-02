@@ -50,7 +50,7 @@ class ContinuousPolicyWithExplorationNoise(Policy, ABC):
         action_space: gym.Space,
         observation_space: gym.Space | None = None,
         action_scaling: bool = True,
-        action_bound_method: Literal["clip"] | None = "clip",
+        action_bound_method: Literal["clip", "tanh"] | None = "clip",
     ):
         """
         :param exploration_noise: noise model for adding noise to continuous actions
@@ -122,7 +122,7 @@ class ContinuousDeterministicPolicy(ContinuousPolicyWithExplorationNoise):
         action_space: gym.Space,
         observation_space: gym.Space | None = None,
         action_scaling: bool = True,
-        action_bound_method: Literal["clip"] | None = "clip",
+        action_bound_method: Literal["clip", "tanh"] | None = "clip",
     ):
         """
         :param actor: The actor network following the rules (s -> actions)
