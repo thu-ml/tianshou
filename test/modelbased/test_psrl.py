@@ -214,7 +214,7 @@ def test_psrl_update_squares_rewards_in_float64(rewards: np.ndarray, mean: float
 )
 def test_psrl_done_loop_only_on_termination(dtype: type, terminated: bool, truncated: bool) -> None:
     """Only the model's counts change, with a self-loop for each action on termination."""
-    counts = np.ones((2, 2, 2), dtype=int)
+    counts = np.arange(1, 9).reshape(2, 2, 2)
     counts[0, 0, 1] = 2048  # A float16 counter would round 2048 + 1 back to 2048.
     prior: np.ndarray = counts.astype(dtype)
     policy = PSRLPolicy(
