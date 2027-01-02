@@ -101,6 +101,28 @@ class ActorDualCriticsOffPolicyAlgorithm(
             self.critic2_old(obs_batch.obs, act),
         )
 
+    @staticmethod
+    def _mean_absolute_error(td1: torch.Tensor, td2: torch.Tensor) -> torch.Tensor:
+        """Averages the critics' absolute TD errors, halving each first if their sum overflows."""
+        abs_td1, abs_td2 = td1.abs(), td2.abs()
+        total = abs_td1 + abs_td2
+        return torch.where(total.isinf(), abs_td1 / 2 + abs_td2 / 2, total / 2)
+
+    def _update_critics(self, batch: RolloutBatchProtocol) -> tuple[torch.Tensor, torch.Tensor]:
+        """Takes an optimizer step for each critic and stores the new priorities in `batch.weight`.
+
+        :param batch: the batch containing the observations, actions, returns, and (optionally) weights.
+        :return: the losses of the first and the second critic.
+        """
+        td1, critic1_loss = self._minimize_critic_squared_loss(
+            batch, self.critic, self.critic_optim
+        )
+        td2, critic2_loss = self._minimize_critic_squared_loss(
+            batch, self.critic2, self.critic2_optim
+        )
+        batch.weight = self._mean_absolute_error(td1, td2)  # prio-buffer
+        return critic1_loss, critic2_loss
+
 
 class TD3(
     ActorDualCriticsOffPolicyAlgorithm[ContinuousDeterministicPolicy, ActStateBatchProtocol],
@@ -197,13 +219,7 @@ class TD3(
 
     def _update_with_batch(self, batch: RolloutBatchProtocol) -> TD3TrainingStats:
         # critic 1&2
-        td1, critic1_loss = self._minimize_critic_squared_loss(
-            batch, self.critic, self.critic_optim
-        )
-        td2, critic2_loss = self._minimize_critic_squared_loss(
-            batch, self.critic2, self.critic2_optim
-        )
-        batch.weight = (td1 + td2) / 2.0  # prio-buffer
+        critic1_loss, critic2_loss = self._update_critics(batch)
 
         # actor
         if self._cnt % self.update_actor_freq == 0:

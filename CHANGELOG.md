@@ -30,6 +30,9 @@
   absolute value of the signed sum, so errors of opposite sign in different branches cancelled:
   a transition with branch errors `(2, -2)` got priority `eps` instead of `4` and was almost
   never replayed.
+* `SAC`, `DiscreteSAC`, `TD3`, `TD3BC` and `REDQ` now average absolute TD errors
+  for prioritized replay. Critic errors of `2` and `-2` give a priority of `2`.
+  They used to cancel, leaving only `eps`. The critic losses are unchanged.
 * `ExperimentBuilder.with_score_function` lets on-policy and off-policy experiments
   select the best model and stop training using a custom score. Each experiment
   keeps the callbacks configured when it was built.

@@ -171,7 +171,7 @@ class DiscreteSAC(ActorDualCriticsOffPolicyAlgorithm[DiscreteSACPolicy, DistBatc
         critic2_loss = (td2.pow(2) * weight).mean()
         self.critic2_optim.step(critic2_loss)
 
-        batch.weight = (td1 + td2) / 2.0  # prio-buffer
+        batch.weight = self._mean_absolute_error(td1, td2)  # prio-buffer
 
         # actor
         dist = self.policy(batch).dist

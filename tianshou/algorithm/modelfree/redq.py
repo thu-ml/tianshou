@@ -276,7 +276,7 @@ class REDQ(ActorCriticOffPolicyAlgorithm[REDQPolicy, DistLogProbBatchProtocol]):
         td = current_qs - target_q
         critic_loss = (td.pow(2) * weight).mean()
         self.critic_optim.step(critic_loss)
-        batch.weight = torch.mean(td, dim=0)  # prio-buffer
+        batch.weight = td.abs().mean(dim=0)  # prio-buffer
         self.critic_gradient_step += 1
 
         alpha_loss = None
