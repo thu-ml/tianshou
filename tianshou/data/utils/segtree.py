@@ -1,9 +1,10 @@
+from collections.abc import Sequence
 from typing import Any
 
 import numpy as np
 from numba import njit
 
-from tianshou.data.utils.converter import _to_numba_array, _to_numba_scalar
+from tianshou.data.utils.converter import _to_numba_array
 
 
 class SegmentTree:
@@ -47,9 +48,13 @@ class SegmentTree:
     def __len__(self) -> int:
         return self._size
 
-    def __getitem__(self, index: int | np.ndarray) -> float | np.ndarray:
+    def __getitem__(self, index: int | slice | np.ndarray | Sequence[int]) -> float | np.ndarray:
         """Return self[index]."""
-        return self._value[index + self._bound]
+        if isinstance(index, slice):
+            return self._value[self._bound : self._bound + self._size][index]
+        if isinstance(index, int | np.integer) and not isinstance(index, bool):
+            return self._value[int(index) + self._bound]
+        return self._value[np.asarray(index) + self._bound]
 
     def __setitem__(self, index: int | np.ndarray, value: float | np.ndarray) -> None:
         """Update values in segment tree.
@@ -63,14 +68,26 @@ class SegmentTree:
             >>> print(a)
             [6 7 3 4]
         """
-        if isinstance(index, int):
-            index, value = np.array([index]), np.array([value])
-        assert np.all(index >= 0)
-        assert np.all(index < self._size)
-        values = (
-            _to_numba_array(value) if isinstance(value, np.ndarray) else _to_numba_scalar(value)
-        )
-        _setitem(self._value, self._min, index + self._bound, values)
+        if isinstance(index, int | np.integer) and not isinstance(index, bool):
+            index_arr = np.array([index], dtype=np.int64)
+            raw_value = _to_numba_array(value)
+            if raw_value.ndim == 0:
+                value_arr = np.array([raw_value.item()], dtype=np.float64)
+            else:
+                value_arr = raw_value.astype(np.float64, copy=False).reshape(1)
+        else:
+            index_arr = np.asarray(index, dtype=np.int64).reshape(-1)
+            raw_value = _to_numba_array(value)
+            if raw_value.dtype != np.float64:
+                raw_value = raw_value.astype(np.float64)
+            value_arr = (
+                np.full(index_arr.shape, raw_value.item(), dtype=np.float64)
+                if raw_value.ndim == 0
+                else np.broadcast_to(raw_value, index_arr.shape).reshape(-1)
+            )
+        assert np.all(index_arr >= 0)
+        assert np.all(index_arr < self._size)
+        _setitem(self._value, self._min, index_arr + self._bound, value_arr)
 
     def min_positive(self) -> float:
         """Return the smallest positive leaf, or infinity if there is none."""
@@ -81,10 +98,15 @@ class SegmentTree:
         if start == 0 and end is None:
             return self._value[1]
         if end is None:
-            end = self._size
-        if end < 0:
-            end += self._size
-        return _reduce(self._value, start + self._bound - 1, end + self._bound)
+            end_i = self._size
+        elif end < 0:
+            end_i = max(0, int(end) + self._size)
+        else:
+            end_i = min(self._size, int(end))
+        start_i = max(0, int(start) + self._size) if start < 0 else int(start)
+        if start_i >= end_i:
+            return 0.0
+        return _reduce(self._value, start_i + self._bound - 1, end_i + self._bound)
 
     def get_prefix_sum_idx(self, value: float | np.ndarray) -> int | np.ndarray:
         r"""Find the index with given value.
@@ -104,19 +126,17 @@ class SegmentTree:
             values = values[None]
         assert np.all(values >= 0.0)
         assert np.all(values < self._value[1])
+        values = np.array(values, dtype=np.float64, copy=True)
         index = _get_prefix_sum_idx(values, self._bound, self._value)
         return index.item() if single else index
 
     def _compile(self) -> None:
         f64 = np.array([0, 1], dtype=np.float64)
-        f32 = np.array([0, 1], dtype=np.float32)
         i64 = np.array([0, 1], dtype=np.int64)
         minima = np.full_like(f64, np.inf)
         _setitem(f64, minima, i64, f64)
-        _setitem(f64, minima, i64, f32)
         _reduce(f64, 0, 1)
         _get_prefix_sum_idx(f64, 1, f64)
-        _get_prefix_sum_idx(f32, 1, f64)
 
 
 @njit

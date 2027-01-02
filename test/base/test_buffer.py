@@ -908,6 +908,49 @@ def test_segtree() -> None:
         assert naive[:index].sum() <= scalar <= naive[: index + 1].sum()
 
 
+def test_segtree_numpy_scalar_negative_slice_and_prefix_immutability() -> None:
+    tree = SegmentTree(8)
+    naive = np.arange(1, 9, dtype=np.float64)
+
+    # NumPy integer scalars and list/array indices must update cleanly.
+    tree[np.int64(0)] = naive[0]
+    tree[np.int32(1)] = naive[1]
+    tree[[2, 3]] = naive[[2, 3]]
+    tree[np.array([4, 5, 6])] = 7.0
+    naive[4:7] = 7.0
+    tree[7] = naive[7]
+    np.testing.assert_allclose(tree[:], naive)
+    np.testing.assert_allclose(tree[[0, 2, 7]], naive[[0, 2, 7]])
+
+    # Negative and out-of-range slice bounds in reduce() must match NumPy slicing
+    # rather than aggregating internal nodes.
+    assert np.allclose(tree.reduce(-2), naive[-2:].sum())
+    assert np.allclose(tree.reduce(np.int64(-2), np.int64(8)), naive[-2:8].sum())
+    assert np.allclose(tree.reduce(-3, -1), naive[-3:-1].sum())
+    assert np.allclose(tree.reduce(-100, 100), naive[-100:100].sum())
+    assert np.allclose(tree.reduce(-100, -50), naive[-100:-50].sum())
+    assert np.allclose(tree.reduce(5, 2), naive[5:2].sum())
+
+    # get_prefix_sum_idx must not mutate the caller's query array in place.
+    queries = np.array([1.0, 7.0, 15.0, 38.0], dtype=np.float64)
+    original = queries.copy()
+    indices = tree.get_prefix_sum_idx(queries)
+    np.testing.assert_array_equal(queries, original)
+    np.testing.assert_array_equal(indices, [0, 3, 4, 7])
+
+    # Non-power-of-two tree with negative bounds and float32 queries.
+    np2_tree = SegmentTree(5)
+    np2_vals = np.array([1.0, 2.0, 3.0, 4.0, 5.0], dtype=np.float64)
+    np2_tree[np.arange(5)] = np2_vals
+    assert np.allclose(np2_tree.reduce(-2), np2_vals[-2:].sum())
+    assert np.allclose(np2_tree.reduce(-10, 2), np2_vals[:2].sum())
+    assert np.allclose(np2_tree.reduce(4, 10), np2_vals[4:10].sum())
+    q32 = np.array([1.5, 6.0, 14.5], dtype=np.float32)
+    q32_orig = q32.copy()
+    np.testing.assert_array_equal(np2_tree.get_prefix_sum_idx(q32), [1, 2, 4])
+    np.testing.assert_array_equal(q32, q32_orig)
+
+
 def test_pickle() -> None:
     size = 100
     vbuf = ReplayBuffer(size, stack_num=2)
