@@ -63,7 +63,6 @@ from tianshou.data import (
     SequenceSummaryStats,
     TimingStats,
 )
-from tianshou.data.buffer.buffer_base import MalformedBufferError
 from tianshou.data.collector import BaseCollector, CollectStatsBase
 from tianshou.utils import (
     BaseLogger,
@@ -235,7 +234,10 @@ class TrainerParams(ToStringMixin):
 class OnlineTrainerParams(TrainerParams):
     training_collector: BaseCollector
     """
-    the collector with which to gather new data for training in each training step
+    the collector with which to gather new data for training in each training step.
+    Set ``raise_on_nan_in_buffer=True`` on the collector to run ``ReplayBuffer.hasnull()``
+    after each collection. This checks ``buffer[:]``, which excludes incomplete frame
+    stacks when ``sample_avail=True``.
     """
 
     collection_step_num_env_steps: int | None = 2048
@@ -949,18 +951,6 @@ class OnlineTrainer(
             log,
             lambda: f"Collected {collect_stats.n_collected_steps} steps, {collect_stats.n_collected_episodes} episodes",
         )
-
-        if self.params.training_collector.buffer.hasnull():
-            from tianshou.data.collector import EpisodeRolloutHook
-            from tianshou.env import DummyVectorEnv
-
-            raise MalformedBufferError(
-                f"Encountered NaNs in buffer after {self._env_step} steps."
-                f"Such errors are usually caused by either a bug in the environment or by "
-                f"problematic implementations {EpisodeRolloutHook.__class__.__name__}. "
-                f"For debugging such issues it is recommended to run the training in a single process, "
-                f"e.g., by using {DummyVectorEnv.__class__.__name__}.",
-            )
 
         if collect_stats.n_collected_episodes > 0:
             assert collect_stats.returns_stat is not None  # for mypy

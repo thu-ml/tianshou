@@ -544,22 +544,21 @@ class BaseCollector(Generic[TCollectStats], ABC):
                 render=render,
                 gym_reset_kwargs=gym_reset_kwargs,
             )
+        # Exclude validation time, but validate before custom stats can update shared state.
         collect_time = time.monotonic() - pre_collect_time
-        collect_stats.set_collect_time(collect_time, update_collect_speed=True)
-        collect_stats.refresh_all_sequence_stats()
 
         if self.raise_on_nan_in_buffer and self.buffer.hasnull():
             nan_batch = self.buffer.isnull().apply_values_transform(np.sum)
 
             raise MalformedBufferError(
-                "NaN detected in the buffer. You can drop them with `buffer.dropnull()`. "
-                f"This error is most often caused by an incorrect use of {EpisodeRolloutHook.__name__}"
-                "together with the `n_steps` (instead of `n_episodes`) option, or by "
-                f"an incorrect implementation of {StepHook.__name__}."
-                "Here an overview of the number of NaNs per field: \n"
-                f"{nan_batch}",
+                "NaN detected in the buffer. "
+                f"Check for incorrect use of {EpisodeRolloutHook.__name__} with `n_step` "
+                f"instead of `n_episode`, or an incorrect implementation of {StepHook.__name__}. "
+                f"NaNs per field:\n{nan_batch}",
             )
 
+        collect_stats.set_collect_time(collect_time, update_collect_speed=True)
+        collect_stats.refresh_all_sequence_stats()
         return collect_stats
 
     def _validate_n_step_n_episode(self, n_episode: int | None, n_step: int | None) -> None:
@@ -1130,19 +1129,6 @@ class Collector(BaseCollector[TCollectStats], Generic[TCollectStats]):
         # handled by clearing the buffer and retrying collection.
         if n_episode:
             self.reset_env(gym_reset_kwargs)
-
-        # Check if we screwed up somewhere
-        if self.raise_on_nan_in_buffer and self.buffer.hasnull():
-            nan_batch = self.buffer.isnull().apply_values_transform(np.sum)
-
-            raise MalformedBufferError(
-                "NaN detected in the buffer. You can drop them with `buffer.dropnull()`. "
-                "This error is most often caused by an incorrect use of `EpisodeRolloutHooks`"
-                "together with the `n_steps` (instead of `n_episodes`) option, or by "
-                "an incorrect implementation of `StepHook`."
-                "Here an overview of the number of NaNs per field: \n"
-                f"{nan_batch}",
-            )
 
         # Step 14
         # update instance-lifetime counters, different from collect_stats

@@ -143,11 +143,18 @@ def test_collector_retry_after_buffer_error(
     collector.set_on_episode_done_hook(
         lambda episode_batch: {"extra": np.full(len(episode_batch), np.nan)}
     )
-    with pytest.raises(MalformedBufferError):
+    # Final stats callbacks can update running statistics shared across collections.
+    with (
+        patch.object(CollectStats, "set_collect_time", side_effect=AssertionError),
+        patch.object(CollectStats, "refresh_return_stats", side_effect=AssertionError),
+        pytest.raises(MalformedBufferError),
+    ):
         collector.collect(n_episode=1)
     collector.set_on_episode_done_hook(None)
     collector.reset_buffer()
-    assert collector.collect(n_episode=1).n_collected_episodes == 1
+    stats = collector.collect(n_episode=1)
+    assert stats.n_collected_episodes == 1
+    assert stats.returns_stat is not None and stats.returns_stat.mean == 1
 
 
 def test_collector_retry_after_first_step_error(
@@ -1174,6 +1181,30 @@ class WaitNumDummyEnvWorker(DummyEnvWorker):
         timeout: float | None = None,
     ) -> list[DummyEnvWorker]:
         return workers[:wait_num]
+
+
+@pytest.mark.parametrize(("collector_class", "wait_num"), [(Collector, 2), (AsyncCollector, 1)])
+def test_collector_resumes_after_repairing_nan(
+    collector_class: type[Collector], wait_num: int
+) -> None:
+    envs = BaseVectorEnv([lambda: MoveToRightEnv(size=3)] * 2, WaitNumDummyEnvWorker, wait_num)
+    buffer = VectorReplayBuffer(20, len(envs))
+    collector = collector_class(MaxActionPolicy(), envs, buffer, raise_on_nan_in_buffer=True)
+    with closing(collector):
+        collector.reset()
+        collector.collect(n_step=2)
+        buffer.rew[0] = np.nan
+        with pytest.raises(MalformedBufferError, match="NaN"):
+            collector.collect(n_step=2)
+        assert collector.collect_step == len(buffer) == 4
+
+        buffer.rew[0] = 0
+        collector.collect(n_step=2)
+        assert collector.collect_step == 6
+        assert collector.collect_episode == 2
+        for child in buffer.buffers:
+            np.testing.assert_array_equal(child[:].obs.flatten(), [0, 1, 2])
+            np.testing.assert_array_equal(child[:].obs_next.flatten(), [1, 2, 3])
 
 
 @pytest.mark.parametrize("collector_class", [Collector, AsyncCollector])
