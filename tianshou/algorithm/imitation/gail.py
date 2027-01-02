@@ -67,9 +67,18 @@ class GAIL(PPO):
             Positive output values indicate the discriminator believes the behavior is from an expert.
             Negative output values indicate the discriminator believes the behavior is from the policy.
             The network architecture should end with a linear layer of output size 1 without any
-            activation function, as sigmoid operations are applied separately.
+            activation function, as sigmoid operations are applied separately. Because rollout batches
+            with fewer transitions than `disc_update_num` use singleton mini-batches of size 1,
+            custom discriminators must support batch size 1 (training-mode `BatchNorm1d` fails on
+            singleton batches).
         :param disc_optim: the optimizer factory for the discriminator network.
-        :param disc_update_num: the number of discriminator update steps performed for each policy update step.
+        :param disc_update_num: positive target number of discriminator update steps per rollout pass.
+            The discriminator makes one pass over the rollout batch before the PPO update repeats,
+            taking one optimizer step per mini-batch of size `max(1, len(batch) // disc_update_num)`.
+            When `len(batch) >= disc_update_num`, this yields `disc_update_num` steps (or fewer if
+            `len(batch)` is not divisible by `disc_update_num` and the trailing remainder is merged);
+            when `len(batch) < disc_update_num`, the mini-batch size clamps to 1 so each rollout
+            transition produces one step.
             Controls the learning dynamics between the policy and the discriminator.
             Higher values strengthen the discriminator relative to the policy, potentially improving
             the quality of the reward signal but slowing down training.

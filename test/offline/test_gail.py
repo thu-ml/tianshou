@@ -1,6 +1,7 @@
 import argparse
 import os
 import pickle
+from collections.abc import Sequence
 
 import gymnasium as gym
 import numpy as np
@@ -66,6 +67,92 @@ def get_args() -> argparse.Namespace:
     return parser.parse_known_args()[0]
 
 
+def _gaussian_dist(loc_scale: tuple[torch.Tensor, torch.Tensor]) -> Distribution:
+    # replace DiagGuassian with Independent(Normal) which is equivalent
+    # pass *logits to be consistent with policy.forward
+    loc, scale = loc_scale
+    return Independent(Normal(loc, scale), 1)
+
+
+def _build_gail_setup(
+    *,
+    state_shape: int | Sequence[int],
+    action_space: gym.spaces.Box,
+    action_shape: int | Sequence[int],
+    max_action: float,
+    hidden_sizes: list[int],
+    lr: float,
+    disc_lr: float,
+    device: str | torch.device,
+    expert_buffer: ReplayBuffer,
+    disc_update_num: int,
+    **gail_kwargs: object,
+) -> tuple[ProbabilisticActorPolicy, GAIL]:
+    actor = ContinuousActorProbabilistic(
+        preprocess_net=Net(state_shape=state_shape, hidden_sizes=hidden_sizes),
+        action_shape=action_shape,
+        max_action=max_action,
+    ).to(device)
+    critic = ContinuousCritic(
+        preprocess_net=Net(state_shape=state_shape, hidden_sizes=hidden_sizes),
+    ).to(device)
+    actor_critic = ActorCritic(actor, critic)
+    for m in actor_critic.modules():
+        if isinstance(m, torch.nn.Linear):
+            torch.nn.init.orthogonal_(m.weight)
+            torch.nn.init.zeros_(m.bias)
+    disc_net = ContinuousCritic(
+        preprocess_net=Net(
+            state_shape=state_shape,
+            action_shape=action_shape,
+            hidden_sizes=hidden_sizes,
+            activation=torch.nn.Tanh,
+            concat=True,
+        ),
+    ).to(device)
+    for m in disc_net.modules():
+        if isinstance(m, torch.nn.Linear):
+            torch.nn.init.orthogonal_(m.weight, gain=np.sqrt(2))
+            torch.nn.init.zeros_(m.bias)
+    policy = ProbabilisticActorPolicy(
+        actor=actor,
+        dist_fn=_gaussian_dist,
+        action_space=action_space,
+    )
+    algorithm = GAIL(
+        policy=policy,
+        critic=critic,
+        optim=AdamOptimizerFactory(lr=lr),
+        expert_buffer=expert_buffer,
+        disc_net=disc_net,
+        disc_optim=AdamOptimizerFactory(lr=disc_lr),
+        disc_update_num=disc_update_num,
+        **gail_kwargs,  # type: ignore[arg-type]
+    )
+    return policy, algorithm
+
+
+def _make_rollout_buffer(
+    num_steps: int,
+    obs_dim: int,
+    act_dim: int,
+) -> ReplayBuffer:
+    buffer = ReplayBuffer(num_steps)
+    for step in range(num_steps):
+        buffer.add(
+            Batch(
+                obs=np.full((1, obs_dim), float(step), dtype=np.float32),
+                act=np.zeros((1, act_dim), dtype=np.float32),
+                rew=np.array([1.0], dtype=np.float32),
+                terminated=np.array([step == num_steps - 1]),
+                truncated=np.array([False]),
+                obs_next=np.full((1, obs_dim), float(step + 1), dtype=np.float32),
+            ),
+            buffer_ids=[0],
+        )
+    return buffer
+
+
 def test_gail(args: argparse.Namespace = get_args(), enable_assertions: bool = True) -> None:
     if os.path.exists(args.load_buffer_name) and os.path.isfile(args.load_buffer_name):
         if args.load_buffer_name.endswith(".hdf5"):
@@ -95,60 +182,17 @@ def test_gail(args: argparse.Namespace = get_args(), enable_assertions: bool = T
     torch.manual_seed(args.seed)
     training_envs.seed(args.seed)
     test_envs.seed(args.seed)
-    # model
-    net = Net(state_shape=args.state_shape, hidden_sizes=args.hidden_sizes)
-    actor = ContinuousActorProbabilistic(
-        preprocess_net=net,
+    assert isinstance(env.action_space, gym.spaces.Box)
+    policy, algorithm = _build_gail_setup(
+        state_shape=args.state_shape,
+        action_space=env.action_space,
         action_shape=args.action_shape,
         max_action=args.max_action,
-    ).to(
-        args.device,
-    )
-    critic = ContinuousCritic(
-        preprocess_net=Net(state_shape=args.state_shape, hidden_sizes=args.hidden_sizes),
-    ).to(args.device)
-    actor_critic = ActorCritic(actor, critic)
-    # orthogonal initialization
-    for m in actor_critic.modules():
-        if isinstance(m, torch.nn.Linear):
-            torch.nn.init.orthogonal_(m.weight)
-            torch.nn.init.zeros_(m.bias)
-    optim = AdamOptimizerFactory(lr=args.lr)
-    # discriminator
-    disc_net = ContinuousCritic(
-        preprocess_net=Net(
-            state_shape=args.state_shape,
-            action_shape=args.action_shape,
-            hidden_sizes=args.hidden_sizes,
-            activation=torch.nn.Tanh,
-            concat=True,
-        ),
-    ).to(args.device)
-    for m in disc_net.modules():
-        if isinstance(m, torch.nn.Linear):
-            # orthogonal initialization
-            torch.nn.init.orthogonal_(m.weight, gain=np.sqrt(2))
-            torch.nn.init.zeros_(m.bias)
-    disc_optim = AdamOptimizerFactory(lr=args.disc_lr)
-
-    # replace DiagGuassian with Independent(Normal) which is equivalent
-    # pass *logits to be consistent with policy.forward
-    def dist(loc_scale: tuple[torch.Tensor, torch.Tensor]) -> Distribution:
-        loc, scale = loc_scale
-        return Independent(Normal(loc, scale), 1)
-
-    policy = ProbabilisticActorPolicy(
-        actor=actor,
-        dist_fn=dist,
-        action_space=env.action_space,
-    )
-    algorithm: GAIL = GAIL(
-        policy=policy,
-        critic=critic,
-        optim=optim,
+        hidden_sizes=args.hidden_sizes,
+        lr=args.lr,
+        disc_lr=args.disc_lr,
+        device=args.device,
         expert_buffer=buffer,
-        disc_net=disc_net,
-        disc_optim=disc_optim,
         disc_update_num=args.disc_update_num,
         gamma=args.gamma,
         max_grad_norm=args.max_grad_norm,
@@ -232,98 +276,90 @@ def test_gail_determinism() -> None:
     AlgorithmDeterminismTest("offline_gail", main_fn, get_args(), is_offline=True).run()
 
 
-def test_gail_update_with_small_batch_and_invalid_disc_update_num() -> None:
+def _make_small_expert_buffer(expert_rows: int = 10) -> ReplayBuffer:
     obs_dim, act_dim = 3, 1
-    action_space = gym.spaces.Box(low=-1.0, high=1.0, shape=(act_dim,))
-    actor = ContinuousActorProbabilistic(
-        preprocess_net=Net(state_shape=obs_dim, hidden_sizes=[8]),
-        action_shape=act_dim,
-        unbounded=True,
-    )
-    critic = ContinuousCritic(preprocess_net=Net(state_shape=obs_dim, hidden_sizes=[8]))
-    disc_net = ContinuousCritic(
-        preprocess_net=Net(
-            state_shape=obs_dim,
-            action_shape=act_dim,
-            hidden_sizes=[8],
-            concat=True,
-        ),
-    )
-
-    def dist(loc_scale: tuple[torch.Tensor, torch.Tensor]) -> Distribution:
-        loc, scale = loc_scale
-        return Independent(Normal(loc, scale), 1)
-
-    policy = ProbabilisticActorPolicy(actor=actor, dist_fn=dist, action_space=action_space)
-    expert_buffer = ReplayBuffer(10)
-    expert_buffer.add(
-        Batch(
-            obs=np.zeros((1, obs_dim), dtype=np.float32),
-            act=np.zeros((1, act_dim), dtype=np.float32),
-            rew=np.array([1.0], dtype=np.float32),
-            terminated=np.array([True]),
-            truncated=np.array([False]),
-            obs_next=np.ones((1, obs_dim), dtype=np.float32),
-        ),
-        buffer_ids=[0],
-    )
-
-    for invalid in (0, -2):
-        with pytest.raises(ValueError, match="disc_update_num"):
-            GAIL(
-                policy=policy,
-                critic=critic,
-                optim=AdamOptimizerFactory(lr=1e-3),
-                expert_buffer=expert_buffer,
-                disc_net=disc_net,
-                disc_optim=AdamOptimizerFactory(lr=1e-3),
-                disc_update_num=invalid,
-            )
-
-    gail = GAIL(
-        policy=policy,
-        critic=critic,
-        optim=AdamOptimizerFactory(lr=1e-3),
-        expert_buffer=expert_buffer,
-        disc_net=disc_net,
-        disc_optim=AdamOptimizerFactory(lr=1e-3),
-        disc_update_num=4,
-    )
-    rollout_buffer = ReplayBuffer(10)
-    for step in range(3):
-        rollout_buffer.add(
+    expert_buffer = ReplayBuffer(expert_rows)
+    for row in range(expert_rows):
+        expert_buffer.add(
             Batch(
-                obs=np.full((1, obs_dim), float(step), dtype=np.float32),
+                obs=np.full((1, obs_dim), float(row), dtype=np.float32),
                 act=np.zeros((1, act_dim), dtype=np.float32),
                 rew=np.array([1.0], dtype=np.float32),
-                terminated=np.array([step == 2]),
+                terminated=np.array([True]),
                 truncated=np.array([False]),
-                obs_next=np.full((1, obs_dim), float(step + 1), dtype=np.float32),
+                obs_next=np.full((1, obs_dim), float(row + 1), dtype=np.float32),
             ),
             buffer_ids=[0],
         )
+    return expert_buffer
 
-    with policy.within_training_step():
+
+@pytest.mark.parametrize("disc_update_num", [0, -2])
+def test_gail_invalid_disc_update_num(disc_update_num: int) -> None:
+    with pytest.raises(ValueError, match="disc_update_num"):
+        _build_gail_setup(
+            state_shape=3,
+            action_space=gym.spaces.Box(low=-2.0, high=2.0, shape=(1,)),
+            action_shape=1,
+            max_action=2.0,
+            hidden_sizes=[8],
+            lr=1e-3,
+            disc_lr=1e-3,
+            device="cpu",
+            expert_buffer=_make_small_expert_buffer(),
+            disc_update_num=disc_update_num,
+        )
+
+
+@pytest.mark.parametrize(
+    ("rollout_steps", "expected_disc_steps", "expected_expert_rows"),
+    [
+        (3, 3, 3),
+        (1, 1, 1),
+        (8, 4, 8),
+    ],
+)
+def test_gail_update_with_small_batch(
+    monkeypatch: pytest.MonkeyPatch,
+    rollout_steps: int,
+    expected_disc_steps: int,
+    expected_expert_rows: int,
+) -> None:
+    torch.manual_seed(0)
+    _, gail = _build_gail_setup(
+        state_shape=3,
+        action_space=gym.spaces.Box(low=-2.0, high=2.0, shape=(1,)),
+        action_shape=1,
+        max_action=2.0,
+        hidden_sizes=[8],
+        lr=1e-3,
+        disc_lr=1e-3,
+        device="cpu",
+        expert_buffer=_make_small_expert_buffer(expert_rows=10),
+        disc_update_num=4,
+    )
+
+    sampled_expert_rows = 0
+    orig_sample = gail.expert_buffer.sample
+
+    def _counting_sample(batch_size: int | None = None) -> tuple[object, np.ndarray]:
+        nonlocal sampled_expert_rows
+        batch, indices = orig_sample(batch_size)
+        sampled_expert_rows += len(batch)
+        return batch, indices
+
+    monkeypatch.setattr(gail.expert_buffer, "sample", _counting_sample)
+
+    rollout_buffer = _make_rollout_buffer(rollout_steps, obs_dim=3, act_dim=1)
+    with gail.policy.within_training_step():
         stats = gail.update(rollout_buffer, batch_size=None, repeat=1)
+
     assert isinstance(stats, GailTrainingStats)
     assert np.isfinite(stats.disc_loss.mean)
     assert np.isfinite(stats.loss.mean)
 
-    # Single-step rollout buffer (len(batch) == 1 < disc_update_num) also updates cleanly.
-    single_step_buffer = ReplayBuffer(10)
-    single_step_buffer.add(
-        Batch(
-            obs=np.zeros((1, obs_dim), dtype=np.float32),
-            act=np.zeros((1, act_dim), dtype=np.float32),
-            rew=np.array([1.0], dtype=np.float32),
-            terminated=np.array([True]),
-            truncated=np.array([False]),
-            obs_next=np.ones((1, obs_dim), dtype=np.float32),
-        ),
-        buffer_ids=[0],
-    )
-    with policy.within_training_step():
-        single_stats = gail.update(single_step_buffer, batch_size=None, repeat=1)
-    assert isinstance(single_stats, GailTrainingStats)
-    assert np.isfinite(single_stats.disc_loss.mean)
-    assert np.isfinite(single_stats.loss.mean)
+    disc_state = gail.disc_optim.state_dict()["state"]
+    assert disc_state
+    for param_state in disc_state.values():
+        assert int(param_state["step"].item()) == expected_disc_steps
+    assert sampled_expert_rows == expected_expert_rows
