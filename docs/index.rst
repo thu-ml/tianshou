@@ -18,6 +18,7 @@ Welcome to Tianshou!
 * :class:`~tianshou.algorithm.modelfree.a2c.A2C` `Advantage Actor-Critic <https://openai.com/blog/baselines-acktr-a2c/>`_
 * :class:`~tianshou.algorithm.modelfree.trpo.TRPO` `Trust Region Policy Optimization <https://arxiv.org/pdf/1502.05477.pdf>`_
 * :class:`~tianshou.algorithm.modelfree.ppo.PPO` `Proximal Policy Optimization <https://arxiv.org/pdf/1707.06347.pdf>`_
+* :class:`~tianshou.algorithm.modelfree.grpo.GRPO` `Group Relative Policy Optimization <https://arxiv.org/pdf/2402.03300.pdf>`_
 * :class:`~tianshou.algorithm.modelfree.ddpg.DDPG` `Deep Deterministic Policy Gradient <https://arxiv.org/pdf/1509.02971.pdf>`_
 * :class:`~tianshou.algorithm.modelfree.td3.TD3` `Twin Delayed DDPG <https://arxiv.org/pdf/1802.09477.pdf>`_
 * :class:`~tianshou.algorithm.modelfree.sac.SAC` `Soft Actor-Critic <https://arxiv.org/pdf/1812.05905.pdf>`_

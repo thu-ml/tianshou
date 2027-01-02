@@ -42,6 +42,16 @@ class BatchWithReturnsProtocol(RolloutBatchProtocol, Protocol):
     returns: torch.Tensor
 
 
+class GRPOBatchProtocol(BatchWithReturnsProtocol, Protocol):
+    """Group-relative advantages and policy statistics for GRPO updates."""
+
+    adv: torch.Tensor
+    logp_old: torch.Tensor
+    loss_weight: torch.Tensor
+    logp_ref: torch.Tensor
+    """Log probabilities under the frozen reference, present when KL regularization is enabled."""
+
+
 class PrioBatchProtocol(RolloutBatchProtocol, Protocol):
     """Contains weights that can be used for prioritized replay."""
 
