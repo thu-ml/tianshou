@@ -148,7 +148,7 @@ class REDQ(ActorCriticOffPolicyAlgorithm[REDQPolicy, DistLogProbBatchProtocol]):
         alpha: float | Alpha = 0.2,
         n_step_return_horizon: int = 1,
         actor_delay: int = 20,
-        deterministic_eval: bool = True,
+        deterministic_eval: bool | None = None,
         target_mode: Literal["mean", "min"] = "min",
     ) -> None:
         """
@@ -213,6 +213,8 @@ class REDQ(ActorCriticOffPolicyAlgorithm[REDQPolicy, DistLogProbBatchProtocol]):
             Larger values stabilize training by allowing critics to become more accurate before policy updates.
             Smaller values allow the policy to adapt more quickly but may lead to less stable learning.
             The REDQ paper recommends a value of 20 for most tasks.
+        :param deterministic_eval: if given, overrides the policy's ``deterministic_eval`` flag;
+            if None, the policy's own setting is kept.
         :param target_mode: the method used to aggregate Q-values from the subset of critic networks.
             Can be either "min" or "mean".
             If "min", uses the minimum Q-value across the selected subset of critics for each state-action pair.
@@ -244,7 +246,8 @@ class REDQ(ActorCriticOffPolicyAlgorithm[REDQPolicy, DistLogProbBatchProtocol]):
         self.target_mode = target_mode
         self.critic_gradient_step = 0
         self.actor_delay = actor_delay
-        self.deterministic_eval = deterministic_eval
+        if deterministic_eval is not None:
+            self.policy.deterministic_eval = deterministic_eval
         self.__eps = np.finfo(np.float32).eps.item()
 
         self._last_actor_loss = 0.0  # only for logging purposes

@@ -228,7 +228,7 @@ class SAC(
         gamma: float = 0.99,
         alpha: float | Alpha = 0.2,
         n_step_return_horizon: int = 1,
-        deterministic_eval: bool = True,
+        deterministic_eval: bool | None = None,
     ) -> None:
         """
         :param policy: the policy
@@ -272,6 +272,8 @@ class SAC(
             the averaging effect). A value of 1 corresponds to standard TD learning with immediate
             bootstrapping, while very large values approach Monte Carlo-like estimation that uses
             complete episode returns.
+        :param deterministic_eval: if given, overrides the policy's ``deterministic_eval`` flag;
+            if None, the policy's own setting is kept.
         """
         super().__init__(
             policy=policy,
@@ -284,7 +286,8 @@ class SAC(
             gamma=gamma,
             n_step_return_horizon=n_step_return_horizon,
         )
-        self.deterministic_eval = deterministic_eval
+        if deterministic_eval is not None:
+            self.policy.deterministic_eval = deterministic_eval
         self.alpha = Alpha.from_float_or_instance(alpha)
         self._check_field_validity()
 
