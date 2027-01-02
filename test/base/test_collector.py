@@ -1176,6 +1176,55 @@ class WaitNumDummyEnvWorker(DummyEnvWorker):
         return workers[:wait_num]
 
 
+def test_collector_empty_reset_info() -> None:
+    env = DummyVectorEnv([partial(MoveToRightEnv, size=1) for _ in range(2)])
+    with (
+        closing(Collector[CollectStats](MaxActionPolicy(), env)) as collector,
+        patch.object(env, "reset", return_value=(np.zeros((2, 1)), {})),
+    ):
+        _, info = collector.reset()
+    assert info.tolist() == [{}, {}]
+    assert info[0] is not info[1]
+
+
+@pytest.mark.parametrize("collector_class", [Collector, AsyncCollector])
+@pytest.mark.parametrize("dict_step_info", [False, True], ids=["array_step", "dict_step"])
+def test_collector_partial_reset_with_dict_info(
+    collector_class: type[Collector], dict_step_info: bool
+) -> None:
+    """Each worker gets its own reset info, while replay keeps the info from step."""
+
+    class DictInfoEnv(BaseVectorEnv):
+        def reset(
+            self, env_id: int | list[int] | np.ndarray | None = None, **kwargs: Any
+        ) -> tuple[np.ndarray, Any]:
+            obs, _ = super().reset(env_id, **kwargs)
+            ids = np.asarray(self._wrap_id(env_id))
+            return obs, {"env_id": ids, "key": 10 + ids}
+
+        def step(self, *args: Any, **kwargs: Any) -> tuple:
+            *transition, info = super().step(*args, **kwargs)
+            return *transition, Batch(info).to_dict() if dict_step_info else info
+
+    # Workers 0 and 2 reset after one step. Worker 1 continues and worker 3, if
+    # present, is still waiting when the policy is called for the second time.
+    sizes = [1, 2, 1, 2] if collector_class is AsyncCollector else [1, 2, 1]
+    env = DictInfoEnv(
+        [partial(MoveToRightEnv, size=n) for n in sizes], WaitNumDummyEnvWorker, wait_num=3
+    )
+    policy = MaxActionPolicy(need_state=False)
+    buffer = VectorReplayBuffer(40, len(env))
+    with (
+        closing(collector_class(policy, env, buffer)) as collector,
+        patch.object(policy, "forward", wraps=policy.forward) as forward,
+    ):
+        collector.collect(n_episode=5, reset_before_collect=True)
+    info = forward.call_args_list[1].args[0].info
+    np.testing.assert_array_equal(info.env_id, [0, 1, 2])
+    np.testing.assert_array_equal(info.key, [10, 1, 12])
+    np.testing.assert_array_equal(cast(Batch, buffer[:].info).key, 1)
+
+
 @pytest.mark.parametrize("collector_class", [Collector, AsyncCollector])
 @pytest.mark.parametrize("wrap_in_batch", [False, True], ids=["plain", "in_batch"])
 @pytest.mark.parametrize(

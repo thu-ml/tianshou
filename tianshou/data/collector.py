@@ -302,10 +302,13 @@ def _detached_copy(
     return hidden_state
 
 
-def _dict_of_arr_to_arr_of_dicts(
-    dict_of_arr: dict[str, np.ndarray | dict],
-) -> np.ndarray:
-    return np.array(Batch(dict_of_arr).to_list_of_dicts())
+def _as_info_array(info: np.ndarray | dict[str, np.ndarray | dict], num_envs: int) -> np.ndarray:
+    """Return one info dict per worker, including for EnvPool's dict of arrays."""
+    if not isinstance(info, dict):
+        return info
+    if not info:
+        return np.array([{} for _ in range(num_envs)], dtype=object)
+    return np.array(Batch(info).to_list_of_dicts())
 
 
 def _HACKY_create_info_batch(info_array: np.ndarray) -> Batch:
@@ -477,13 +480,7 @@ class BaseCollector(Generic[TCollectStats], ABC):
         """Reset the environments and the initial obs, info, and hidden state of the collector."""
         gym_reset_kwargs = gym_reset_kwargs or {}
         obs_NO, info_N = self.env.reset(**gym_reset_kwargs)
-        # TODO: hack, wrap envpool envs such that they don't return a dict
-        if isinstance(info_N, dict):  # type: ignore[unreachable]
-            # this can happen if the env is an envpool env. Then the thing returned by reset is a dict
-            # with array entries instead of an array of dicts
-            # We use Batch to turn it into an array of dicts
-            info_N = _dict_of_arr_to_arr_of_dicts(info_N)  # type: ignore[unreachable]
-        return obs_NO, info_N
+        return obs_NO, _as_info_array(info_N, self.env_num)
 
     @abstractmethod
     def _collect(
@@ -930,9 +927,7 @@ class Collector(BaseCollector[TCollectStats], Generic[TCollectStats]):
                 # The initial observations are stale until the final reset. A hook
                 # may interrupt collection before any worker has retired.
                 self._pre_collect_obs_RO = None
-            if isinstance(info_R, dict):  # type: ignore[unreachable]
-                # This can happen if the env is an envpool env. Then the info returned by step is a dict
-                info_R = _dict_of_arr_to_arr_of_dicts(info_R)  # type: ignore[unreachable]
+            info_R = _as_info_array(info_R, len(rew_R))
             done_R = np.logical_or(terminated_R, truncated_R)
 
             current_step_batch_R = cast(
@@ -1025,7 +1020,7 @@ class Collector(BaseCollector[TCollectStats], Generic[TCollectStats]):
                     # stores variable-shaped observations in individual object slots.
                     for i, obs in zip(reset_local_idx, obs_reset, strict=True):
                         last_obs_RO[i] = obs
-                    last_info_R[reset_local_idx] = info_reset
+                    last_info_R[reset_local_idx] = _as_info_array(info_reset, len(reset_local_idx))
 
                 # Set the hidden state to zero or None for the envs that reached done
                 # TODO: does it have to be so complicated? We should have a single clear type for hidden_state instead of
@@ -1332,11 +1327,8 @@ class AsyncCollector(Collector[CollectStats]):
             # Not all environments of the AsyncCollector might have performed a step in this iteration.
             # Change batch_of_envs_with_step_in_this_iteration here to reflect that ready_env_ids_R has changed.
             # This means especially that R is potentially changing every iteration
-            try:
-                ready_env_ids_R = cast(np.ndarray, info_R["env_id"])
-            # TODO: don't use bare Exception!
-            except Exception:
-                ready_env_ids_R = np.array([i["env_id"] for i in info_R])
+            info_R = _as_info_array(info_R, len(rew_R))
+            ready_env_ids_R = np.array([i["env_id"] for i in info_R])
 
             # A policy without hidden state usually has no "policy" entry, and an empty Batch
             # cannot be indexed.
@@ -1395,7 +1387,7 @@ class AsyncCollector(Collector[CollectStats]):
                     **gym_reset_kwargs,
                 )
                 last_obs_RO[env_ind_local_D] = obs_reset_DO
-                last_info_R[env_ind_local_D] = info_reset_D
+                last_info_R[env_ind_local_D] = _as_info_array(info_reset_D, len(env_ind_local_D))
 
                 self._reset_hidden_state_based_on_type(
                     env_ind_global_D,
