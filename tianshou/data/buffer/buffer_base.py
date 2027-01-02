@@ -291,9 +291,8 @@ class ReplayBuffer:
         batch = cast(RolloutBatchProtocol, batch)
         buf.set_batch(batch)
         buf._size = size
-        buf._insertion_idx = size % buf.maxsize
-        buf._ep_start_idx = size % buf.maxsize
-        buf.last_index = np.array([size - 1])
+        # the last transition of the data is the most recently added one
+        buf.last_index[0] = size - 1
         return buf
 
     def reset(self, keep_statistics: bool = False) -> None:
@@ -323,8 +322,8 @@ class ReplayBuffer:
 
         The index won't be modified if it is the beginning of an episode.
         """
-        index = (index - 1) % self._size
-        end_flag = self.done[index] | (index == self.last_index[0])
+        index = np.subtract(index, 1, dtype=np.intp) % self._size
+        end_flag = np.logical_or(self.done[index], index == self.last_index[0])
         return (index + end_flag) % self._size
 
     def next(self, index: int | np.ndarray) -> np.ndarray:
@@ -332,7 +331,7 @@ class ReplayBuffer:
 
         The index won't be modified if it is the end of an episode.
         """
-        end_flag = self.done[index] | (index == self.last_index[0])
+        end_flag = np.logical_or(self.done[index], index == self.last_index[0])
         return (index + (1 - end_flag)) % self._size
 
     def update(self, buffer: "ReplayBuffer") -> np.ndarray:

@@ -1,6 +1,7 @@
 import os
 import pickle
 import tempfile
+from pathlib import Path
 from typing import Any, cast
 
 import h5py
@@ -10,6 +11,7 @@ import pytest
 import torch
 
 from test.base.env import MoveToRightEnv, MyGoalEnv
+from tianshou.algorithm import Algorithm
 from tianshou.data import (
     Batch,
     CachedReplayBuffer,
@@ -1685,24 +1687,43 @@ def test_multibuf_hdf5() -> None:
         os.remove(path)
 
 
-def test_from_data() -> None:
+@pytest.mark.parametrize("flag_dtype", [bool, np.uint8, np.float32])
+@pytest.mark.parametrize("last_terminal", [False, True])
+@pytest.mark.parametrize("mid_terminal", [False, True])
+def test_from_data(
+    flag_dtype: type,
+    mid_terminal: bool,
+    last_terminal: bool,
+    tmp_path: Path,
+) -> None:
     obs_data: npt.NDArray[np.uint8] = np.ndarray((10, 3, 3), dtype="uint8")
     for i in range(10):
         obs_data[i] = i * np.ones((3, 3), dtype="uint8")
     obs_next_data = np.zeros_like(obs_data)
     obs_next_data[:-1] = obs_data[1:]
-    f, path = tempfile.mkstemp(suffix=".hdf5")
-    os.close(f)
-    with h5py.File(path, "w") as f:
+    terminated_data: npt.NDArray[Any] = np.zeros(10, dtype=flag_dtype)
+    truncated_data: npt.NDArray[Any] = np.zeros(10, dtype=flag_dtype)
+    done_data: npt.NDArray[Any] = np.zeros(10, dtype=flag_dtype)
+    if mid_terminal:
+        terminated_data[1] = 1
+        done_data[1] = 1
+    if last_terminal:
+        terminated_data[9] = 1
+        done_data[9] = 1
+
+    with h5py.File(tmp_path / "buffer.hdf5", "w") as f:
         obs = f.create_dataset("obs", data=obs_data)
         act = f.create_dataset("act", data=np.arange(10, dtype="int32"))
         rew = f.create_dataset("rew", data=np.arange(10, dtype="float32"))
-        terminated = f.create_dataset("terminated", data=np.zeros(10, dtype="bool"))
-        truncated = f.create_dataset("truncated", data=np.zeros(10, dtype="bool"))
-        done = f.create_dataset("done", data=np.zeros(10, dtype="bool"))
+        terminated = f.create_dataset("terminated", data=terminated_data)
+        truncated = f.create_dataset("truncated", data=truncated_data)
+        done = f.create_dataset("done", data=done_data)
         obs_next = f.create_dataset("obs_next", data=obs_next_data)
         buf = ReplayBuffer.from_data(obs, act, rew, terminated, truncated, done, obs_next)
+
     assert len(buf) == 10
+    assert buf.done.dtype == np.dtype(flag_dtype)
+    assert buf.last_index[0] == 9
     batch = buf[3]
     cur_obs = batch.obs
     assert isinstance(cur_obs, np.ndarray)
@@ -1713,67 +1734,100 @@ def test_from_data() -> None:
     next_obs = batch.obs_next
     assert isinstance(next_obs, np.ndarray)
     assert np.array_equal(next_obs, 4 * np.ones((3, 3), dtype="uint8"))
-    os.remove(path)
+
+    assert buf.next(0) == 1
+    assert buf.next(8) == 9
+    assert buf.next(9) == 9
+    assert buf.prev(0) == 0
+    assert buf.prev(1) == 0
+    assert buf.prev(9) == 8
+    if mid_terminal:
+        assert buf.next(1) == 1
+        assert buf.next(2) == 3
+        assert buf.prev(2) == 2
+        assert buf.prev(3) == 2
+        expected_next = [1, 1, 3, 4, 5, 6, 7, 8, 9, 9]
+        expected_prev = [0, 0, 2, 2, 3, 4, 5, 6, 7, 8]
+    else:
+        expected_next = [1, 2, 3, 4, 5, 6, 7, 8, 9, 9]
+        expected_prev = [0, 0, 1, 2, 3, 4, 5, 6, 7, 8]
+    np.testing.assert_array_equal(buf.next(np.arange(10)), expected_next)
+    np.testing.assert_array_equal(buf.prev(np.arange(10)), expected_prev)
+    np.testing.assert_array_equal(buf.prev(np.arange(10, dtype=np.uint8)), expected_prev)
+    np.testing.assert_array_equal(
+        buf.unfinished_index(),
+        np.array([], dtype=int) if last_terminal else np.array([9]),
+    )
+
+    buf.stack_num = 2
+    buf._sample_avail = True
+    for idx, expected_rows in [(0, [0, 0]), (1, [0, 1])]:
+        stacked_obs = buf[idx].obs
+        assert isinstance(stacked_obs, np.ndarray)
+        assert np.array_equal(stacked_obs, obs_data[expected_rows])
+    np.testing.assert_array_equal(
+        buf.sample_indices(0),
+        np.array([1, 3, 4, 5, 6, 7, 8, 9]) if mid_terminal else np.arange(1, 10),
+    )
+
+    buf.stack_num = 3
+    stack_checks = [
+        (0, [0, 0, 0]),
+        (1, [0, 0, 1]),
+        (9, [7, 8, 9]),
+    ]
+    if mid_terminal:
+        stack_checks.extend([(2, [2, 2, 2]), (3, [2, 2, 3])])
+        expected_avail = np.array([4, 5, 6, 7, 8, 9])
+    else:
+        stack_checks.extend([(2, [0, 1, 2]), (3, [1, 2, 3])])
+        expected_avail = np.arange(2, 10)
+    for idx, expected_rows in stack_checks:
+        stacked_obs = buf[idx].obs
+        assert isinstance(stacked_obs, np.ndarray)
+        assert np.array_equal(stacked_obs, obs_data[expected_rows])
+    np.testing.assert_array_equal(buf.sample_indices(0), expected_avail)
+
+    indices = np.arange(10)
+    returns = Algorithm.compute_nstep_return(
+        batch=buf[indices],
+        buffer=buf,
+        indices=indices,
+        target_q_fn=lambda _buffer, step_indices: torch.zeros(len(step_indices)),
+        gamma=0.5,
+        n_step=2,
+    ).returns
+    expected_returns = np.arange(10, dtype=np.float32) * 1.5 + 0.5
+    expected_returns[9] = 9.0
+    if mid_terminal:
+        expected_returns[1] = 1.0
+    np.testing.assert_allclose(returns.flatten(), expected_returns)
 
 
-def test_from_data_updates_last_index_and_navigation() -> None:
-    obs_data = np.arange(10, dtype=np.float32).reshape(10, 1)
-    obs_next_data = np.arange(1, 11, dtype=np.float32).reshape(10, 1)
-    act_data = np.arange(10, dtype=np.int64)
-    rew_data = np.ones(10, dtype=np.float32)
-    terminated_finished = np.array([False] * 9 + [True], dtype=bool)
-    truncated_zeros = np.zeros(10, dtype=bool)
-    done_finished = np.logical_or(terminated_finished, truncated_zeros)
-
-    f, path = tempfile.mkstemp(suffix=".hdf5")
-    os.close(f)
-    try:
-        with h5py.File(path, "w") as hf:
-            obs = hf.create_dataset("obs", data=obs_data)
-            act = hf.create_dataset("act", data=act_data)
-            rew = hf.create_dataset("rew", data=rew_data)
-            terminated = hf.create_dataset("terminated", data=terminated_finished)
-            truncated = hf.create_dataset("truncated", data=truncated_zeros)
-            done = hf.create_dataset("done", data=done_finished)
-            obs_next = hf.create_dataset("obs_next", data=obs_next_data)
-
-            buf = ReplayBuffer.from_data(obs, act, rew, terminated, truncated, done, obs_next)
-            assert len(buf) == 10
-            assert buf.last_index[0] == 9
-            assert buf.prev(1) == 0
-            assert buf.next(8) == 9
-            assert buf.next(9) == 9
-            assert buf.prev(0) == 0
-
-            buf.stack_num = 2
-            buf._sample_avail = True
-            obs1 = buf[1].obs
-            obs0 = buf[0].obs
-            assert isinstance(obs1, np.ndarray)
-            assert isinstance(obs0, np.ndarray)
-            np.testing.assert_array_equal(obs1, np.array([[0.0], [1.0]], dtype=np.float32))
-            np.testing.assert_array_equal(obs0, np.array([[0.0], [0.0]], dtype=np.float32))
-            # Index 0 wraps onto itself under prev(), so only indices 1..9 have a prior frame.
-            np.testing.assert_array_equal(buf.sample_indices(0), np.arange(1, 10))
-            buf.stack_num = 3
-            obs2 = buf[2].obs
-            assert isinstance(obs2, np.ndarray)
-            np.testing.assert_array_equal(obs2, np.array([[0.0], [1.0], [2.0]], dtype=np.float32))
-            np.testing.assert_array_equal(buf.sample_indices(0), np.arange(2, 10))
-
-            terminated_unfinished = np.zeros(10, dtype=bool)
-            done_unfinished = np.zeros(10, dtype=bool)
-            term_u = hf.create_dataset("terminated_u", data=terminated_unfinished)
-            trunc_u = hf.create_dataset("truncated_u", data=truncated_zeros)
-            done_u = hf.create_dataset("done_u", data=done_unfinished)
-            buf_unfinished = ReplayBuffer.from_data(
-                obs, act, rew, term_u, trunc_u, done_u, obs_next
-            )
-            assert buf_unfinished.prev(0) == 0
-            assert buf_unfinished.next(9) == 9
-            np.testing.assert_array_equal(buf_unfinished.unfinished_index(), np.array([9]))
-    finally:
-        os.remove(path)
+def test_prev_accepts_unsigned_indices() -> None:
+    buf = ReplayBuffer(10)
+    for i in range(10):
+        buf.add(
+            Batch(
+                obs=np.full((3, 3), i, dtype=np.uint8),
+                act=i,
+                rew=float(i),
+                terminated=i in {1, 9},
+                truncated=False,
+                obs_next=np.full((3, 3), i + 1, dtype=np.uint8),
+            ),
+        )
+    indices = np.array([0, 1, 2, 3, 9], dtype=np.uint8)
+    np.testing.assert_array_equal(buf.prev(indices), [0, 0, 2, 2, 8])
+    np.testing.assert_array_equal(buf.next(indices), [1, 1, 3, 4, 9])
+    scalar_zero: Any = np.uint8(0)
+    assert buf.prev(scalar_zero) == 0
+    stacked = buf.get(np.array([1], dtype=np.uint8), "obs", stack_num=3)
+    assert isinstance(stacked, np.ndarray)
+    assert np.array_equal(
+        stacked[0],
+        np.stack([np.full((3, 3), i, dtype=np.uint8) for i in (0, 0, 1)]),
+    )
 
 
 def test_custom_key() -> None:
