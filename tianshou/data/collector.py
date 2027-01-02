@@ -32,6 +32,7 @@ from tianshou.data.types import (
     DistBatchProtocol,
     ObsBatchProtocol,
     RolloutBatchProtocol,
+    TNestedDictValue,
 )
 from tianshou.env import BaseVectorEnv, DummyVectorEnv
 from tianshou.utils.determinism import TraceLogger
@@ -302,10 +303,47 @@ def _detached_copy(
     return hidden_state
 
 
-def _dict_of_arr_to_arr_of_dicts(
-    dict_of_arr: dict[str, np.ndarray | dict],
+def _copy_info_value(value: Any) -> Any:
+    """Keep step records and array views stable when reset reuses the same storage."""
+    if isinstance(value, dict):
+        return {key: _copy_info_value(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_copy_info_value(item) for item in value]
+    if isinstance(value, np.ndarray):
+        result = value.copy()
+        if value.dtype == object:
+            # Assign through the data view so masked cells stay masked.
+            cells = np.asarray(result)
+            for index, item in np.ndenumerate(cells):
+                cells[index] = _copy_info_value(item)
+        return result
+    return value
+
+
+def _as_info_array(
+    info: np.ndarray | dict[str, TNestedDictValue], num_envs: int, *, partial_reset: bool = False
 ) -> np.ndarray:
-    return np.array(Batch(dict_of_arr).to_list_of_dicts())
+    """Return one info dict per worker, including for EnvPool's dict of arrays."""
+    if not isinstance(info, dict):
+        return info
+
+    # Use EnvPool's returned worker IDs when only part of the batch is ready.
+    env_ids = info.get("env_id")
+    if isinstance(env_ids, np.ndarray):
+        num_envs = len(env_ids)
+
+    # Normalize dtypes across all returned workers before selecting active ones.
+    # Partial resets need their original sparse fields until merged with step rows.
+    columns: TNestedDictValue | Batch = info if partial_reset else Batch(info)
+
+    def row(value: TNestedDictValue | Batch | None, index: int) -> Any:
+        if isinstance(value, Batch):
+            value = vars(value)
+        if isinstance(value, dict):
+            return {key: row(column, index) for key, column in value.items()}
+        return None if value is None else _copy_info_value(value[index])
+
+    return np.array([row(columns, i) for i in range(num_envs)], dtype=object)
 
 
 def _HACKY_create_info_batch(info_array: np.ndarray) -> Batch:
@@ -477,13 +515,10 @@ class BaseCollector(Generic[TCollectStats], ABC):
         """Reset the environments and the initial obs, info, and hidden state of the collector."""
         gym_reset_kwargs = gym_reset_kwargs or {}
         obs_NO, info_N = self.env.reset(**gym_reset_kwargs)
-        # TODO: hack, wrap envpool envs such that they don't return a dict
-        if isinstance(info_N, dict):  # type: ignore[unreachable]
-            # this can happen if the env is an envpool env. Then the thing returned by reset is a dict
-            # with array entries instead of an array of dicts
-            # We use Batch to turn it into an array of dicts
-            info_N = _dict_of_arr_to_arr_of_dicts(info_N)  # type: ignore[unreachable]
-        return obs_NO, info_N
+        # For dictionary observations len(obs_NO) counts observation keys.
+        env_id = gym_reset_kwargs.get("env_id")
+        num_requested = self.env_num if env_id is None else len(np.atleast_1d(env_id))
+        return obs_NO, _as_info_array(info_N, num_requested)
 
     @abstractmethod
     def _collect(
@@ -930,9 +965,7 @@ class Collector(BaseCollector[TCollectStats], Generic[TCollectStats]):
                 # The initial observations are stale until the final reset. A hook
                 # may interrupt collection before any worker has retired.
                 self._pre_collect_obs_RO = None
-            if isinstance(info_R, dict):  # type: ignore[unreachable]
-                # This can happen if the env is an envpool env. Then the info returned by step is a dict
-                info_R = _dict_of_arr_to_arr_of_dicts(info_R)  # type: ignore[unreachable]
+            info_R = _as_info_array(info_R, len(rew_R))
             done_R = np.logical_or(terminated_R, truncated_R)
 
             current_step_batch_R = cast(
@@ -1025,7 +1058,9 @@ class Collector(BaseCollector[TCollectStats], Generic[TCollectStats]):
                     # stores variable-shaped observations in individual object slots.
                     for i, obs in zip(reset_local_idx, obs_reset, strict=True):
                         last_obs_RO[i] = obs
-                    last_info_R[reset_local_idx] = info_reset
+                    last_info_R[reset_local_idx] = _as_info_array(
+                        info_reset, len(reset_local_idx), partial_reset=True
+                    )
 
                 # Set the hidden state to zero or None for the envs that reached done
                 # TODO: does it have to be so complicated? We should have a single clear type for hidden_state instead of
@@ -1332,11 +1367,8 @@ class AsyncCollector(Collector[CollectStats]):
             # Not all environments of the AsyncCollector might have performed a step in this iteration.
             # Change batch_of_envs_with_step_in_this_iteration here to reflect that ready_env_ids_R has changed.
             # This means especially that R is potentially changing every iteration
-            try:
-                ready_env_ids_R = cast(np.ndarray, info_R["env_id"])
-            # TODO: don't use bare Exception!
-            except Exception:
-                ready_env_ids_R = np.array([i["env_id"] for i in info_R])
+            info_R = _as_info_array(info_R, len(rew_R))
+            ready_env_ids_R = np.array([i["env_id"] for i in info_R])
 
             # A policy without hidden state usually has no "policy" entry, and an empty Batch
             # cannot be indexed.
@@ -1395,7 +1427,9 @@ class AsyncCollector(Collector[CollectStats]):
                     **gym_reset_kwargs,
                 )
                 last_obs_RO[env_ind_local_D] = obs_reset_DO
-                last_info_R[env_ind_local_D] = info_reset_D
+                last_info_R[env_ind_local_D] = _as_info_array(
+                    info_reset_D, len(env_ind_local_D), partial_reset=True
+                )
 
                 self._reset_hidden_state_based_on_type(
                     env_ind_global_D,
@@ -1408,9 +1442,7 @@ class AsyncCollector(Collector[CollectStats]):
 
             # update based on the current transition in all envs
             self._current_obs_in_all_envs_EO[ready_env_ids_R] = last_obs_RO
-            # this is a list, so loop over
-            for idx, ready_env_id in enumerate(ready_env_ids_R):
-                self._current_info_in_all_envs_E[ready_env_id] = last_info_R[idx]
+            self._current_info_in_all_envs_E[ready_env_ids_R] = last_info_R
 
             if (n_step and step_count >= n_step) or (
                 n_episode and num_collected_episodes >= n_episode

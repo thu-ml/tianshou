@@ -1176,6 +1176,142 @@ class WaitNumDummyEnvWorker(DummyEnvWorker):
         return workers[:wait_num]
 
 
+@pytest.mark.parametrize(
+    ("obs", "columns", "expected"),
+    [
+        (np.zeros((2, 1)), {}, [{}, {}]),
+        (
+            np.zeros((2, 1)),
+            {"metrics": np.array([{}, {}], dtype=object)},
+            [{"metrics": {}}, {"metrics": {}}],
+        ),
+        (
+            np.zeros((2, 1)),
+            {"players": {"to_dict": np.array([4, 7])}},
+            [{"players": {"to_dict": 4}}, {"players": {"to_dict": 7}}],
+        ),
+        (
+            {"position": np.zeros((2, 1))},
+            {"score": np.array([0, 2]), "optional": None},
+            [{"score": 0, "optional": None}, {"score": 2, "optional": None}],
+        ),
+    ],
+    ids=["empty", "empty_metrics", "nested_method_name", "dict_obs_with_none"],
+)
+def test_collector_reset_info_rows(
+    obs: np.ndarray | dict, columns: dict, expected: list[dict]
+) -> None:
+    """Resetting two of three workers must return exactly two independent info rows."""
+    env = DummyVectorEnv([partial(MoveToRightEnv, size=1) for _ in range(3)])
+    with (
+        closing(Collector[CollectStats](MaxActionPolicy(), env)) as collector,
+        patch.object(env, "reset", return_value=(obs, columns)),
+    ):
+        _, info = collector.reset(gym_reset_kwargs={"env_id": np.array([0, 2], np.int32)})
+    assert info.tolist() == expected
+    assert info[0] is not info[1]
+
+
+def make_dict_info_env(
+    sizes: Sequence[int],
+    columns: Callable[[dict[str, np.ndarray]], dict[str, Any]],
+    *,
+    dict_step_info: bool = True,
+    wait_num: int | None = None,
+) -> BaseVectorEnv:
+    """Let each test choose the info columns for the workers returned by reset or step."""
+
+    class DictInfoEnv(BaseVectorEnv):
+        def reset(
+            self, env_id: int | list[int] | np.ndarray | None = None, **kwargs: Any
+        ) -> tuple[np.ndarray, Any]:
+            obs, _ = super().reset(env_id, **kwargs)
+            ids = np.asarray(self._wrap_id(env_id))
+            return obs, columns({"env_id": ids, "key": 10 + ids})
+
+        def step(self, *args: Any, **kwargs: Any) -> tuple:
+            *transition, info = super().step(*args, **kwargs)
+            return *transition, columns(Batch(info).to_dict()) if dict_step_info else info
+
+    return DictInfoEnv(
+        [partial(MoveToRightEnv, size=n) for n in sizes], WaitNumDummyEnvWorker, wait_num=wait_num
+    )
+
+
+def test_collector_reset_preserves_masked_routes() -> None:
+    routes = np.ma.array([["DOWN", "LEFT"], ["DOWN", "LEFT"]], mask=[[True, False], [False, True]])
+    env = make_dict_info_env([1, 1], lambda info: {"routes": routes[info["env_id"]]})
+    with closing(Collector[CollectStats](MaxActionPolicy(), env)) as collector:
+        _, info = collector.reset()
+    assert [row["routes"].tolist() for row in info] == [[None, "LEFT"], ["DOWN", None]]
+
+
+@pytest.mark.parametrize("metrics_only", [True, False], ids=["metrics_only", "with_env_id"])
+def test_collector_info_dtype_before_worker_selection(metrics_only: bool) -> None:
+    """Each policy call gets the common dtype of all workers in the preceding reset or step."""
+    dtypes = (np.float32, np.float16, np.float64)
+
+    def feature_columns(info: dict[str, np.ndarray]) -> dict[str, np.ndarray]:
+        ids = info["env_id"]
+        # Converting worker 0's feature to float16 would round 2049 down to 2048.
+        records = [{"features": np.array([2049 - i], dtype=dtypes[i])} for i in ids]
+        metrics = np.array(records, dtype=object)
+        return {"metrics": metrics} if metrics_only else {"metrics": metrics, "env_id": ids}
+
+    env = make_dict_info_env([1, 2, 1], feature_columns)
+    policy = MaxActionPolicy(need_state=False)
+    with (
+        closing(Collector[CollectStats](policy, env)) as collector,
+        patch.object(policy, "forward", wraps=policy.forward) as forward,
+    ):
+        collector.collect(n_episode=2, reset_before_collect=True)
+    first, second = (call.args[0].info.metrics.features for call in forward.call_args_list)
+    # Worker 2 resets but never steps. Worker 0 retires after the first step.
+    np.testing.assert_array_equal(first, np.array([[2049], [2048]], dtype=np.float64), strict=True)
+    np.testing.assert_array_equal(second, np.array([[2048]], dtype=np.float32), strict=True)
+
+
+@pytest.mark.parametrize("collector_class", [Collector, AsyncCollector])
+@pytest.mark.parametrize("dict_step_info", [False, True], ids=["array_step", "dict_step"])
+def test_collector_partial_reset_with_dict_info(
+    collector_class: type[Collector], dict_step_info: bool
+) -> None:
+    """Each worker gets its own reset info, while replay keeps the info from step."""
+    # The environment reuses the same output slots for step and reset. Resetting
+    # workers 0 and 2 overwrites the slot that held worker 1's step metrics.
+    sizes = [1, 2, 1, 2] if collector_class is AsyncCollector else [1, 2, 1]
+    scratch = np.array([{} for _ in sizes], dtype=object)
+    dense = np.empty((len(sizes), 1), dtype=int)
+
+    def reused_columns(info: dict[str, np.ndarray]) -> dict[str, Any]:
+        ids = info["env_id"]
+        dense[: len(ids), 0] = ids
+        for i, worker_id in enumerate(ids):
+            scratch[i]["worker"] = worker_id
+        metrics = {"players": scratch[: len(ids), None]}
+        return {**info, "metrics": metrics, "dense": dense[: len(ids)]}
+
+    # Worker 3, if present, is still waiting on the second policy call.
+    env = make_dict_info_env(sizes, reused_columns, dict_step_info=dict_step_info, wait_num=3)
+    policy = MaxActionPolicy(need_state=False)
+    buffer = VectorReplayBuffer(40, len(env))
+    with (
+        closing(collector_class(policy, env, buffer)) as collector,
+        patch.object(policy, "forward", wraps=policy.forward) as forward,
+    ):
+        collector.collect(n_episode=5, reset_before_collect=True)
+    info = forward.call_args_list[1].args[0].info
+    np.testing.assert_array_equal(info.env_id, [0, 1, 2])
+    np.testing.assert_array_equal(info.key, [10, 1, 12])
+    if dict_step_info:
+        np.testing.assert_array_equal(info.metrics.players.worker[:, 0], info.env_id)
+        np.testing.assert_array_equal(info.dense[:, 0], info.env_id)
+    for worker_id, child in enumerate(buffer.buffers):
+        step_info = cast(Batch, child[:].info)
+        np.testing.assert_array_equal(step_info.env_id, worker_id)
+        np.testing.assert_array_equal(step_info.key, 1)
+
+
 @pytest.mark.parametrize("collector_class", [Collector, AsyncCollector])
 @pytest.mark.parametrize("wrap_in_batch", [False, True], ids=["plain", "in_batch"])
 @pytest.mark.parametrize(

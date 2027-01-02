@@ -65,6 +65,9 @@
   uses `n_episode`.
 * `Collector` and `AsyncCollector` now reset the hidden state of exactly the environments whose
   episode ended, and no longer change the hidden state returned by the policy.
+* When a vector environment returns `info` as a dictionary of arrays, `Collector` and
+  `AsyncCollector` now pass each worker's own reset info to the policy. Previously, after a
+  partial reset, each restarted worker received the values for all restarted workers.
 * `Collector` now reports the full episode length even if the replay buffer wraps or is cleared
   between on-policy updates.
 * `Collector` now passes the complete episode to hooks when it exactly fills a replay
