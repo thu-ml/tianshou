@@ -2056,3 +2056,43 @@ def test_add_last_frame_requires_obs_next_only_when_stored() -> None:
     buffer = ReplayBuffer(2, save_only_last_obs=True, ignore_obs_next=True)
     buffer.add(batch, buffer_ids=[0])
     assert buffer[0].obs == 2
+
+
+@pytest.mark.parametrize("capacity", [3, 8])
+@pytest.mark.parametrize("prefix_rew", [None, 1e16])
+@pytest.mark.parametrize(
+    ("terminated_at", "truncated_at"),
+    [(None, None), (0, None), (None, 1), (3, 1)],
+)
+def test_update_matches_add_episode_state(
+    capacity: int,
+    prefix_rew: float | None,
+    terminated_at: int | None,
+    truncated_at: int | None,
+) -> None:
+    def make_row(rew: float, terminated: bool, truncated: bool) -> RolloutBatchProtocol:
+        return cast(
+            RolloutBatchProtocol,
+            Batch(obs=0, act=0, rew=rew, terminated=terminated, truncated=truncated, obs_next=0),
+        )
+
+    rewards = [-1e16, 1.0, 2.0, 4.0]
+    target = ReplayBuffer(capacity)
+    direct = ReplayBuffer(capacity)
+    if prefix_rew is not None:
+        prefix = make_row(prefix_rew, False, False)
+        target.add(prefix)
+        direct.add(prefix)
+
+    source = ReplayBuffer(len(rewards))
+    slots = []
+    for i, reward in enumerate(rewards):
+        row = make_row(reward, i == terminated_at, i == truncated_at)
+        source.add(row)
+        slots.append(direct.add(row)[0][0])
+
+    np.testing.assert_array_equal(target.update(source), slots)
+    assert target[:] == direct[:]
+
+    terminal = make_row(0.0, True, False)
+    np.testing.assert_equal(target.add(terminal), direct.add(terminal))

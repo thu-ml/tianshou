@@ -172,6 +172,10 @@
 
 ## Replay and data collection
 
+* `ReplayBuffer.update` now updates the start index, length and return of the running episode from
+  the copied transitions in copy order. Copied transitions continue the running episode until a
+  `done` transition is encountered; a following episode previously reported the start index from
+  before the copy.
 * `PrioritizedReplayBuffer` now uses its own RNG, including for vector and frame-stack
   sampling. Pass `random_seed` when creating a buffer to choose its sampling sequence.
   Training traces may change. Older vector checkpoints retain the manager's saved RNG,
