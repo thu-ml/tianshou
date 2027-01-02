@@ -2,6 +2,7 @@ from collections.abc import Callable
 from typing import Any, Generic, Literal, Protocol, Self, TypeVar, cast, overload
 
 import numpy as np
+import torch
 from overrides import override
 from sensai.util.helper import mark_used
 from torch.nn import ModuleList
@@ -14,8 +15,8 @@ from tianshou.algorithm.algorithm_base import (
     TrainingStats,
 )
 from tianshou.data import Batch, ReplayBuffer
-from tianshou.data.batch import BatchProtocol, IndexType
-from tianshou.data.types import ActBatchProtocol, ObsBatchProtocol, RolloutBatchProtocol
+from tianshou.data.batch import BatchProtocol, IndexType, TArr
+from tianshou.data.types import ActBatchProtocol, ObsBatchProtocol, RolloutBatchProtocol, TObs
 
 try:
     from tianshou.env.pettingzoo_env import PettingZooEnv
@@ -71,6 +72,29 @@ class MAPRolloutBatchProtocol(RolloutBatchProtocol, Protocol):
     def __getitem__(self, index: str | IndexType) -> Any: ...
 
 
+def _common_dtype(arrays: list[np.ndarray]) -> np.dtype:
+    """The dtype for concatenating the arrays, which keeps integers exact."""
+    dtype = np.result_type(*(a.dtype for a in arrays))
+    if dtype.kind != "f" or any(a.dtype.kind not in "biu" for a in arrays):
+        return dtype
+    # NumPy promotes int64 and uint64 to float64
+    arrays = [np.ma.filled(a, 0) for a in arrays]
+    low, high = min(int(a.min()) for a in arrays), max(int(a.max()) for a in arrays)
+    for int_dtype in (np.dtype(np.int64), np.dtype(np.uint64)):
+        if np.iinfo(int_dtype).min <= low and high <= np.iinfo(int_dtype).max:
+            return int_dtype
+    raise ValueError(f"No integer dtype can hold the actions of all agents, from {low} to {high}")
+
+
+def _fill_value_key(fill_value: Any) -> Any:
+    """Group floating fills by value, treating NaNs as equal and signed zeros as distinct."""
+    value = np.asarray(fill_value)
+    if value.dtype.kind == "f":
+        return None if np.isnan(value) else (value[()], bool(np.signbit(value)))
+    # The `repr` of Python scalars is exact, while NumPy's depends on the print options
+    return repr(value.tolist())
+
+
 class MultiAgentPolicy(Policy):
     def __init__(self, policies: dict[str | int, Policy]):
         p0 = next(iter(policies.values()))
@@ -101,6 +125,58 @@ class MultiAgentPolicy(Policy):
                 continue
             act[agent_index] = policy.add_exploration_noise(act[agent_index], batch[agent_index])
         return act
+
+    @override
+    def _map_collected_actions(self, act: TArr, obs: TObs, *, inverse: bool) -> np.ndarray:
+        """Map each action with the policy of the agent it belongs to.
+
+        If a subclass overrides `map_action` or `map_action_inverse`, or if action scaling or a bound
+        method is set on this policy itself, its own method is used instead.
+
+        Agents that share a replay buffer should return the same dtype from `map_action_inverse`,
+        because the first stored action determines the dtype of the buffer.
+        """
+        method_name = "map_action_inverse" if inverse else "map_action"
+        method = getattr(self, method_name)
+        is_overridden = getattr(method, "__func__", None) is not getattr(Policy, method_name)
+        if is_overridden or self.action_scaling or self.action_bound_method is not None:
+            return method(act)
+        if not isinstance(obs, Batch):
+            raise TypeError(
+                f"here only observations of type Batch are permitted, but got {type(obs)}",
+            )
+        act = self._action_to_numpy(act)
+        indices, mapped = [], []
+        for agent_id, policy in self.policies.items():
+            agent_index = np.nonzero(obs.agent_id == agent_id)[0]
+            if len(agent_index) == 0:
+                continue
+            agent_obs = obs if len(agent_index) == len(act) else obs[agent_index]
+            if not hasattr(agent_obs, "mask") and hasattr(agent_obs, "obs"):  # as in `forward`
+                agent_obs = agent_obs.obs
+            agent_act = policy._map_collected_actions(act[agent_index], agent_obs, inverse=inverse)
+            indices.append(agent_index)
+            # Copy, because a policy shared by several agents may reuse its output array
+            mapped.append(np.array(agent_act, subok=isinstance(agent_act, np.ma.MaskedArray)))
+        if sum(map(len, indices)) != len(act):
+            raise ValueError(f"No policy for some of the agents {np.unique(obs.agent_id)}")
+        masked = [a for a in mapped if isinstance(a, np.ma.MaskedArray)]
+        mask_settings = {(_fill_value_key(a.fill_value), a.hardmask) for a in masked}
+        if not inverse and (len({a.dtype for a in mapped}) > 1 or len(mask_settings) > 1):
+            # A common dtype may not fit the action space of every agent, so keep the rows as they are
+            mapped = [np.fromiter(agent_act, object) for agent_act in mapped]
+        result = np.concatenate(mapped, dtype=_common_dtype(mapped), casting="unsafe")
+        # Write the original rows, because concatenating drops the mask of a masked array
+        for agent_index, agent_act in zip(indices, mapped, strict=True):
+            result[agent_index] = agent_act
+        if not inverse and isinstance(result, np.ma.MaskedArray):
+            fill_value = masked[0].fill_value
+            # Setting the default again would cast it, which overflows for float16
+            if not np.array_equal(fill_value, np.ma.default_fill_value(result)):
+                result.fill_value = fill_value
+            if masked[0].hardmask:
+                result.harden_mask()
+        return result
 
     def forward(  # type: ignore
         self,
@@ -133,7 +209,7 @@ class MultiAgentPolicy(Policy):
                     "agent_n": xxx}
             }
         """
-        results: list[tuple[bool, np.ndarray, Batch, np.ndarray | Batch, Batch]] = []
+        results: list[tuple[bool, np.ndarray, Batch, np.ndarray | torch.Tensor | Batch, Batch]] = []
         for agent_id, policy in self.policies.items():
             # This part of code is difficult to understand.
             # Let's follow an example with two agents
@@ -168,15 +244,18 @@ class MultiAgentPolicy(Policy):
             [{"act": act} for (has_data, agent_index, out, act, each_state) in results if has_data],
         )
         state_dict, out_dict = {}, {}
-        for (agent_id, _), (has_data, agent_index, out, act, state) in zip(
-            self.policies.items(),
-            results,
-            strict=True,
-        ):
-            if has_data:
-                holder.act[agent_index] = act
+        for agent_id, (active, rows, out, act, state) in zip(self.policies, results, strict=True):
             state_dict[agent_id] = state
             out_dict[agent_id] = out
+            if not active:
+                continue
+            actions = holder.act
+            if torch.is_tensor(actions) and torch.is_tensor(act) and actions.dtype != act.dtype:
+                # An integer action can lose precision in a float or complex tensor.
+                if actions.real.is_floating_point() and not act.real.is_floating_point():
+                    raise ValueError("Cannot combine integer and floating-point agent actions")
+                act = act.to(actions)
+            actions[rows] = act
         holder["out"] = out_dict
         holder["state"] = state_dict
         return holder
