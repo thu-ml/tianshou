@@ -369,7 +369,7 @@ class Trainer(Generic[TAlgorithm, TTrainerParams], ABC):
 
         self._logger = params.logger or LazyLogger()
 
-        self._start_time = time.time()
+        self._reset_timing()
         self._stat: defaultdict[str, MovAvg] = defaultdict(MovAvg)
         self._start_epoch = 0
 
@@ -395,8 +395,6 @@ class Trainer(Generic[TAlgorithm, TTrainerParams], ABC):
         environment steps collected, and for offline training, it is the total number of environment
         steps that have been sampled from the replay buffer to perform gradient updates.
         """
-
-        self._policy_update_time = 0.0
 
         self._compute_score_fn: Callable[[CollectStats], float] = (
             params.compute_score_fn or self._compute_score_fn_default
@@ -429,6 +427,14 @@ class Trainer(Generic[TAlgorithm, TTrainerParams], ABC):
         if self.params.test_collector is not None:
             self.params.test_collector.reset(reset_buffer=reset_buffer)
 
+    def _reset_timing(self) -> None:
+        """Starts the timing of a run, which is independent of the statistics in the collectors."""
+        self._start_time = time.monotonic()
+        self._test_time = 0.0
+        self._train_collect_time = 0.0
+        self._train_collect_steps = 0
+        self._policy_update_time = 0.0
+
     def reset(self, reset_collectors: bool = True, reset_collector_buffers: bool = False) -> None:
         """Initializes the training process.
 
@@ -453,7 +459,7 @@ class Trainer(Generic[TAlgorithm, TTrainerParams], ABC):
 
         self._epoch = self._start_epoch
 
-        self._start_time = time.time()
+        self._reset_timing()
 
         if reset_collectors:
             self._reset_collectors(reset_buffer=reset_collector_buffers)
@@ -536,23 +542,18 @@ class Trainer(Generic[TAlgorithm, TTrainerParams], ABC):
         else:
             training_collector = None
 
-        duration = max(0.0, time.time() - self._start_time)
-        test_time = 0.0
-        update_speed = 0.0
-        train_time_collect = 0.0
-        if test_collector is not None:
-            test_time = test_collector.collect_time
-
-        if training_collector is not None:
-            train_time_collect = training_collector.collect_time
-            update_speed = training_collector.collect_step / (duration - test_time)
+        duration = max(0.0, time.monotonic() - self._start_time)
+        train_time = duration - self._test_time
+        # The training time of a short run can be 0 on a clock with a coarse resolution,
+        # e.g. 16 ms on Windows before Python 3.13.
+        update_speed = self._train_collect_steps / train_time if train_time > 0 else 0.0
 
         timing_stat = TimingStats(
             total_time=duration,
-            train_time=duration - test_time,
-            train_time_collect=train_time_collect,
+            train_time=train_time,
+            train_time_collect=self._train_collect_time,
             train_time_update=self._policy_update_time,
-            test_time=test_time,
+            test_time=self._test_time,
             update_speed=update_speed,
         )
 
@@ -599,6 +600,8 @@ class Trainer(Generic[TAlgorithm, TTrainerParams], ABC):
                 collect_stats = training_step_result.get_collect_stats()
                 if collect_stats is not None:
                     train_collect_stats = collect_stats
+                    self._train_collect_time += collect_stats.collect_time
+                    self._train_collect_steps += collect_stats.n_collected_steps
                     self._logger.log_training_data(asdict(collect_stats), self._env_step)
 
                 pbar_data_dict = self._create_epoch_pbar_data_dict(training_step_result)
@@ -687,6 +690,7 @@ class Trainer(Generic[TAlgorithm, TTrainerParams], ABC):
 
         # collect test episodes
         test_stat = self._collect_test_episodes()
+        self._test_time += test_stat.collect_time
         assert test_stat.returns_stat is not None  # for mypy
 
         # check whether we have a new best score and, if so, update stats and save the model
