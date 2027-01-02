@@ -1,5 +1,7 @@
+import warnings
 from collections.abc import Iterator
 from contextlib import contextmanager
+from copy import deepcopy
 from typing import TYPE_CHECKING, overload
 
 import torch
@@ -73,3 +75,18 @@ def torch_device(module: torch.nn.Module) -> torch.device:
         return next(module.parameters()).device
     except StopIteration:
         return torch.device("cpu")
+
+
+def copy_critic_with_warning(critic: nn.Module) -> nn.Module:
+    """Copies the first critic for use as the second one, warning that the two start out identical.
+
+    With identical parameters, inputs and updates, the two critics can stay identical, so the minimum
+    over their predictions (clipped double Q-learning) has no effect.
+    """
+    warnings.warn(
+        "Using a copy of the first critic as critic2. The two critics can stay identical, "
+        "making clipped double Q-learning ineffective. For a new run, pass an "
+        "independently initialized critic2.",
+        stacklevel=2,
+    )
+    return deepcopy(critic)

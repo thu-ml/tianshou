@@ -9,7 +9,7 @@ import torch
 from torch.utils.tensorboard import SummaryWriter
 
 from test.determinism_test import AlgorithmDeterminismTest
-from test.offline.gather_pendulum_data import expert_file_name, gather_data
+from test.offline.gather_pendulum_data import expert_file_name, gather_data, make_critic
 from tianshou.algorithm import BCQ, Algorithm
 from tianshou.algorithm.imitation.bcq import BCQPolicy
 from tianshou.algorithm.optim import AdamOptimizerFactory
@@ -17,8 +17,8 @@ from tianshou.data import Collector, CollectStats, VectorReplayBuffer
 from tianshou.env import DummyVectorEnv
 from tianshou.trainer import OfflineTrainerParams
 from tianshou.utils import TensorboardLogger
-from tianshou.utils.net.common import MLP, Net
-from tianshou.utils.net.continuous import VAE, ContinuousCritic, Perturbation
+from tianshou.utils.net.common import MLP
+from tianshou.utils.net.continuous import VAE, Perturbation
 from tianshou.utils.space_info import SpaceInfo
 
 
@@ -111,13 +111,7 @@ def test_bcq(args: argparse.Namespace = get_args(), enable_assertions: bool = Tr
     )
     actor_optim = AdamOptimizerFactory(lr=args.actor_lr)
 
-    net_c = Net(
-        state_shape=args.state_shape,
-        action_shape=args.action_shape,
-        hidden_sizes=args.hidden_sizes,
-        concat=True,
-    )
-    critic = ContinuousCritic(preprocess_net=net_c).to(args.device)
+    critic, critic2 = make_critic(args), make_critic(args)
     critic_optim = AdamOptimizerFactory(lr=args.critic_lr)
 
     # vae
@@ -152,6 +146,7 @@ def test_bcq(args: argparse.Namespace = get_args(), enable_assertions: bool = Tr
         policy=policy,
         actor_perturbation_optim=actor_optim,
         critic_optim=critic_optim,
+        critic2=critic2,
         vae_optim=vae_optim,
         gamma=args.gamma,
         tau=args.tau,
