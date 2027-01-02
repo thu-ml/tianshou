@@ -12,6 +12,7 @@ from tianshou.algorithm.algorithm_base import (
     OnPolicyAlgorithm,
     Policy,
     TrainingStats,
+    _MarlEpisodeIds,
 )
 from tianshou.data import Batch, ReplayBuffer
 from tianshou.data.batch import BatchProtocol, IndexType
@@ -340,6 +341,14 @@ class MultiAgentOnPolicyAlgorithm(OnPolicyAlgorithm[MultiAgentPolicy]):
         indices: np.ndarray,
     ) -> RolloutBatchProtocol:
         batch = cast(MAPRolloutBatchProtocol, batch)
+        if not isinstance(getattr(batch, "_marl_episode_id", None), _MarlEpisodeIds):
+            # Assign IDs before filtering out the other agents' turns.
+            episode_ends = np.logical_or(batch.terminated[:-1], batch.truncated[:-1])
+            episode_ends |= np.isin(indices[:-1], buffer.unfinished_index())
+            episode_ids = np.zeros_like(indices)
+            np.cumsum(episode_ends, out=episode_ids[1:])
+            batch = batch[:]
+            batch._marl_episode_id = episode_ids.view(_MarlEpisodeIds)
         return self._dispatcher.dispatch_process_fn(batch, buffer, indices)
 
     def _update_with_batch(

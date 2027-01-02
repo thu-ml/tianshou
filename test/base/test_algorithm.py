@@ -24,7 +24,7 @@ from tianshou.algorithm.multiagent.marl import (
     MultiAgentPolicy,
 )
 from tianshou.algorithm.optim import AdamOptimizerFactory, LRSchedulerFactoryLinear
-from tianshou.data import Batch, ReplayBuffer
+from tianshou.data import Batch, ReplayBuffer, VectorReplayBuffer
 from tianshou.data.types import RolloutBatchProtocol
 from tianshou.utils.net.common import Net
 from tianshou.utils.net.discrete import DiscreteActor, DiscreteCritic, IntrinsicCuriosityModule
@@ -379,3 +379,125 @@ def test_load_state_dict_without_optimizer_states_keeps_initial_lr_schedule() ->
     assert optimizer.param_groups[0]["lr"] == pytest.approx(2e-4)
     # the outer algorithm's optimizer and scheduler are restored (3e-4 -> 2e-4 -> 1e-4)
     assert resumed.lr_schedulers[0].optimizer.param_groups[0]["lr"] == pytest.approx(1e-4)
+
+
+def make_constant_critic_ppo(value: float = 0.0) -> PPO:
+    ppo = make_ppo()
+    ppo.gamma = 1.0
+    ppo.gae_lambda = 1.0
+    ppo.recompute_adv = True
+    for parameter in ppo.critic.parameters():
+        torch.nn.init.zeros_(parameter)
+    torch.nn.init.constant_(list(ppo.critic.parameters())[-1], value)
+    return ppo
+
+
+@pytest.mark.parametrize("vector", [False, True])
+def test_multi_agent_ppo_keeps_returns_within_each_episode(vector: bool) -> None:
+    env = Mock(agents=["a", "b"], agent_idx={"a": 0, "b": 1})
+    marl = MultiAgentOnPolicyAlgorithm(
+        algorithms=[make_constant_critic_ppo(10.0) for _ in env.agents], env=env
+    )
+    buffer = VectorReplayBuffer(10, 2) if vector else ReplayBuffer(5)
+
+    def add(
+        agent: str,
+        reward: float,
+        *,
+        terminated: bool = False,
+        truncated: bool = False,
+        env_id: int = 0,
+    ) -> None:
+        obs = Batch(agent_id=[agent], obs=[[0.0]])
+        row = Batch(
+            obs=obs,
+            obs_next=obs,
+            act=[0],
+            rew=[[reward, reward]],
+            terminated=[terminated],
+            truncated=[truncated],
+        )
+        buffer.add(row, buffer_ids=[env_id])
+
+    add("b", 99.0, terminated=True)  # overwritten, leaving a wrapped buffer
+    add("a", 1.0)
+    add("b", 2.0, truncated=True)
+    add("b", 3.0)
+    add("a", 4.0, terminated=True)
+    add("a", 5.0)
+    if vector:
+        add("a", 6.0, env_id=1)
+        add("b", 7.0, env_id=1)
+        add("b", 8.0)  # unfinished; only b sees the end of env 0's rollout
+        add("a", 9.0, env_id=1)
+    batch, indices = buffer.sample(0)
+    result = marl._preprocess_batch(batch, buffer, indices)
+
+    def assert_targets() -> None:
+        for agent in env.agents:
+            processed = result[agent]
+            v = processed.v_s[0].item()
+            if agent == "a":
+                expected = [4, 5 + v, 6 + 9 + v, 9 + v] if vector else [1 + v, 4, 5 + v]
+            else:
+                expected = [2 + v, 3 + v, 8 + v, 7 + v] if vector else [2 + v, 3 + v]
+            expected_returns = torch.tensor(expected)
+            torch.testing.assert_close(processed.returns, expected_returns)
+            torch.testing.assert_close(processed.adv, expected_returns - processed.v_s)
+
+    assert_targets()
+    marl._update_with_batch(result, batch_size=None, repeat=2)
+    assert not torch.all(result["b"].v_s == 10.0)
+    assert_targets()
+
+
+@pytest.mark.parametrize("depth", [1, 2])
+def test_nested_on_policy_managers_keep_outer_episode_ids(depth: int) -> None:
+    env = Mock(agents=["a", "b"], agent_idx={"a": 0, "b": 1})
+    inner_env = Mock(agents=["inner"], agent_idx={"inner": 0})
+    algorithms: list[OnPolicyAlgorithm] = []
+    for _ in env.agents:
+        algorithm: OnPolicyAlgorithm = make_constant_critic_ppo()
+        for _ in range(depth):
+            algorithm = MultiAgentOnPolicyAlgorithm(algorithms=[algorithm], env=inner_env)
+        algorithms.append(algorithm)
+    marl = MultiAgentOnPolicyAlgorithm(algorithms=algorithms, env=env)
+    buffer = ReplayBuffer(4)
+    for agent, reward in (("a", 0.0), ("b", 0.0), ("a", 10.0), ("b", 0.0)):
+        obs: np.ndarray | Batch = np.array([0.0])
+        for _ in range(depth):
+            obs = Batch(agent_id="inner", obs=obs)
+        obs = Batch(agent_id=agent, obs=obs)
+        buffer.add(
+            Batch(
+                obs=obs,
+                obs_next=obs,
+                act=0,
+                rew=np.full((2,) + (1,) * depth, reward),
+                terminated=agent == "b",
+                truncated=False,
+            )
+        )
+    batch, indices = buffer.sample(0)
+    before = buffer[indices]
+    for _ in range(2):
+        processed = marl._preprocess_batch(batch, buffer, indices)["a"]
+        for _ in range(depth):
+            processed = processed["inner"]
+        torch.testing.assert_close(processed.returns, torch.tensor([0.0, 10.0]))
+        np.testing.assert_array_equal(processed._marl_episode_id, [0, 1])
+        assert batch == before
+        assert buffer[indices] == before
+
+
+def test_single_agent_ppo_accepts_custom_replay_columns() -> None:
+    buffer = create_replay_buffer()
+    for key in ("get", "view", "_marl_episode_id"):
+        buffer.set_array_at_key(np.arange(len(buffer)), key)
+    batch, indices = buffer.sample(0)
+    actual = make_constant_critic_ppo()._preprocess_batch(batch, buffer, indices)
+    expected = torch.tensor([4.0, 3.0, 2.0, 1.0])
+    torch.testing.assert_close(actual.returns, expected, rtol=0, atol=0)
+    torch.testing.assert_close(actual.adv, expected, rtol=0, atol=0)
+    for key in ("get", "view", "_marl_episode_id"):
+        np.testing.assert_array_equal(actual[key], np.arange(len(buffer)))
