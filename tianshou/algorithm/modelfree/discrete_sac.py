@@ -39,7 +39,9 @@ class DiscreteSACPolicy(Policy):
     ):
         """
         :param actor: the actor network following the rules (s -> dist_input_BD),
-            where the distribution input is for a `Categorical` distribution.
+            where the distribution input is the logits of a `Categorical` distribution.
+            A :class:`~tianshou.utils.net.discrete.DiscreteActor` must therefore be created
+            with ``softmax_output=False``.
         :param deterministic_eval: flag indicating whether the policy should use deterministic
             actions (using the mode of the action distribution) instead of stochastic ones
             (using random sampling) during evaluation.
@@ -71,7 +73,11 @@ class DiscreteSACPolicy(Policy):
         **kwargs: Any,
     ) -> Batch:
         logits_BA, hidden_BH = self.actor(batch.obs, state=state, info=batch.info)
-        dist = Categorical(logits=logits_BA)
+        # Categorical normalizes logits by subtracting their logsumexp, which gives a wrong entropy
+        # if the logits are large relative to their precision, e.g. (64, 64) in bfloat16.
+        # log_softmax avoids this but does not support integer logits.
+        dist_logits = logits_BA.log_softmax(-1) if logits_BA.is_floating_point() else logits_BA
+        dist = Categorical(logits=dist_logits)
         act_B = (
             dist.mode
             if self.deterministic_eval and not self.is_within_training_step

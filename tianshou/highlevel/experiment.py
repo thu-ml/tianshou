@@ -794,6 +794,9 @@ class OffPolicyExperimentBuilder(ExperimentBuilder[OffPolicyTrainingConfig], ABC
 
 
 class _BuilderMixinActorFactory(ActorFutureProviderProtocol):
+    _discrete_softmax = True
+    """whether, for discrete action spaces, the default actor outputs probabilities instead of logits"""
+
     def __init__(self, continuous_actor_type: ContinuousActorType):
         self._continuous_actor_type = continuous_actor_type
         self._actor_future = ActorFuture()
@@ -831,6 +834,7 @@ class _BuilderMixinActorFactory(ActorFutureProviderProtocol):
             hidden_activation=hidden_activation,
             continuous_unbounded=continuous_unbounded,
             continuous_conditioned_sigma=continuous_conditioned_sigma,
+            discrete_softmax=self._discrete_softmax,
         )
         return self
 
@@ -841,7 +845,10 @@ class _BuilderMixinActorFactory(ActorFutureProviderProtocol):
     def _get_actor_factory(self) -> ActorFactory:
         actor_factory: ActorFactory
         if self._actor_factory is None:
-            actor_factory = ActorFactoryDefault(self._continuous_actor_type)
+            actor_factory = ActorFactoryDefault(
+                self._continuous_actor_type,
+                discrete_softmax=self._discrete_softmax,
+            )
         else:
             actor_factory = self._actor_factory
         return ActorFactoryTransientStorageDecorator(actor_factory, self._actor_future)
@@ -902,7 +909,11 @@ class _BuilderMixinActorFactory_ContinuousDeterministic(_BuilderMixinActorFactor
 
 
 class _BuilderMixinActorFactory_DiscreteOnly(_BuilderMixinActorFactory):
-    """Specialization of the actor mixin where only environments with discrete action spaces are supported."""
+    """Specialization of the actor mixin where only environments with discrete action spaces are supported
+    and the actor component outputs logits.
+    """
+
+    _discrete_softmax = False
 
     def __init__(self) -> None:
         super().__init__(ContinuousActorType.UNSUPPORTED)
