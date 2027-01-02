@@ -169,6 +169,49 @@ def target_q_fn_multidim(buffer: ReplayBuffer, indices: np.ndarray) -> torch.Ten
     return target_q_fn(buffer, indices).unsqueeze(1).repeat(1, 51)
 
 
+@pytest.mark.parametrize("ignore_obs_next", [False, True])
+@pytest.mark.parametrize("boundary", ["terminated", "truncated", "unfinished"])
+@pytest.mark.parametrize("n_step", [1, 3, pytest.param(None, id="gae")])
+def test_returns_bootstrap_only_from_available_next_observations(
+    ignore_obs_next: bool, boundary: str, n_step: int | None
+) -> None:
+    buffer = ReplayBuffer(size=4, ignore_obs_next=ignore_obs_next)
+    buffer.add(Batch(obs=10.0, obs_next=20.0, act=0, rew=2.0, terminated=False, truncated=False))
+    buffer.add(
+        Batch(
+            obs=20.0,
+            obs_next=40.0,
+            act=0,
+            rew=4.0,
+            terminated=boundary == "terminated",
+            truncated=boundary == "truncated",
+        )
+    )
+    batch, indices = buffer.sample(0)
+    final_value = 40.0 if not ignore_obs_next and boundary != "terminated" else 0.0
+
+    if n_step is None:
+        assert isinstance(batch.obs_next, np.ndarray)
+        assert isinstance(batch.obs, np.ndarray)
+        returns, advantages = Algorithm.compute_episodic_return(
+            batch, buffer, indices, v_s_=batch.obs_next, v_s=batch.obs, gamma=0.5, gae_lambda=0.5
+        )
+        np.testing.assert_allclose(returns, [8.0 + 0.125 * final_value, 4.0 + 0.5 * final_value])
+        np.testing.assert_allclose(advantages, returns - batch.obs)
+        return
+
+    def target_q(replay: ReplayBuffer, end_indices: np.ndarray) -> torch.Tensor:
+        return torch.as_tensor(replay[end_indices].obs_next, dtype=torch.float32)
+
+    first_return = 12.0 if n_step == 1 else 4.0 + 0.25 * final_value
+    result = Algorithm.compute_nstep_return(
+        batch, buffer, indices, target_q, gamma=0.5, n_step=n_step
+    )
+    torch.testing.assert_close(
+        result.returns.flatten(), torch.tensor([first_return, 4.0 + 0.5 * final_value])
+    )
+
+
 @pytest.mark.parametrize("gamma", [0.5, np.float16(0.5)])
 def test_float16_returns(gamma: float) -> None:
     # One terminal step followed by two steps ending in a time limit.
