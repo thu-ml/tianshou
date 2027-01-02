@@ -30,6 +30,10 @@ class BCQTrainingStats(TrainingStats):
 
 TBCQTrainingStats = TypeVar("TBCQTrainingStats", bound=BCQTrainingStats)
 
+# Keep each batched evaluation chunk small enough for L2 cache locality while
+# bounding peak intermediate activation memory when batch_size * L is large.
+_FORWARD_MAX_CANDIDATE_ROWS = 2048
+
 
 class BCQPolicy(Policy):
     def __init__(
@@ -98,21 +102,42 @@ class BCQPolicy(Policy):
         # There is "obs" in the Batch
         # obs_group: several groups. Each group has a state.
         device = next(self.parameters()).device
-        obs_group: torch.Tensor = to_torch(batch.obs, device=device)
-        act_group = []
-        for obs_orig in obs_group:
-            # now obs is (state_dim)
-            obs = (obs_orig.reshape(1, -1)).repeat(self.forward_sampled_times, 1)
-            # now obs is (forward_sampled_times, state_dim)
-
-            # decode(obs) generates action and actor perturbs it
-            act = self.actor_perturbation(obs, self.vae.decode(obs))
-            # now action is (forward_sampled_times, action_dim)
-            q1 = self.critic(obs, act)
-            # q1 is (forward_sampled_times, 1)
-            max_indice = q1.argmax(0)
-            act_group.append(act[max_indice].cpu().data.numpy().flatten())
-        act_group = np.array(act_group)
+        with torch.no_grad():
+            obs_group: torch.Tensor = to_torch(batch.obs, device=device)
+            batch_size = obs_group.shape[0]
+            if batch_size == 0:
+                return cast(ActBatchProtocol, Batch(act=np.array([])))
+            if obs_group.ndim > 2:
+                obs_group = obs_group.flatten(1)
+            num_samples = self.forward_sampled_times
+            max_obs_per_chunk = max(1, _FORWARD_MAX_CANDIDATE_ROWS // num_samples)
+            if batch_size <= max_obs_per_chunk:
+                # now obs is (batch_size * forward_sampled_times, state_dim)
+                obs_rep = obs_group.repeat_interleave(num_samples, dim=0)
+                # decode(obs) generates action and actor perturbs it
+                act = self.actor_perturbation(obs_rep, self.vae.decode(obs_rep))
+                # now action is (batch_size * forward_sampled_times, action_dim)
+                q1 = self.critic(obs_rep, act)
+                # q1 is (batch_size * forward_sampled_times, 1)
+                max_indices = q1.reshape(batch_size, num_samples).argmax(dim=1)
+                best_act = act.reshape(batch_size, num_samples, -1)[
+                    torch.arange(batch_size, device=device), max_indices
+                ]
+                act_group = best_act.detach().cpu().numpy()
+            else:
+                chunks: list[np.ndarray] = []
+                for start in range(0, batch_size, max_obs_per_chunk):
+                    sub_obs = obs_group[start : start + max_obs_per_chunk]
+                    n = sub_obs.shape[0]
+                    obs_rep = sub_obs.repeat_interleave(num_samples, dim=0)
+                    act = self.actor_perturbation(obs_rep, self.vae.decode(obs_rep))
+                    q1 = self.critic(obs_rep, act)
+                    max_indices = q1.reshape(n, num_samples).argmax(dim=1)
+                    best_act = act.reshape(n, num_samples, -1)[
+                        torch.arange(n, device=device), max_indices
+                    ]
+                    chunks.append(best_act.detach().cpu().numpy())
+                act_group = np.concatenate(chunks, axis=0)
         return cast(ActBatchProtocol, Batch(act=act_group))
 
 
