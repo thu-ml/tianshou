@@ -319,24 +319,74 @@ def _prev_index(
     last_index: np.ndarray,
     lengths: np.ndarray,
 ) -> np.ndarray:
-    index = index % offset[-1]
-    prev_index = np.zeros_like(index)
-    # disable B905 until strict=True in zip is implemented in numba
-    # https://github.com/numba/numba/issues/8943
-    for start, end, cur_len, last in zip(  # noqa: B905
-        offset[:-1],
-        offset[1:],
-        lengths,
-        last_index,
-    ):
-        mask = (start <= index) & (index < end)
-        correct_cur_len = max(1, cur_len)
-        if np.sum(mask) > 0:
-            subind = index[mask]
-            subind = (subind - start - 1) % correct_cur_len
-            end_flag = done[subind + start] | (subind + start == last)
-            prev_index[mask] = (subind + end_flag) % correct_cur_len + start
-    return prev_index
+    out = np.empty_like(index)
+    n_flat = index.size
+    n_buf = len(offset) - 1
+    if n_flat == 0 or n_buf <= 0:
+        return out
+    total = offset[-1]
+    flat_in = index.ravel()
+    flat_out = out.ravel()
+
+    # Fast path for uniform subbuffer sizes (e.g. VectorReplayBuffer): O(1) division per index.
+    step = offset[1] - offset[0]
+    base0 = offset[0]
+    if step > 0 and offset[n_buf] == base0 + n_buf * step and n_flat >= n_buf:
+        uniform = True
+        for b in range(1, n_buf):
+            if offset[b] != base0 + b * step:
+                uniform = False
+                break
+        if uniform:
+            for i in range(n_flat):
+                idx = flat_in[i] % total
+                buf_id = (idx - base0) // step
+                start = base0 + buf_id * step
+                cur_len = lengths[buf_id]
+                if cur_len <= 1:
+                    flat_out[i] = start
+                    continue
+                rel = idx - start
+                if rel > 0 and rel <= cur_len:
+                    subind = rel - 1
+                else:
+                    subind = (rel - 1) % cur_len
+                pos = subind + start
+                if done[pos] or pos == last_index[buf_id]:
+                    subind += 1
+                    if subind == cur_len:
+                        subind = 0
+                flat_out[i] = subind + start
+            return out
+
+    # General path for non-uniform subbuffer sizes: O(log M) binary search per index.
+    for i in range(n_flat):
+        idx = flat_in[i] % total
+        lo = 0
+        hi = n_buf - 1
+        while lo < hi:
+            mid = (lo + hi + 1) >> 1
+            if offset[mid] <= idx:
+                lo = mid
+            else:
+                hi = mid - 1
+        start = offset[lo]
+        cur_len = lengths[lo]
+        if cur_len <= 1:
+            flat_out[i] = start
+            continue
+        rel = idx - start
+        if rel > 0 and rel <= cur_len:
+            subind = rel - 1
+        else:
+            subind = (rel - 1) % cur_len
+        pos = subind + start
+        if done[pos] or pos == last_index[lo]:
+            subind += 1
+            if subind == cur_len:
+                subind = 0
+        flat_out[i] = subind + start
+    return out
 
 
 @njit
@@ -347,20 +397,67 @@ def _next_index(
     last_index: np.ndarray,
     lengths: np.ndarray,
 ) -> np.ndarray:
-    index = index % offset[-1]
-    next_index = np.zeros_like(index)
-    # disable B905 until strict=True in zip is implemented in numba
-    # https://github.com/numba/numba/issues/8943
-    for start, end, cur_len, last in zip(  # noqa: B905
-        offset[:-1],
-        offset[1:],
-        lengths,
-        last_index,
-    ):
-        mask = (start <= index) & (index < end)
-        correct_cur_len = max(1, cur_len)
-        if np.sum(mask) > 0:
-            subind = index[mask]
-            end_flag = done[subind] | (subind == last)
-            next_index[mask] = (subind - start + 1 - end_flag) % correct_cur_len + start
-    return next_index
+    out = np.empty_like(index)
+    n_flat = index.size
+    n_buf = len(offset) - 1
+    if n_flat == 0 or n_buf <= 0:
+        return out
+    total = offset[-1]
+    flat_in = index.ravel()
+    flat_out = out.ravel()
+
+    # Fast path for uniform subbuffer sizes (e.g. VectorReplayBuffer): O(1) division per index.
+    step = offset[1] - offset[0]
+    base0 = offset[0]
+    if step > 0 and offset[n_buf] == base0 + n_buf * step and n_flat >= n_buf:
+        uniform = True
+        for b in range(1, n_buf):
+            if offset[b] != base0 + b * step:
+                uniform = False
+                break
+        if uniform:
+            for i in range(n_flat):
+                idx = flat_in[i] % total
+                buf_id = (idx - base0) // step
+                start = base0 + buf_id * step
+                cur_len = lengths[buf_id]
+                if cur_len <= 1:
+                    flat_out[i] = start
+                    continue
+                rel = idx - start
+                end_flag = 1 if (done[idx] or idx == last_index[buf_id]) else 0
+                if rel < cur_len:
+                    nxt = rel + 1 - end_flag
+                    if nxt == cur_len:
+                        nxt = 0
+                    flat_out[i] = nxt + start
+                else:
+                    flat_out[i] = (rel + 1 - end_flag) % cur_len + start
+            return out
+
+    # General path for non-uniform subbuffer sizes: O(log M) binary search per index.
+    for i in range(n_flat):
+        idx = flat_in[i] % total
+        lo = 0
+        hi = n_buf - 1
+        while lo < hi:
+            mid = (lo + hi + 1) >> 1
+            if offset[mid] <= idx:
+                lo = mid
+            else:
+                hi = mid - 1
+        start = offset[lo]
+        cur_len = lengths[lo]
+        if cur_len <= 1:
+            flat_out[i] = start
+            continue
+        rel = idx - start
+        end_flag = 1 if (done[idx] or idx == last_index[lo]) else 0
+        if rel < cur_len:
+            nxt = rel + 1 - end_flag
+            if nxt == cur_len:
+                nxt = 0
+            flat_out[i] = nxt + start
+        else:
+            flat_out[i] = (rel + 1 - end_flag) % cur_len + start
+    return out
