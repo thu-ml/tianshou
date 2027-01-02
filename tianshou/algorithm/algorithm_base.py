@@ -1120,7 +1120,8 @@ class RandomActionPolicy(Policy):
         self,
         action_space: gym.Space,
     ) -> None:
-        super().__init__(action_space=action_space)
+        # The actor samples from the action space itself, so its actions must not be clipped to [-1, 1].
+        super().__init__(action_space=action_space, action_bound_method=None)
         if not isinstance(action_space, gym.spaces.Discrete | gym.spaces.Box):
             raise NotImplementedError(
                 f"RandomActionPolicy currently only supports Discrete and Box action spaces, but got {action_space}.",
@@ -1135,6 +1136,10 @@ class RandomActionPolicy(Policy):
     ) -> ActStateBatchProtocol:
         act, next_state = self.actor.compute_action_batch(batch.obs), state
         return cast(ActStateBatchProtocol, Batch(act=act, state=next_state))
+
+    def map_action(self, act: TArr) -> np.ndarray:
+        """Gives the environment its own copy of the action, in the dtype of the action space."""
+        return np.array(super().map_action(act), dtype=self.action_space.dtype, copy=True)
 
 
 @njit
