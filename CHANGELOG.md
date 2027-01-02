@@ -57,7 +57,8 @@
   correct, but the importance weights still scaled each loss and moved value-based learners
   toward low-priority transitions. The built-in losses read their weight through the new
   `get_loss_weight` in `tianshou.algorithm.algorithm_base`, which returns 1.0 for such an
-  update. `batch.weight` itself is unchanged, so n-step preprocessing and priority feedback
+  update, marked by a per-row `full_prioritized_pass` key on the update batch.
+  `batch.weight` itself is unchanged, so n-step preprocessing and priority feedback
   work as before. A custom loss that reads `batch.weight` directly keeps the importance
   weights unless it calls `get_loss_weight`. Updates with a positive `sample_size`, and the
   weights returned by `sample(0)` and `sample(None)`, are unchanged.
