@@ -310,11 +310,17 @@ def _copy_info_value(value: Any) -> Any:
     if isinstance(value, list):
         return [_copy_info_value(item) for item in value]
     if isinstance(value, np.ndarray):
-        return value.copy()
+        result = value.copy()
+        if value.dtype == object:
+            for index, item in np.ndenumerate(value):
+                result[index] = _copy_info_value(item)
+        return result
     return value
 
 
-def _as_info_array(info: np.ndarray | dict[str, TNestedDictValue], num_envs: int) -> np.ndarray:
+def _as_info_array(
+    info: np.ndarray | dict[str, TNestedDictValue], num_envs: int, *, partial_reset: bool = False
+) -> np.ndarray:
     """Return one info dict per worker, including for EnvPool's dict of arrays."""
     if not isinstance(info, dict):
         return info
@@ -324,13 +330,18 @@ def _as_info_array(info: np.ndarray | dict[str, TNestedDictValue], num_envs: int
     if isinstance(env_ids, np.ndarray):
         num_envs = len(env_ids)
 
-    # Index the original columns because Batch loses the row count for empty dicts.
-    def row(value: TNestedDictValue | None, index: int) -> Any:
+    # Normalize dtypes across all returned workers before selecting active ones.
+    # Partial resets need their original sparse fields until merged with step rows.
+    columns: TNestedDictValue | Batch = info if partial_reset else Batch(info)
+
+    def row(value: TNestedDictValue | Batch | None, index: int) -> Any:
+        if isinstance(value, Batch):
+            value = vars(value)
         if isinstance(value, dict):
             return {key: row(column, index) for key, column in value.items()}
         return None if value is None else _copy_info_value(value[index])
 
-    return np.array([row(info, i) for i in range(num_envs)], dtype=object)
+    return np.array([row(columns, i) for i in range(num_envs)], dtype=object)
 
 
 def _HACKY_create_info_batch(info_array: np.ndarray) -> Batch:
@@ -1045,7 +1056,9 @@ class Collector(BaseCollector[TCollectStats], Generic[TCollectStats]):
                     # stores variable-shaped observations in individual object slots.
                     for i, obs in zip(reset_local_idx, obs_reset, strict=True):
                         last_obs_RO[i] = obs
-                    last_info_R[reset_local_idx] = _as_info_array(info_reset, len(reset_local_idx))
+                    last_info_R[reset_local_idx] = _as_info_array(
+                        info_reset, len(reset_local_idx), partial_reset=True
+                    )
 
                 # Set the hidden state to zero or None for the envs that reached done
                 # TODO: does it have to be so complicated? We should have a single clear type for hidden_state instead of
@@ -1412,7 +1425,9 @@ class AsyncCollector(Collector[CollectStats]):
                     **gym_reset_kwargs,
                 )
                 last_obs_RO[env_ind_local_D] = obs_reset_DO
-                last_info_R[env_ind_local_D] = _as_info_array(info_reset_D, len(env_ind_local_D))
+                last_info_R[env_ind_local_D] = _as_info_array(
+                    info_reset_D, len(env_ind_local_D), partial_reset=True
+                )
 
                 self._reset_hidden_state_based_on_type(
                     env_ind_global_D,
