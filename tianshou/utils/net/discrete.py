@@ -137,17 +137,42 @@ class CosineEmbeddingNetwork(nn.Module):
         self.net = nn.Sequential(nn.Linear(num_cosines, embedding_dim), nn.ReLU())
         self.num_cosines = num_cosines
         self.embedding_dim = embedding_dim
+        self._i_pi_dtype = torch.float32
+        self.register_buffer(
+            "_i_pi",
+            self._build_i_pi(device=torch.device("cpu"), dtype=torch.float32),
+            persistent=False,
+        )
+
+    def _build_i_pi(self, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+        return (
+            np.pi * torch.arange(start=1, end=self.num_cosines + 1, device=device, dtype=dtype)
+        ).view(1, 1, self.num_cosines)
+
+    def _apply(self, fn: Any, recurse: bool = True) -> "CosineEmbeddingNetwork":
+        super()._apply(fn, recurse=recurse)
+        i_pi = self.get_buffer("_i_pi")
+        if i_pi.dtype != self._i_pi_dtype and i_pi.dtype in (torch.float32, torch.float64):
+            i_pi.copy_(self._build_i_pi(device=i_pi.device, dtype=i_pi.dtype))
+            self._i_pi_dtype = i_pi.dtype
+        return self
+
+    def __setstate__(self, state: dict[str, Any]) -> None:
+        super().__setstate__(state)
+        self._i_pi_dtype = torch.float32
+        if "_i_pi" not in self._buffers:
+            self.register_buffer(
+                "_i_pi",
+                self._build_i_pi(device=torch.device("cpu"), dtype=torch.float32),
+                persistent=False,
+            )
 
     def forward(self, taus: torch.Tensor) -> torch.Tensor:
         batch_size = taus.shape[0]
         N = taus.shape[1]
-        # Calculate i * \pi (i=1,...,N).
-        i_pi = np.pi * torch.arange(
-            start=1,
-            end=self.num_cosines + 1,
-            dtype=taus.dtype,
-            device=taus.device,
-        ).view(1, 1, self.num_cosines)
+        i_pi = self.get_buffer("_i_pi")
+        if i_pi.dtype != taus.dtype or i_pi.device != taus.device:
+            i_pi = self._build_i_pi(device=taus.device, dtype=taus.dtype)
         # Calculate cos(i * \pi * \tau).
         cosines = torch.cos(taus.view(batch_size, N, 1) * i_pi).view(
             batch_size * N,
@@ -232,15 +257,18 @@ class FractionProposalNetwork(nn.Module):
         self,
         obs_embeddings: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        # Calculate (log of) probabilities q_i in the paper.
-        dist = torch.distributions.Categorical(logits=self.net(obs_embeddings))
-        taus_1_N = torch.cumsum(dist.probs, dim=1)
+        # Calculate (log of) probabilities q_i in the paper without Categorical wrapper overhead.
+        logits = self.net(obs_embeddings)
+        log_probs = F.log_softmax(logits, dim=-1)
+        probs = log_probs.exp()
+        taus_1_N = torch.cumsum(probs, dim=1)
         # Calculate \tau_i (i=0,...,N).
         taus = F.pad(taus_1_N, (1, 0))
         # Calculate \hat \tau_i (i=0,...,N-1).
         tau_hats = (taus[:, :-1] + taus[:, 1:]).detach() / 2.0
-        # Calculate entropies of value distributions.
-        entropies = dist.entropy()
+        # Calculate entropies of value distributions (clamp matches Categorical.entropy for -inf logits).
+        min_real = torch.finfo(logits.dtype).min
+        entropies = -(probs * log_probs.clamp(min=min_real)).sum(dim=-1)
         return taus, tau_hats, entropies
 
 
