@@ -1,4 +1,6 @@
+import math
 from argparse import Namespace
+from collections.abc import Callable, Sequence
 from copy import deepcopy
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -13,17 +15,29 @@ from torch import nn
 from test.determinism_test import AlgorithmDeterminismTest
 from tianshou.algorithm import GRPO, GRPOTrainingStats
 from tianshou.algorithm.modelfree.grpo import (
+    _eval_mode,
     compute_group_relative_advantages,
     compute_kl_divergence,
 )
 from tianshou.algorithm.modelfree.reinforce import DiscreteActorPolicy
 from tianshou.algorithm.optim import AdamOptimizerFactory, LRSchedulerFactoryLinear
 from tianshou.data import Batch, Collector, CollectStats, ReplayBuffer, VectorReplayBuffer
-from tianshou.data.types import GRPOBatchProtocol, RolloutBatchProtocol
+from tianshou.data.types import DistBatchProtocol, GRPOBatchProtocol, RolloutBatchProtocol, TObs
 from tianshou.env import DummyVectorEnv
 from tianshou.trainer import OnPolicyTrainerParams
-from tianshou.utils.net.common import Net
+from tianshou.utils.net.common import ActionReprNet, Net
 from tianshou.utils.torch_utils import torch_train_mode
+
+
+class TwoActionActor(ActionReprNet[None]):
+    def __init__(self) -> None:
+        super().__init__()
+        self.logits = nn.Parameter(torch.zeros(2))
+
+    def forward(
+        self, obs: TObs, state: None = None, info: dict[str, Any] | None = None
+    ) -> tuple[torch.Tensor, None]:
+        return self.logits.expand(len(obs), -1), state
 
 
 def make_policy() -> DiscreteActorPolicy:
@@ -53,9 +67,27 @@ def make_buffer(lengths: tuple[int, ...] = (1, 3)) -> ReplayBuffer:
     return buffer
 
 
+def make_one_step_buffer(
+    actions: Sequence[int | list[float]], rewards: Sequence[float]
+) -> ReplayBuffer:
+    buffer = ReplayBuffer(size=len(actions))
+    for action, reward in zip(actions, rewards, strict=True):
+        buffer.add(
+            Batch(obs=[0], obs_next=[1], act=action, rew=reward, terminated=True, truncated=False)
+        )
+    return buffer
+
+
 def preprocess(algorithm: GRPO, buffer: ReplayBuffer) -> GRPOBatchProtocol:
     raw, indices = buffer.sample(0)
     return algorithm._preprocess_batch(raw, buffer, indices)
+
+
+def numpy_action_hook(
+    module: nn.Module, inputs: tuple[Any, ...], result: DistBatchProtocol
+) -> None:
+    assert isinstance(result.act, torch.Tensor)
+    result.act = result.act.detach().cpu().numpy()
 
 
 @pytest.mark.parametrize("normalize", [True, False])
@@ -142,6 +174,18 @@ def test_discounted_returns(gamma: float, mode: str) -> None:
     np.testing.assert_allclose(batch.adv, adv, atol=1e-6)
 
 
+@pytest.mark.parametrize("numpy_actions", [False, True])
+def test_discrete_action_dtype_across_chunks(numpy_actions: bool) -> None:
+    algorithm = make_algorithm(max_batchsize=2)
+    if numpy_actions:
+        algorithm.policy.register_forward_hook(numpy_action_hook)
+    buffer = make_buffer((1, 1, 1, 2))
+    raw, indices = buffer.sample(0)
+    raw.act = np.asarray(raw.act, dtype=np.int32)
+    batch = algorithm._preprocess_batch(raw, buffer, indices)
+    torch.testing.assert_close(batch.act, torch.tensor([0, 1, 0, 1, 1]))
+
+
 def test_categorical_action_column() -> None:
     dist = torch.distributions.Categorical(logits=torch.tensor([[1.0, 2.0], [3.0, 1.0]]))
     actions = torch.tensor([0, 1])
@@ -160,6 +204,37 @@ def test_group_id_priority_and_batch_fallback() -> None:
     raw["info"] = Batch(task=["x", "y", "x", "x", "y", "y"])
     batch = algorithm._preprocess_batch(raw, buffer, indices)
     np.testing.assert_allclose(batch.adv, [-1, -1, 1, 1, 1, 1])
+
+
+@pytest.mark.parametrize("in_info", [True, False])
+def test_group_id_with_shadowed_get(in_info: bool) -> None:
+    actor = TwoActionActor()
+    algorithm = make_algorithm(
+        policy=DiscreteActorPolicy(actor=actor, action_space=Discrete(2)),
+        optim=AdamOptimizerFactory(lr=0.0),
+        group_id_key="task",
+        normalize_advantage_by_std=False,
+    )
+    buffer = ReplayBuffer(size=4)
+    for task, action, reward in [("A", 0, 3.0), ("B", 0, 14.0), ("A", 1, 1.0), ("B", 1, 10.0)]:
+        fields = {"task": task, "get": 1 if task == "A" else 2}
+        buffer.add(
+            Batch(
+                obs=[0],
+                obs_next=[1],
+                act=action,
+                rew=reward,
+                terminated=True,
+                truncated=False,
+                **({"info": fields} if in_info else fields),
+            )
+        )
+
+    batch = preprocess(algorithm, buffer)
+    torch.testing.assert_close(batch.adv, torch.tensor([1.0, 2.0, -1.0, -2.0]))
+    with algorithm.policy.within_training_step():
+        algorithm.update(buffer, batch_size=None, repeat=1)
+    torch.testing.assert_close(actor.logits.grad, torch.tensor([-0.75, 0.75]))
 
 
 @pytest.mark.parametrize(
@@ -226,6 +301,36 @@ def test_kl_estimates(estimator: Literal["k1", "k2", "k3"]) -> None:
         assert logp.grad is not None
         torch.testing.assert_close(logp.grad, 1 - delta.exp())
         assert logp.grad[0] < 0 < logp.grad[2]
+
+
+@pytest.mark.parametrize("estimator,magnitude", [("k3", 0.25), ("k2", math.log(3.0) / 4)])
+@pytest.mark.parametrize("prob,sign", [(0.75, -1), (0.25, 1)])
+def test_reference_kl_gradient(estimator: str, magnitude: float, prob: float, sign: int) -> None:
+    actor = TwoActionActor()
+    reference = TwoActionActor()
+    with torch.no_grad():
+        reference.logits.copy_(torch.tensor([prob, 1.0 - prob]).log())
+    algorithm = make_algorithm(
+        policy=DiscreteActorPolicy(actor=actor, action_space=Discrete(2)),
+        ref_policy=DiscreteActorPolicy(actor=reference, action_space=Discrete(2)),
+        optim=AdamOptimizerFactory(lr=0.0),
+        kl_coef=1.0,
+        kl_estimator=estimator,
+    )
+    # Equal rewards cancel the surrogate, leaving only the reference penalty.
+    with algorithm.policy.within_training_step():
+        algorithm.update(make_buffer((1, 1)), batch_size=None, repeat=1)
+    assert actor.logits.grad is not None
+    gradient = actor.logits.grad[0].item()
+    if estimator == "k3":
+        assert gradient == sign * magnitude
+    else:
+        assert gradient == pytest.approx(sign * magnitude)
+
+
+def test_k1_is_only_for_monitoring() -> None:
+    with pytest.raises(ValueError, match=r"kl_estimator.*k1"):
+        make_algorithm(kl_coef=1.0, kl_estimator="k1")
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64])
@@ -421,6 +526,48 @@ def test_frozen_reference(explicit: bool) -> None:
     assert not ref.module.training and all(not p.requires_grad for p in ref.parameters())
 
 
+def test_eval_mode_restores_shared_dropout() -> None:
+    shared = nn.Dropout(0.5)
+    parent_a, parent_b = nn.Sequential(shared), nn.Sequential(shared)
+    root = nn.Sequential(parent_a, parent_b)
+    shared.eval()
+    with _eval_mode(root):
+        assert all(not module.training for module in root.modules())
+    assert root.training is True
+    assert parent_a.training is True
+    assert parent_b.training is True
+    assert shared.training is False
+
+
+def test_update_uses_eval_mode_with_gradients() -> None:
+    class DropoutActor(ActionReprNet[None]):
+        def __init__(self) -> None:
+            super().__init__()
+            self.z = nn.Parameter(torch.tensor(math.log(3.0)))
+            self.dropout = nn.Dropout(p=1.0)
+
+        def forward(
+            self, obs: TObs, state: None = None, info: dict[str, Any] | None = None
+        ) -> tuple[torch.Tensor, None]:
+            logits = torch.stack((self.dropout(self.z), torch.zeros_like(self.z)))
+            return logits.expand(len(obs), -1), state
+
+    actor = DropoutActor()
+    algorithm = make_algorithm(
+        policy=DiscreteActorPolicy(actor=actor, action_space=Discrete(2)),
+        optim=AdamOptimizerFactory(lr=0.0),
+    )
+    buffer = make_one_step_buffer([0, 1], [1.0, -1.0])
+    with algorithm.policy.within_training_step():
+        stats = algorithm.update(buffer, batch_size=None, repeat=1)
+    assert isinstance(stats, GRPOTrainingStats)
+    assert stats.clip_fraction.mean == 0.0
+    assert stats.approx_kl.mean == 0.0
+    assert actor.z.grad is not None and torch.isfinite(actor.z.grad)
+    assert actor.z.grad.item() == pytest.approx(-0.5)
+    assert actor.dropout.training
+
+
 def test_preprocess_computes_logp_old_in_eval_mode_and_restores_submodules() -> None:
     torch.manual_seed(11)
     policy = DiscreteActorPolicy(
@@ -481,28 +628,47 @@ def test_preprocess_computes_logp_old_in_eval_mode_and_restores_submodules() -> 
         stats = algorithm.update(buffer, batch_size=2, repeat=1)
     assert isinstance(stats, GRPOTrainingStats)
     assert stats.gradient_steps == 2
+    torch.testing.assert_close(bn.num_batches_tracked, bn_tracked_before)
     assert (policy.training, bn.training, dropout.training) == (True, True, True)
 
 
-def test_lazy_reference(tmp_path: Path) -> None:
+def checkpoint_round_trip(algorithm: GRPO, checkpoint: Path, **kwargs: Any) -> GRPO:
+    torch.save(algorithm.state_dict(), checkpoint)
+    resumed = make_algorithm(**kwargs)
+    resumed.load_state_dict(torch.load(checkpoint, weights_only=True), strict=True)
+    torch.testing.assert_close(resumed.state_dict(), algorithm.state_dict(), rtol=0, atol=0)
+    return resumed
+
+
+def test_checkpoint_without_reference(tmp_path: Path) -> None:
     algorithm = make_algorithm()
-    initial_ref = algorithm.ref_policy
-    assert initial_ref is None
+    assert algorithm.ref_policy is None
     assert "logp_ref" not in preprocess(algorithm, make_buffer()).get_keys()
-    algorithm.sync_ref_policy()
-    ref = algorithm.ref_policy
-    assert ref is not None
-    assert not ref.module.training
-    torch.testing.assert_close(ref.module.state_dict(), algorithm.policy.state_dict())
+    with pytest.raises(RuntimeError, match="no reference policy was configured"):
+        algorithm.sync_ref_policy()
+    resumed = checkpoint_round_trip(algorithm, tmp_path / "no_ref.pt")
+    assert resumed.ref_policy is None
+
+
+@pytest.mark.parametrize("explicit", [True, False])
+def test_reference_checkpoint_and_sync(tmp_path: Path, explicit: bool) -> None:
+    options: dict[str, Any] = {"ref_policy": make_policy()} if explicit else {"kl_coef": 0.1}
+    algorithm = make_algorithm(**options)
     with torch.no_grad():
         next(algorithm.policy.parameters()).add_(1.0)
-    checkpoint = tmp_path / "lazy_ref.pt"
-    torch.save(algorithm.state_dict(), checkpoint)
-    resumed = make_algorithm()
-    resumed.load_state_dict(torch.load(checkpoint, weights_only=True))
-    assert resumed.ref_policy is not None and not resumed.ref_policy.module.training
-    assert all(not p.requires_grad for p in resumed.ref_policy.parameters())
-    torch.testing.assert_close(resumed.state_dict(), algorithm.state_dict(), rtol=0, atol=0)
+
+    resumed = checkpoint_round_trip(algorithm, tmp_path / "before_sync.pt", **options)
+    ref = resumed.ref_policy
+    assert ref is not None
+    assert not torch.equal(next(ref.parameters()), next(resumed.policy.parameters()))
+    resumed.sync_ref_policy()
+    assert resumed.ref_policy is ref
+    torch.testing.assert_close(ref.module.state_dict(), resumed.policy.state_dict())
+    synced = checkpoint_round_trip(resumed, tmp_path / "after_sync.pt", **options)
+    for reference in (ref, synced.ref_policy):
+        assert reference is not None
+        assert all(not m.training for m in reference.module.modules())
+        assert all(not p.requires_grad for p in reference.parameters())
 
 
 def test_explicit_reference_without_kl() -> None:
@@ -569,10 +735,10 @@ def test_grpo_resume(tmp_path: Path) -> None:
     torch.testing.assert_close(resumed.state_dict(), original.state_dict(), rtol=0, atol=0)
 
 
-def make_cartpole() -> GRPO:
+def make_cartpole(action_space: gym.Space) -> GRPO:
     policy = DiscreteActorPolicy(
         actor=Net(state_shape=4, action_shape=2, hidden_sizes=[32, 32]),
-        action_space=Discrete(2),
+        action_space=action_space,
         deterministic_eval=True,
     )
     return GRPO(
@@ -597,7 +763,9 @@ def get_args() -> Namespace:
     )
 
 
-def train(args: Namespace) -> tuple[GRPO, np.ndarray]:
+def run_training_loop(
+    args: Namespace, make_algorithm: Callable[[gym.Space], GRPO]
+) -> tuple[GRPO, np.ndarray]:
     """Record every evaluation return, including the untrained baseline."""
     threads = torch.get_num_threads()
     torch.set_num_threads(1)
@@ -614,9 +782,11 @@ def train(args: Namespace) -> tuple[GRPO, np.ndarray]:
         torch.manual_seed(1)
         training_envs.seed(1)
         test_envs.seed(101)
-        algorithm = make_cartpole()
+        algorithm = make_algorithm(training_envs.action_space[0])
         episodes = max(2, args.num_training_envs)
-        buffer = VectorReplayBuffer(500 * episodes, len(training_envs))
+        max_steps = gym.spec(args.task).max_episode_steps
+        assert max_steps is not None
+        buffer = VectorReplayBuffer(max_steps * episodes, len(training_envs))
         algorithm.run_training(
             OnPolicyTrainerParams(
                 training_collector=Collector[CollectStats](algorithm, training_envs, buffer),
@@ -639,6 +809,10 @@ def train(args: Namespace) -> tuple[GRPO, np.ndarray]:
         training_envs.close()
         test_envs.close()
         torch.set_num_threads(threads)
+
+
+def train(args: Namespace) -> tuple[GRPO, np.ndarray]:
+    return run_training_loop(args, make_cartpole)
 
 
 def test_grpo() -> None:

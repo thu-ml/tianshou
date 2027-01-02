@@ -1,5 +1,5 @@
 import math
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
@@ -13,7 +13,7 @@ from torch.distributions import Distribution
 from tianshou.algorithm.algorithm_base import OnPolicyAlgorithm, TrainingStats
 from tianshou.algorithm.modelfree.reinforce import ProbabilisticActorPolicy
 from tianshou.algorithm.optim import OptimizerFactory
-from tianshou.data import ReplayBuffer, SequenceSummaryStats
+from tianshou.data import Batch, ReplayBuffer, SequenceSummaryStats
 from tianshou.data.types import GRPOBatchProtocol, RolloutBatchProtocol
 from tianshou.utils.lagged_network import EvalModeModuleWrapper
 
@@ -39,7 +39,7 @@ class GRPOTrainingStats(TrainingStats):
     kl_loss: SequenceSummaryStats
     """Estimated policy-to-reference KL, or zero when the penalty is disabled."""
     ent_loss: SequenceSummaryStats
-    """Mean policy entropy per transition."""
+    """Mean policy entropy per transition, or zero when the entropy bonus is disabled."""
     approx_kl: SequenceSummaryStats
     """Estimated KL from the rollout policy to the current policy."""
     clip_fraction: SequenceSummaryStats
@@ -59,8 +59,16 @@ def _eval_mode(module: torch.nn.Module) -> Iterator[None]:
         module.eval()
         yield
     finally:
+        # Recursive train() on a second parent would overwrite a shared child's mode.
         for sub, was_training in previous.items():
-            sub.train(was_training)
+            sub.training = was_training
+
+
+def _get_field(container: Any, key: str) -> Any | None:
+    """Read a field even when a Batch contains a field named 'get'."""
+    if isinstance(container, Batch | Mapping) and key in container:
+        return container[key]
+    return None
 
 
 def _validate_number(name: str, value: float, *, allow_zero: bool = False) -> None:
@@ -72,12 +80,6 @@ def _validate_number(name: str, value: float, *, allow_zero: bool = False) -> No
     ):
         bound = "non-negative" if allow_zero else "positive"
         raise ValueError(f"{name} must be finite and {bound}, got {value!r}")
-
-
-def _validate_kl(estimator: str, log_ratio_clip: float) -> None:
-    if estimator not in ("k1", "k2", "k3"):
-        raise ValueError(f"kl_estimator must be 'k1', 'k2' or 'k3', got {estimator!r}")
-    _validate_number("kl_log_ratio_clip", log_ratio_clip)
 
 
 def compute_kl_divergence(
@@ -92,6 +94,8 @@ def compute_kl_divergence(
     k3 are unbiased. The k2 approximation and k3 are non-negative per action.
     Following DeepSeekMath (Eq. 4), k3 uses the reference-to-policy ratio.
     Clamping its logarithm limits overflow at the cost of bias in the tails.
+    Use k1 only for monitoring or evaluation. Differentiating ``logp - logp_ref``
+    on fixed replay actions removes the reference term from the gradient.
 
     :param logp: log probabilities of the sampled actions under the current policy.
     :param logp_ref: reference log probabilities of the same actions.
@@ -100,7 +104,9 @@ def compute_kl_divergence(
     :param log_ratio_clip: positive symmetric bound applied only for k3.
     :return: elementwise estimates in single precision.
     """
-    _validate_kl(estimator, log_ratio_clip)
+    if estimator not in ("k1", "k2", "k3"):
+        raise ValueError(f"estimator must be 'k1', 'k2' or 'k3', got {estimator!r}")
+    _validate_number("log_ratio_clip", log_ratio_clip)
     delta = (logp_ref - logp).float()
     if estimator == "k1":
         return -delta
@@ -211,10 +217,17 @@ class GRPO(OnPolicyAlgorithm[ProbabilisticActorPolicy]):
     Unfinished trajectories are treated as episodes ending at the last available
     reward, so collecting complete episodes is preferable for outcome rewards.
 
+    This implementation recomputes action probabilities from observations alone.
+    It requires fresh on-policy rollouts from the current policy and a stateless
+    feed-forward actor. Stale asynchronous rollouts from earlier policy weights
+    and recurrent actors that depend on hidden state are unsupported.
+
     For the episode weighting in DeepSeekMath (Eq. 3), use
     ``loss_aggregation="episode"`` with ``advantage_mode="outcome"``. The default
     transition weighting gives longer episodes proportionally more influence.
     Set ``kl_coef`` above zero to penalize divergence from a frozen reference.
+    With the default ``ent_coef=0.0``, GRPO skips ``dist.entropy()`` and supports
+    distributions without closed-form entropy, such as a tanh-transformed Normal.
     """
 
     def __init__(
@@ -227,7 +240,7 @@ class GRPO(OnPolicyAlgorithm[ProbabilisticActorPolicy]):
         eps_clip_high: float | None = None,
         dual_clip: float | None = None,
         kl_coef: float = 0.0,
-        kl_estimator: Literal["k1", "k2", "k3"] = "k3",
+        kl_estimator: Literal["k2", "k3"] = "k3",
         kl_log_ratio_clip: float = 20.0,
         ref_policy: ProbabilisticActorPolicy | None = None,
         ent_coef: float = 0.0,
@@ -250,11 +263,12 @@ class GRPO(OnPolicyAlgorithm[ProbabilisticActorPolicy]):
             value enables Clip-Higher from DAPO (arXiv:2503.14476).
         :param dual_clip: optional lower bound multiplier for negative advantages, above one.
         :param kl_coef: non-negative coefficient of the reference KL penalty.
-        :param kl_estimator: per-action estimator used by :func:`compute_kl_divergence`.
+        :param kl_estimator: per-action training penalty, either ``"k3"`` or ``"k2"``.
         :param kl_log_ratio_clip: symmetric log ratio bound for k3.
         :param ref_policy: policy to copy and freeze. With a positive KL coefficient,
             the initial actor policy is copied by default.
-        :param ent_coef: non-negative coefficient of the mean entropy bonus.
+        :param ent_coef: non-negative coefficient of the mean entropy bonus. Only
+            positive values require and invoke the distribution's ``entropy()`` method.
         :param normalize_advantage_by_std: disable to center without rescaling
             as in Dr. GRPO (arXiv:2503.20783).
         :param advantage_mode: compare episode outcomes or per-transition returns to go.
@@ -274,7 +288,14 @@ class GRPO(OnPolicyAlgorithm[ProbabilisticActorPolicy]):
         if ref_policy is not None and not isinstance(ref_policy, ProbabilisticActorPolicy):
             raise ValueError("ref_policy must be a ProbabilisticActorPolicy or None")
         _validate_group_options(group_size, normalize_advantage_by_std, advantage_mode, eps)
-        _validate_kl(kl_estimator, kl_log_ratio_clip)
+        if kl_estimator not in ("k2", "k3"):
+            raise ValueError(
+                f"kl_estimator must be 'k3' or 'k2' for training, got {kl_estimator!r}. "
+                "Differentiating the 'k1' penalty logp - logp_ref on fixed replay actions "
+                "drops logp_ref from the gradient. Use compute_kl_divergence(..., "
+                "estimator='k1') only for monitoring."
+            )
+        _validate_number("kl_log_ratio_clip", kl_log_ratio_clip)
         _validate_number("eps_clip", eps_clip)
         if eps_clip >= 1.0:
             raise ValueError("eps_clip must be less than 1")
@@ -338,31 +359,14 @@ class GRPO(OnPolicyAlgorithm[ProbabilisticActorPolicy]):
     def sync_ref_policy(self) -> None:
         """Copy policy parameters and buffers into the frozen reference between updates.
 
-        Creates the reference if absent. The KL coefficient is unchanged.
+        :raises RuntimeError: if no reference was configured at initialization.
         """
         if self.ref_policy is None:
-            self.ref_policy = self._make_frozen_ref_policy(self.policy)
-        else:
-            self.ref_policy.module.load_state_dict(self.policy.state_dict())
-
-    def _load_from_state_dict(
-        self,
-        state_dict: dict[str, Any],
-        prefix: str,
-        local_metadata: dict[str, Any],
-        strict: bool,
-        missing_keys: list[str],
-        unexpected_keys: list[str],
-        error_msgs: list[str],
-    ) -> None:
-        # sync_ref_policy() can create a reference after construction even with KL disabled.
-        if self.ref_policy is None and any(
-            key.startswith(prefix + "ref_policy.module.") for key in state_dict
-        ):
-            self.sync_ref_policy()
-        super()._load_from_state_dict(
-            state_dict, prefix, local_metadata, strict, missing_keys, unexpected_keys, error_msgs
-        )
+            raise RuntimeError(
+                "Cannot sync ref_policy when no reference policy was configured at initialization "
+                "(set kl_coef > 0 or pass ref_policy)."
+            )
+        self.ref_policy.module.load_state_dict(self.policy.state_dict())
 
     @staticmethod
     def _compute_log_prob(dist: Distribution, act: torch.Tensor) -> torch.Tensor:
@@ -399,10 +403,9 @@ class GRPO(OnPolicyAlgorithm[ProbabilisticActorPolicy]):
         key = self.group_id_key
         if key is None:
             return None
-        info = getattr(batch, "info", None)
-        values = info.get(key) if info is not None and hasattr(info, "get") else None
+        values = _get_field(getattr(batch, "info", None), key)
         if values is None:
-            values = batch.get(key)
+            values = _get_field(batch, key)
         if values is None:
             raise ValueError(f"Missing group_id_key {key!r} in batch.info and batch")
         # Batch length is the minimum field length, so also check the rollout boundary.
@@ -452,25 +455,26 @@ class GRPO(OnPolicyAlgorithm[ProbabilisticActorPolicy]):
                 weights[start:end] = 1.0 / (end - start)
             weights /= weights.mean()
 
-        param = next((p for p in self.policy.actor.parameters() if p.is_floating_point()), None)
-        device = param.device if param is not None else torch.device("cpu")
-        act = torch.as_tensor(batch.act, device=device)
-        batch.act = act.to(param.dtype) if param is not None and act.is_floating_point() else act
-        batch.returns = torch.as_tensor(returns, dtype=torch.float32, device=device)
-        batch.adv = torch.as_tensor(advantages, dtype=torch.float32, device=device)
-        batch.loss_weight = torch.as_tensor(weights, dtype=torch.float32, device=device)
-        logp_old, logp_ref = [], []
+        acts, logp_old, logp_ref = [], [], []
         # Collector samples rollouts in eval mode; match that mode when recomputing
         # logp_old so Dropout stays inactive and BatchNorm running stats are not mutated.
         with torch.no_grad(), _eval_mode(self.policy):
             for chunk in batch.split(self.max_batchsize, shuffle=False, merge_last=True):
-                actions = cast(torch.Tensor, chunk.act)
-                logp_old.append(self._compute_log_prob(self.policy(chunk).dist, actions))
+                result = self.policy(chunk)
+                sample = torch.as_tensor(result.act)
+                actions = torch.as_tensor(chunk.act, dtype=sample.dtype, device=sample.device)
+                acts.append(actions)
+                logp_old.append(self._compute_log_prob(result.dist, actions))
                 if self.kl_coef > 0.0 and self.ref_policy is not None:
                     logp_ref.append(self._compute_log_prob(self.ref_policy(chunk).dist, actions))
-            batch.logp_old = torch.cat(logp_old)
-            if logp_ref:
-                batch.logp_ref = torch.cat(logp_ref)
+        batch.act = torch.cat(acts)
+        batch.logp_old = torch.cat(logp_old)
+        if logp_ref:
+            batch.logp_ref = torch.cat(logp_ref)
+        device = batch.logp_old.device
+        batch.returns = torch.as_tensor(returns, dtype=torch.float32, device=device)
+        batch.adv = torch.as_tensor(advantages, dtype=torch.float32, device=device)
+        batch.loss_weight = torch.as_tensor(weights, dtype=torch.float32, device=device)
         return cast(GRPOBatchProtocol, batch)
 
     def _update_with_batch(
@@ -482,51 +486,57 @@ class GRPO(OnPolicyAlgorithm[ProbabilisticActorPolicy]):
         lower, upper = 1.0 - self.eps_clip, 1.0 + self.eps_clip_high
         rollout = cast(GRPOBatchProtocol, batch)
         has_data = len(rollout) > 0
-        for _ in range(repeat if has_data else 0):
-            for minibatch in rollout.split(split_batch_size, merge_last=True):
-                dist = self.policy(minibatch).dist
-                logp = self._compute_log_prob(dist, cast(torch.Tensor, minibatch.act))
-                log_ratio = (logp - minibatch.logp_old).float()
-                # Keep the exponential finite even when a zero advantage masks the ratio.
-                ratios = log_ratio.clamp(-80.0, 80.0).exp()
-                advantages = minibatch.adv.float()
-                weights = minibatch.loss_weight.float()
+        # Match the rollout policy's mode while retaining gradients for the numerator.
+        with _eval_mode(self.policy):
+            for _ in range(repeat if has_data else 0):
+                for minibatch in rollout.split(split_batch_size, merge_last=True):
+                    dist = self.policy(minibatch).dist
+                    logp = self._compute_log_prob(dist, cast(torch.Tensor, minibatch.act))
+                    log_ratio = (logp - minibatch.logp_old).float()
+                    # Keep the exponential finite even when a zero advantage masks the ratio.
+                    ratios = log_ratio.clamp(-80.0, 80.0).exp()
+                    advantages = minibatch.adv.float()
+                    weights = minibatch.loss_weight.float()
 
-                surr1 = ratios * advantages
-                surr2 = ratios.clamp(lower, upper) * advantages
-                surrogate = torch.min(surr1, surr2)
-                if self.dual_clip is not None:
-                    bounded = torch.max(surrogate, self.dual_clip * advantages)
-                    surrogate = torch.where(advantages < 0, bounded, surrogate)
-                # Weights have unit mean over the rollout. Renormalizing each minibatch
-                # would cancel episode weighting entirely for single-transition batches.
-                clip_loss = -(surrogate * weights).mean()
+                    surr1 = ratios * advantages
+                    surr2 = ratios.clamp(lower, upper) * advantages
+                    surrogate = torch.min(surr1, surr2)
+                    if self.dual_clip is not None:
+                        bounded = torch.max(surrogate, self.dual_clip * advantages)
+                        surrogate = torch.where(advantages < 0, bounded, surrogate)
+                    # Weights have unit mean over the rollout. Renormalizing each minibatch
+                    # would cancel episode weighting entirely for single-transition batches.
+                    clip_loss = -(surrogate * weights).mean()
 
-                if self.kl_coef > 0.0 and self.ref_policy is not None:
-                    per_sample_kl = compute_kl_divergence(
-                        logp,
-                        minibatch.logp_ref,
-                        estimator=self.kl_estimator,
-                        log_ratio_clip=self.kl_log_ratio_clip,
+                    if self.kl_coef > 0.0 and self.ref_policy is not None:
+                        per_sample_kl = compute_kl_divergence(
+                            logp,
+                            minibatch.logp_ref,
+                            estimator=self.kl_estimator,
+                            log_ratio_clip=self.kl_log_ratio_clip,
+                        )
+                        kl_loss = (per_sample_kl * weights).mean()
+                    else:
+                        kl_loss = clip_loss.new_zeros(())
+                    ent_loss = (
+                        self._compute_entropy(dist).float().mean()
+                        if self.ent_coef > 0.0
+                        else clip_loss.new_zeros(())
                     )
-                    kl_loss = (per_sample_kl * weights).mean()
-                else:
-                    kl_loss = clip_loss.new_zeros(())
-                ent_loss = self._compute_entropy(dist).float().mean()
-                loss = clip_loss + self.kl_coef * kl_loss - self.ent_coef * ent_loss
-                self.optim.step(loss)
+                    loss = clip_loss + self.kl_coef * kl_loss - self.ent_coef * ent_loss
+                    self.optim.step(loss)
 
-                losses.append(loss.item())
-                clip_losses.append(clip_loss.item())
-                kl_losses.append(kl_loss.item())
-                ent_losses.append(ent_loss.item())
-                with torch.no_grad():
-                    # Scale before summing so even a large batch of exp(80) stays finite.
-                    approx_kl = (ratios - 1.0) - log_ratio
-                    approx_kls.append((approx_kl / approx_kl.numel()).sum().item())
-                    clip_fractions.append(
-                        ((ratios < lower) | (ratios > upper)).float().mean().item()
-                    )
+                    losses.append(loss.item())
+                    clip_losses.append(clip_loss.item())
+                    kl_losses.append(kl_loss.item())
+                    ent_losses.append(ent_loss.item())
+                    with torch.no_grad():
+                        # Scale before summing so even a large batch of exp(80) stays finite.
+                        approx_kl = (ratios - 1.0) - log_ratio
+                        approx_kls.append((approx_kl / approx_kl.numel()).sum().item())
+                        clip_fractions.append(
+                            ((ratios < lower) | (ratios > upper)).float().mean().item()
+                        )
 
         return GRPOTrainingStats(
             loss=SequenceSummaryStats.from_sequence(losses),

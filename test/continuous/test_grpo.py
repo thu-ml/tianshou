@@ -7,21 +7,31 @@ import numpy as np
 import pytest
 import torch
 from gymnasium.spaces import Box
-from torch.distributions import Distribution, Independent, Normal
+from torch import nn
+from torch.distributions import (
+    Distribution,
+    Independent,
+    Normal,
+    TanhTransform,
+    TransformedDistribution,
+)
 
 from test.determinism_test import AlgorithmDeterminismTest
-from tianshou.algorithm import GRPO
+from test.discrete.test_grpo import make_one_step_buffer, numpy_action_hook, run_training_loop
+from tianshou.algorithm import GRPO, GRPOTrainingStats
 from tianshou.algorithm.modelfree.reinforce import ProbabilisticActorPolicy
-from tianshou.algorithm.optim import AdamOptimizerFactory
-from tianshou.data import Batch, Collector, CollectStats, ReplayBuffer, VectorReplayBuffer
+from tianshou.algorithm.optim import AdamOptimizerFactory, OptimizerFactory, TorchOptimizerFactory
+from tianshou.data import Batch, ReplayBuffer
 from tianshou.data.types import TObs
-from tianshou.env import DummyVectorEnv
-from tianshou.trainer import OnPolicyTrainerParams
 from tianshou.utils.net.common import ActionReprNet, Net
 from tianshou.utils.net.continuous import ContinuousActorProbabilistic
 
 
-def make_algorithm(independent: bool = True, actor: ActionReprNet | None = None) -> GRPO:
+def make_algorithm(
+    independent: bool = True,
+    actor: ActionReprNet | None = None,
+    optim: OptimizerFactory | None = None,
+) -> GRPO:
     def dist_fn(params: tuple[torch.Tensor, torch.Tensor]) -> Distribution:
         normal = Normal(*params)
         return Independent(normal, 1) if independent else normal
@@ -39,7 +49,7 @@ def make_algorithm(independent: bool = True, actor: ActionReprNet | None = None)
     )
     return GRPO(
         policy=policy,
-        optim=AdamOptimizerFactory(lr=0.01, eps=1e-5),
+        optim=optim or AdamOptimizerFactory(lr=0.01, eps=1e-5),
         gamma=1.0,
         normalize_advantage_by_std=False,
         eps_clip_high=0.28,
@@ -126,7 +136,10 @@ def test_continuous_policy_update_dtype(dtype: torch.dtype) -> None:
             return (mean, torch.ones_like(mean)), state
 
     torch.manual_seed(7)
-    algorithm = make_algorithm(actor=GaussianActor())
+    # Older PyTorch CPU builds lack the float16 addcdiv kernel used by Adam.
+    algorithm = make_algorithm(
+        actor=GaussianActor(), optim=TorchOptimizerFactory(torch.optim.SGD, lr=0.01)
+    )
     buffer = make_buffer()
     raw, indices = buffer.sample(0)
     raw.act = np.asarray(raw.act, dtype=np.float32)
@@ -136,6 +149,75 @@ def test_continuous_policy_update_dtype(dtype: torch.dtype) -> None:
     assert stats.gradient_steps == 2 and np.isfinite(stats.loss.mean)
     for param in algorithm.policy.parameters():
         assert torch.isfinite(param).all()
+        assert param.grad is not None and torch.isfinite(param.grad).all()
+
+
+@pytest.mark.parametrize("numpy_actions", [False, True])
+def test_float32_actions_with_bfloat16_parameter(numpy_actions: bool) -> None:
+    s = 2.0**-12
+
+    class MixedPrecisionActor(ActionReprNet[None]):
+        def __init__(self) -> None:
+            super().__init__()
+            self.z = nn.Parameter(torch.zeros((), dtype=torch.bfloat16))
+
+        def forward(
+            self, obs: TObs, state: None = None, info: dict[str, Any] | None = None
+        ) -> tuple[tuple[torch.Tensor, torch.Tensor], None]:
+            mean = (0.75 + s * self.z.float()).expand(len(obs), 1)
+            return (mean, torch.full_like(mean, s)), state
+
+    actor = MixedPrecisionActor()
+    policy = ProbabilisticActorPolicy(
+        actor=actor,
+        dist_fn=lambda params: Normal(*params),
+        action_space=Box(-1.0, 1.0, (1,)),
+        action_scaling=False,
+        action_bound_method=None,
+    )
+    if numpy_actions:
+        policy.register_forward_hook(numpy_action_hook)
+    algorithm = GRPO(
+        policy=policy,
+        optim=AdamOptimizerFactory(lr=0.0),
+        max_batchsize=1,
+        gamma=1.0,
+        normalize_advantage_by_std=True,
+        eps=1e-8,
+    )
+    actions = [[0.75 + s], [0.75 - s]]
+    buffer = make_one_step_buffer(actions, [1.0, -1.0])
+    raw, indices = buffer.sample(0)
+    batch = algorithm._preprocess_batch(raw, buffer, indices)
+    torch.testing.assert_close(batch.act, torch.tensor(actions), rtol=0, atol=0)
+    with policy.within_training_step():
+        algorithm.update(buffer, batch_size=None, repeat=1)
+    # Both actions would round to 0.75 in bfloat16, erasing the opposite scores (+1, -1).
+    assert actor.z.grad is not None
+    assert actor.z.grad.item() == -1.0
+
+
+@pytest.mark.parametrize("ent_coef", [0.0, 0.01])
+def test_transformed_distribution_entropy(ent_coef: float) -> None:
+    policy = ProbabilisticActorPolicy(
+        actor=ContinuousActorProbabilistic(
+            preprocess_net=Net(state_shape=3, hidden_sizes=[8]), action_shape=2, unbounded=True
+        ),
+        dist_fn=lambda params: TransformedDistribution(Normal(*params), TanhTransform()),
+        action_space=Box(-1.0, 1.0, (2,)),
+        action_scaling=False,
+        action_bound_method=None,
+    )
+    algorithm = GRPO(policy=policy, optim=AdamOptimizerFactory(lr=0.0), ent_coef=ent_coef)
+    with policy.within_training_step():
+        if ent_coef > 0.0:
+            with pytest.raises(NotImplementedError):
+                algorithm.update(make_buffer(), batch_size=None, repeat=1)
+            return
+        stats = algorithm.update(make_buffer(), batch_size=None, repeat=1)
+    assert isinstance(stats, GRPOTrainingStats)
+    assert stats.ent_loss.mean == 0.0
+    for param in policy.parameters():
         assert param.grad is not None and torch.isfinite(param.grad).all()
 
 
@@ -180,47 +262,7 @@ def get_args() -> Namespace:
 
 
 def train(args: Namespace) -> tuple[GRPO, np.ndarray]:
-    """Record every evaluation return, including the untrained baseline."""
-    threads = torch.get_num_threads()
-    torch.set_num_threads(1)
-    training_envs = DummyVectorEnv([lambda: gym.make(args.task)] * args.num_training_envs)
-    test_envs = DummyVectorEnv([lambda: gym.make(args.task)] * args.num_test_envs)
-    returns: list[np.ndarray] = []
-
-    def score(stats: CollectStats) -> float:
-        returns.append(stats.returns.copy())
-        return float(stats.returns.mean())
-
-    try:
-        np.random.seed(1)
-        torch.manual_seed(1)
-        training_envs.seed(1)
-        test_envs.seed(101)
-        algorithm = make_pendulum(training_envs.action_space[0])
-        episodes = max(2, args.num_training_envs)
-        buffer = VectorReplayBuffer(200 * episodes, len(training_envs))
-        algorithm.run_training(
-            OnPolicyTrainerParams(
-                training_collector=Collector[CollectStats](algorithm, training_envs, buffer),
-                test_collector=Collector[CollectStats](algorithm, test_envs),
-                max_epochs=args.epoch,
-                epoch_num_steps=args.epoch_num_steps,
-                update_step_num_repetitions=4,
-                test_step_num_episodes=args.num_test_envs,
-                batch_size=args.batch_size,
-                collection_step_num_episodes=episodes,
-                collection_step_num_env_steps=None,
-                compute_score_fn=score,
-                stop_fn=lambda reward: reward >= args.threshold,
-                verbose=False,
-                show_progress=False,
-            )
-        )
-        return algorithm, np.stack(returns)
-    finally:
-        training_envs.close()
-        test_envs.close()
-        torch.set_num_threads(threads)
+    return run_training_loop(args, make_pendulum)
 
 
 def test_grpo() -> None:
