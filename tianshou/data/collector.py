@@ -303,12 +303,23 @@ def _detached_copy(
     return hidden_state
 
 
+def _copy_info_value(value: Any) -> Any:
+    """Keep step records and array views stable when reset reuses the same storage."""
+    if isinstance(value, dict):
+        return {key: _copy_info_value(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_copy_info_value(item) for item in value]
+    if isinstance(value, np.ndarray):
+        return value.copy()
+    return value
+
+
 def _as_info_array(info: np.ndarray | dict[str, TNestedDictValue], num_envs: int) -> np.ndarray:
     """Return one info dict per worker, including for EnvPool's dict of arrays."""
     if not isinstance(info, dict):
         return info
 
-    # For EnvPool's dict observations, len(obs) counts keys instead of workers.
+    # Use EnvPool's returned worker IDs when only part of the batch is ready.
     env_ids = info.get("env_id")
     if isinstance(env_ids, np.ndarray):
         num_envs = len(env_ids)
@@ -317,7 +328,7 @@ def _as_info_array(info: np.ndarray | dict[str, TNestedDictValue], num_envs: int
     def row(value: TNestedDictValue | None, index: int) -> Any:
         if isinstance(value, dict):
             return {key: row(column, index) for key, column in value.items()}
-        return None if value is None else value[index]
+        return None if value is None else _copy_info_value(value[index])
 
     return np.array([row(info, i) for i in range(num_envs)], dtype=object)
 
@@ -491,7 +502,10 @@ class BaseCollector(Generic[TCollectStats], ABC):
         """Reset the environments and the initial obs, info, and hidden state of the collector."""
         gym_reset_kwargs = gym_reset_kwargs or {}
         obs_NO, info_N = self.env.reset(**gym_reset_kwargs)
-        return obs_NO, _as_info_array(info_N, len(obs_NO))
+        # For dictionary observations len(obs_NO) counts observation keys.
+        env_id = gym_reset_kwargs.get("env_id")
+        num_requested = self.env_num if env_id is None else len(np.atleast_1d(env_id))
+        return obs_NO, _as_info_array(info_N, num_requested)
 
     @abstractmethod
     def _collect(

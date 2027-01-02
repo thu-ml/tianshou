@@ -1192,8 +1192,8 @@ class WaitNumDummyEnvWorker(DummyEnvWorker):
         ),
         (
             {"position": np.zeros((2, 1))},
-            {"env_id": np.array([0, 2]), "optional": None},
-            [{"env_id": 0, "optional": None}, {"env_id": 2, "optional": None}],
+            {"score": np.array([0, 2]), "optional": None},
+            [{"score": 0, "optional": None}, {"score": 2, "optional": None}],
         ),
     ],
     ids=["empty", "empty_metrics", "nested_method_name", "dict_obs_with_none"],
@@ -1218,6 +1218,15 @@ def test_collector_partial_reset_with_dict_info(
     collector_class: type[Collector], dict_step_info: bool
 ) -> None:
     """Each worker gets its own reset info, while replay keeps the info from step."""
+    # The environment reuses the same output slots for step and reset. Resetting
+    # workers 0 and 2 overwrites the slot that held worker 1's step metrics.
+    sizes = [1, 2, 1, 2] if collector_class is AsyncCollector else [1, 2, 1]
+    scratch = np.array([{} for _ in sizes], dtype=object)
+
+    def metrics(ids: np.ndarray) -> np.ndarray:
+        for i, worker_id in enumerate(ids):
+            scratch[i]["worker"] = worker_id
+        return scratch[: len(ids)]
 
     class DictInfoEnv(BaseVectorEnv):
         def reset(
@@ -1225,15 +1234,18 @@ def test_collector_partial_reset_with_dict_info(
         ) -> tuple[np.ndarray, Any]:
             obs, _ = super().reset(env_id, **kwargs)
             ids = np.asarray(self._wrap_id(env_id))
-            return obs, {"env_id": ids, "key": 10 + ids}
+            return obs, {"env_id": ids, "key": 10 + ids, "metrics": metrics(ids)}
 
         def step(self, *args: Any, **kwargs: Any) -> tuple:
             *transition, info = super().step(*args, **kwargs)
-            return *transition, Batch(info).to_dict() if dict_step_info else info
+            if not dict_step_info:
+                return *transition, info
+            columns = Batch(info).to_dict()
+            columns["metrics"] = metrics(columns["env_id"])
+            return *transition, columns
 
     # Workers 0 and 2 reset after one step. Worker 1 continues and worker 3, if
     # present, is still waiting when the policy is called for the second time.
-    sizes = [1, 2, 1, 2] if collector_class is AsyncCollector else [1, 2, 1]
     env = DictInfoEnv(
         [partial(MoveToRightEnv, size=n) for n in sizes], WaitNumDummyEnvWorker, wait_num=3
     )
@@ -1247,6 +1259,8 @@ def test_collector_partial_reset_with_dict_info(
     info = forward.call_args_list[1].args[0].info
     np.testing.assert_array_equal(info.env_id, [0, 1, 2])
     np.testing.assert_array_equal(info.key, [10, 1, 12])
+    if dict_step_info:
+        np.testing.assert_array_equal(info.metrics.worker, info.env_id)
     for worker_id, child in enumerate(buffer.buffers):
         step_info = cast(Batch, child[:].info)
         np.testing.assert_array_equal(step_info.env_id, worker_id)
