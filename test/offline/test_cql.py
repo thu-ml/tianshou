@@ -23,11 +23,12 @@ from tianshou.utils import TensorboardLogger
 from tianshou.utils.net.common import Net
 from tianshou.utils.net.continuous import ContinuousActorProbabilistic, ContinuousCritic
 from tianshou.utils.space_info import SpaceInfo
+from tianshou.utils.torch_utils import policy_within_training_step
 
 
 def make_cql(device: str = "cpu") -> CQL:
     actor = ContinuousActorProbabilistic(preprocess_net=Net(state_shape=1), action_shape=1)
-    critic = ContinuousCritic(preprocess_net=Net(state_shape=1, action_shape=1, concat=True))
+    critic = torch.nn.Bilinear(1, 1, 1)  # requires inputs of its own dtype
     optim = AdamOptimizerFactory()
     return CQL(
         policy=SACPolicy(actor=actor.to(device), action_space=gym.spaces.Box(-1.0, 1.0, (1,))),
@@ -103,6 +104,12 @@ def test_cql_penalty_and_gradients_per_state(calibrated: bool) -> None:
     torch.testing.assert_close(score_grad[2:], weights[2:] / (2 * totals[1]))
 
 
+MPS = pytest.param(
+    "mps",
+    marks=pytest.mark.skipif(not torch.backends.mps.is_available(), reason="needs MPS"),
+)
+
+
 @pytest.mark.parametrize(
     "device",
     [
@@ -111,10 +118,7 @@ def test_cql_penalty_and_gradients_per_state(calibrated: bool) -> None:
             "cuda",
             marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA"),
         ),
-        pytest.param(
-            "mps",
-            marks=pytest.mark.skipif(not torch.backends.mps.is_available(), reason="needs MPS"),
-        ),
+        MPS,
     ],
 )
 def test_cql_lagrange_multiplier_is_optimized_on_policy_device(device: str) -> None:
@@ -122,6 +126,22 @@ def test_cql_lagrange_multiplier_is_optimized_on_policy_device(device: str) -> N
     (optimized,) = algorithm.cql_alpha_optim.param_groups[0]["params"]
     assert algorithm.cql_log_alpha is optimized
     assert optimized.device.type == device
+
+
+@pytest.mark.parametrize("device", ["cpu", MPS])
+def test_cql_update_with_float64_data(device: str) -> None:
+    buffer = ReplayBuffer(4)
+    for i in range(4):
+        obs, act = np.array([i / 4]), np.array([0.5])
+        buffer.add(
+            Batch(obs=obs, act=act, rew=1.0, terminated=i == 3, truncated=False, obs_next=obs),
+        )
+    assert buffer.obs.dtype == buffer.act.dtype == np.float64
+
+    algorithm = make_cql(device)
+    algorithm.process_buffer(buffer)
+    with policy_within_training_step(algorithm.policy):
+        algorithm.update(buffer, sample_size=0)  # all transitions, in order
 
 
 def get_args() -> argparse.Namespace:
