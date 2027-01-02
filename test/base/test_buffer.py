@@ -221,6 +221,35 @@ def test_ignore_obs_next(size: int = 10) -> None:
     assert data.obs_next
 
 
+def test_stacked_frame_gather() -> None:
+    """Stacked array indices keep the batch axes and stop at episode boundaries."""
+    buffer = ReplayBuffer(size=5, stack_num=3)
+    for step in range(7):
+        frame = np.full((2, 3), step, dtype=np.uint8)
+        buffer.add(
+            Batch(
+                obs=frame,
+                obs_next=frame + 1,
+                act=0,
+                rew=0.0,
+                terminated=step == 3,
+                truncated=False,
+                info={},
+            )
+        )
+
+    # Slots [0, 1, 2, 3, 4] now contain steps [5, 6, 2, 3, 4].
+    indices = np.array([[0, 1], [3, 0]])
+    stacked = buffer.get(indices, "obs")
+    assert isinstance(stacked, np.ndarray)
+    assert stacked.shape == (2, 2, 3, 2, 3)
+    assert stacked.dtype == np.uint8
+    np.testing.assert_array_equal(
+        stacked[..., 0, 0], [[[4, 4, 5], [4, 5, 6]], [[2, 2, 3], [4, 4, 5]]]
+    )
+    assert buffer.get(np.array([], dtype=int), "obs").shape == (0, 3, 2, 3)
+
+
 def test_stack(size: int = 5, bufsize: int = 9, stack_num: int = 4, cached_num: int = 3) -> None:
     env = MoveToRightEnv(size)
     buf = ReplayBuffer(bufsize, stack_num=stack_num)

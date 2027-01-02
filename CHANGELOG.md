@@ -183,6 +183,9 @@
 
 ## Replay and data collection
 
+* `ReplayBuffer.get` now gathers stacked numeric NumPy frames in one operation for
+  signed integer index arrays. This avoids holding a separate image batch for
+  every frame in the stack.
 * `ReplayBuffer.update` now updates the start index, length and return of the running episode from
   the copied transitions in copy order. Copied transitions continue the running episode until a
   `done` transition is encountered; a following episode previously reported the start index from
