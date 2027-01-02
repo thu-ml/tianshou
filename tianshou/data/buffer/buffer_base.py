@@ -335,6 +335,9 @@ class ReplayBuffer:
     def update(self, buffer: "ReplayBuffer") -> np.ndarray:
         """Move the data from the given buffer to current buffer.
 
+        Copied transitions continue the running episode until a ``done``
+        (terminated or truncated) transition is encountered.
+
         Return the updated indices. If update fails, return an empty array.
         """
         if len(buffer) == 0 or self.maxsize == 0:
@@ -353,7 +356,20 @@ class ReplayBuffer:
         updated_indices = np.array(updated_indices)
         if len(self._meta.get_keys()) == 0:
             self._meta = create_value(buffer._meta, self.maxsize, stack=False)  # type: ignore
-        self._meta[updated_indices] = buffer._meta[from_indices]
+        rows = buffer._meta[from_indices]
+        self._meta[updated_indices] = rows
+        done_positions = np.flatnonzero(rows.done)
+        tail_rewards = rows.rew
+        if done_positions.size:
+            # the copied data ends an episode, so the next one starts after it
+            last_done = done_positions[-1]
+            tail_rewards = tail_rewards[last_done + 1 :]
+            self._ep_start_idx = (updated_indices[last_done] + 1) % self.maxsize
+            self._ep_return, self._ep_len = 0.0, 0
+        # accumulate in copy order before storage casts rewards
+        for rew in tail_rewards:
+            self._ep_return += rew
+        self._ep_len += len(tail_rewards)
         return updated_indices
 
     def _update_state_pre_add(
