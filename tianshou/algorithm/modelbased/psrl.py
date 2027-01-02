@@ -4,6 +4,7 @@ from typing import Any, cast
 import gymnasium as gym
 import numpy as np
 import torch
+from numba import njit
 
 from tianshou.algorithm.algorithm_base import (
     OnPolicyAlgorithm,
@@ -13,6 +14,12 @@ from tianshou.algorithm.algorithm_base import (
 from tianshou.data import Batch
 from tianshou.data.batch import BatchProtocol
 from tianshou.data.types import ActBatchProtocol, ObsBatchProtocol, RolloutBatchProtocol
+from tianshou.data.utils.converter import _to_numba_array
+
+# Below this transition-table volume, a fused Numba Bellman loop eliminates
+# per-iteration NumPy dispatch and temporary (S, A) allocations; above it,
+# BLAS matvec with preallocated buffers wins via SIMD vectorization.
+_VALUE_ITERATION_NUMBA_MAX_VOLUME = 128_000
 
 
 @dataclass(kw_only=True)
@@ -150,12 +157,21 @@ class PSRLModel:
 
         :return: the optimal policy with shape (n_state, ).
         """
-        Q = rew + gamma * trans_prob.dot(value)
-        new_value = Q.max(axis=1)
-        while not np.allclose(new_value, value, eps):
-            value = new_value
+        n_state, n_action, _ = trans_prob.shape
+        if (
+            n_state * n_state * n_action <= _VALUE_ITERATION_NUMBA_MAX_VOLUME
+            and trans_prob.dtype != np.float16
+            and rew.dtype != np.float16
+            and value.dtype != np.float16
+        ):
+            Q, new_value = _value_iteration_numba(trans_prob, rew, float(gamma), float(eps), value)
+        else:
             Q = rew + gamma * trans_prob.dot(value)
             new_value = Q.max(axis=1)
+            while not np.allclose(new_value, value, eps):
+                value = new_value
+                Q = rew + gamma * trans_prob.dot(value)
+                new_value = Q.max(axis=1)
         # this is to make sure if Q(s, a1) == Q(s, a2) -> choose a1/a2 randomly
         Q += eps * np.random.randn(*Q.shape)
         return Q.argmax(axis=1), new_value
@@ -263,28 +279,111 @@ class PSRL(OnPolicyAlgorithm[PSRLPolicy]):
         #   the MDP parameters based on the collected transition data as a whole,
         #   rather than performing gradient-based updates that benefit from mini-batching.
         n_s, n_a = self.policy.model.n_state, self.policy.model.n_action
-        trans_count = np.zeros((n_s, n_a, n_s))
-        rew_sum = np.zeros((n_s, n_a))
-        rew_square_sum = np.zeros((n_s, n_a))
-        rew_count = np.zeros((n_s, n_a))
-        for minibatch in batch.split(size=1):
-            obs, act, obs_next = minibatch.obs, minibatch.act, minibatch.obs_next
-            obs_next = cast(np.ndarray, obs_next)
-            assert not isinstance(obs, Batch), "Observations cannot be Batches here"
-            obs = cast(np.ndarray, obs)
-            trans_count[obs, act, obs_next] += 1
-            rew_sum[obs, act] += minibatch.rew
-            # Square in float64. In a narrower reward dtype, squares can overflow, wrap around
-            # or lose precision.
-            rew_square_sum[obs, act] += np.square(minibatch.rew, dtype=np.float64)
-            rew_count[obs, act] += 1
-            if self._add_done_loop and minibatch.terminated:
-                # Add a self-loop for terminal states only. Truncation isn't termination.
-                trans_count[obs_next, :, obs_next] += 1
-                rew_count[obs_next, :] += 1
+        obs_arr = _to_numba_array(cast(np.ndarray, batch.obs))
+        act_arr = _to_numba_array(batch.act)
+        obs_next_arr = _to_numba_array(cast(np.ndarray, batch.obs_next))
+        rew_arr = _to_numba_array(batch.rew)
+        term_arr = np.asarray(batch.terminated, dtype=np.bool_)
+        if obs_arr.ndim > 1 and obs_arr.shape[-1] == 1:
+            obs_arr = obs_arr.squeeze(-1)
+        if act_arr.ndim > 1 and act_arr.shape[-1] == 1:
+            act_arr = act_arr.squeeze(-1)
+        if obs_next_arr.ndim > 1 and obs_next_arr.shape[-1] == 1:
+            obs_next_arr = obs_next_arr.squeeze(-1)
+        if rew_arr.ndim > 1 and rew_arr.shape[-1] == 1:
+            rew_arr = rew_arr.squeeze(-1)
+        if term_arr.ndim > 1 and term_arr.shape[-1] == 1:
+            term_arr = term_arr.squeeze(-1)
+
+        if len(obs_arr) == 0:
+            trans_count = np.zeros((n_s, n_a, n_s))
+            rew_sum = np.zeros((n_s, n_a))
+            rew_square_sum = np.zeros((n_s, n_a))
+            rew_count = np.zeros((n_s, n_a))
+        else:
+            # Fused float64 accumulation avoids per-transition Batch splitting and
+            # prevents overflow, integer wrap-around, or float32 precision loss when squaring.
+            trans_count, rew_sum, rew_square_sum, rew_count = _psrl_accumulate_stats(
+                obs_arr,
+                act_arr,
+                obs_next_arr,
+                rew_arr,
+                term_arr,
+                n_s,
+                n_a,
+                self._add_done_loop,
+            )
         self.policy.model.observe(trans_count, rew_sum, rew_square_sum, rew_count)
 
         return PSRLTrainingStats(
             psrl_rew_mean=float(self.policy.model.rew_mean.mean()),
             psrl_rew_std=float(self.policy.model.rew_std.mean()),
         )
+
+
+@njit
+def _value_iteration_numba(
+    trans_prob: np.ndarray,
+    rew: np.ndarray,
+    gamma: float,
+    eps: float,
+    value: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    n_s, n_a, _ = trans_prob.shape
+    cur_v = np.empty(n_s, dtype=np.float64)
+    for s in range(n_s):
+        cur_v[s] = value[s]
+    q_buf = np.empty((n_s, n_a), dtype=np.float64)
+    new_v = np.empty(n_s, dtype=np.float64)
+    while True:
+        all_close = True
+        for s in range(n_s):
+            best = -np.inf
+            for a in range(n_a):
+                acc = 0.0
+                for sp in range(n_s):
+                    acc += trans_prob[s, a, sp] * cur_v[sp]
+                q = rew[s, a] + gamma * acc
+                q_buf[s, a] = q
+                if q > best:
+                    best = q
+            new_v[s] = best
+            v_old = cur_v[s]
+            if best != v_old and not (abs(best - v_old) <= 1e-8 + eps * abs(v_old)):
+                all_close = False
+        if all_close:
+            break
+        for s in range(n_s):
+            cur_v[s] = new_v[s]
+    return q_buf, new_v
+
+
+@njit
+def _psrl_accumulate_stats(
+    obs: np.ndarray,
+    act: np.ndarray,
+    obs_next: np.ndarray,
+    rew: np.ndarray,
+    terminated: np.ndarray,
+    n_state: int,
+    n_action: int,
+    add_done_loop: bool,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    trans_count = np.zeros((n_state, n_action, n_state), dtype=np.float64)
+    rew_sum = np.zeros((n_state, n_action), dtype=np.float64)
+    rew_square_sum = np.zeros((n_state, n_action), dtype=np.float64)
+    rew_count = np.zeros((n_state, n_action), dtype=np.float64)
+    for i in range(len(obs)):
+        o = obs[i]
+        a = act[i]
+        on = obs_next[i]
+        r = np.float64(rew[i])
+        trans_count[o, a, on] += 1.0
+        rew_sum[o, a] += r
+        rew_square_sum[o, a] += r * r
+        rew_count[o, a] += 1.0
+        if add_done_loop and terminated[i]:
+            for k in range(n_action):
+                trans_count[on, k, on] += 1.0
+                rew_count[on, k] += 1.0
+    return trans_count, rew_sum, rew_square_sum, rew_count
