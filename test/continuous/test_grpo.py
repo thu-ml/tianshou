@@ -109,17 +109,20 @@ def test_grpo_resume(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("dtype", [torch.float64, torch.float16, torch.bfloat16])
 def test_continuous_policy_update_dtype(dtype: torch.dtype) -> None:
-    # Tianshou's MLP converts observations to float32. Use a dtype-aware linear layer
-    # here to exercise the full policy and reference at the requested precision.
+    # Tianshou's MLP converts observations to float32. Use a dtype-aware affine actor
+    # without CPU addmm/matmul (which older PyTorch builds omit for float16 on CPU)
+    # to exercise the full policy and reference at the requested precision.
     class GaussianActor(ActionReprNet[None]):
         def __init__(self) -> None:
             super().__init__()
-            self.mean = torch.nn.Linear(3, 2, dtype=dtype)
+            self.weight = torch.nn.Parameter(torch.full((2, 3), 0.1, dtype=dtype))
+            self.bias = torch.nn.Parameter(torch.zeros(2, dtype=dtype))
 
         def forward(
             self, obs: TObs, state: None = None, info: dict[str, Any] | None = None
         ) -> tuple[tuple[torch.Tensor, torch.Tensor], None]:
-            mean = self.mean(torch.as_tensor(obs, dtype=self.mean.weight.dtype))
+            x = torch.as_tensor(obs, dtype=self.weight.dtype)
+            mean = (x.unsqueeze(1) * self.weight.unsqueeze(0)).sum(dim=-1) + self.bias
             return (mean, torch.ones_like(mean)), state
 
     torch.manual_seed(7)
@@ -149,9 +152,6 @@ def make_pendulum(action_space: gym.Space) -> GRPO:
         dist_fn=lambda params: Independent(Normal(*params), 1),
         action_space=action_space,
         deterministic_eval=True,
-        # Pendulum clips torques to its own bounds.
-        action_scaling=False,
-        action_bound_method=None,
     )
     return GRPO(
         policy=policy,
@@ -170,11 +170,11 @@ def get_args() -> Namespace:
     return Namespace(
         task="Pendulum-v1",
         device="cpu",
-        epoch=26,
+        epoch=35,
         epoch_num_steps=6400,
         num_training_envs=16,
-        num_test_envs=10,
-        batch_size=128,
+        num_test_envs=20,
+        batch_size=256,
         threshold=-250,
     )
 
