@@ -35,7 +35,7 @@ class LoggerFactory(ToStringMixin, ABC):
 
 class LoggerFactoryDefault(LoggerFactory):
     """
-    :param save_interval: the interval size (in env steps) after which the checkpoint and end
+    :param save_interval: the interval size (in epochs) after which the checkpoint and end
         of epoch related logs will be saved.
     """
 
