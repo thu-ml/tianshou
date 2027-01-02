@@ -353,10 +353,17 @@ class Policy(nn.Module, ABC):
     def _compile() -> None:
         f64 = np.array([0, 1], dtype=np.float64)
         f32 = np.array([0, 1], dtype=np.float32)
+        i64 = np.array([0, 1], dtype=np.int64)
         b = np.array([False, True], dtype=np.bool_)
         _gae(f64, f64, f64, b, 0.1, 0.1)
         _gae(f32, f32, f64, b, 0.1, 0.1)
         _nstep_return(f64[None, :], b[None, :], f32.reshape(-1, 1), 0.1)
+        _nstep_return(f64[None, :], b[None, :], f32.reshape(-1, 1), 0.1, b)
+        _nstep_return(f32[None, :], b[None, :], f32.reshape(-1, 1), 0.1, b)
+        _nstep_return_1(f64, f32.reshape(-1, 1), b, 0.1)
+        _nstep_return_1(f32, f32.reshape(-1, 1), b, 0.1)
+        _mark_unfinished_1d(i64, b, i64)
+        _mark_unfinished_2d(i64[None, :], b[None, :], i64)
 
     _TArrOrActBatch = TypeVar("_TArrOrActBatch", bound="np.ndarray | ActBatchProtocol")
 
@@ -873,26 +880,60 @@ class Algorithm(torch.nn.Module, Generic[TPolicy, TTrainerParams], ABC):
         if len(indices) != len(batch):
             raise ValueError(f"Batch size {len(batch)} and indices size {len(indices)} mismatch.")
 
-        # Stack N steps for each of the I samples. An endpoint may have multiple target values.
-        indices_by_step = [indices]
-        for _ in range(1, n_step):
-            indices_by_step.append(buffer.next(indices_by_step[-1]))
-        stacked_indices_NI = np.stack(indices_by_step)
-        last_indices = stacked_indices_NI[-1]
+        indices_arr = np.asarray(indices)
+        batch_size = len(indices_arr)
+        unfinished = buffer.unfinished_index()
+        gamma_scalar = float(_to_numba_scalar(gamma))
 
-        with torch.no_grad():
-            target_q = target_q_fn(buffer, last_indices)
-        target_q_IA = _to_numba_array(target_q.reshape(len(indices), -1))
-        bootstrap = Algorithm.value_mask(buffer, last_indices).reshape(-1, 1)
-        end_flag_B = buffer.done.copy()
-        end_flag_B[buffer.unfinished_index()] = True
-        # Gather first so only the sampled rewards need to be promoted from float16.
-        n_step_return_IA = _nstep_return(
-            _to_numba_array(buffer.rew[stacked_indices_NI]),
-            end_flag_B[stacked_indices_NI] > 0,
-            np.where(bootstrap, target_q_IA, 0),
-            _to_numba_scalar(gamma),
-        )
+        if n_step == 1:
+            with torch.no_grad():
+                target_q = target_q_fn(buffer, indices_arr)
+            target_q_IA = _to_numba_array(
+                target_q.reshape(batch_size, -1) if batch_size else target_q.reshape(0, 0),
+            )
+            bootstrap_I = np.asarray(
+                Algorithm.value_mask(buffer, indices_arr),
+                dtype=np.bool_,
+            ).reshape(batch_size)
+            # Gather first so only sampled rewards need to be promoted from float16.
+            rew_I = _to_numba_array(buffer.rew[indices_arr]).reshape(batch_size)
+            n_step_return_IA = _nstep_return_1(
+                rew_I,
+                target_q_IA,
+                bootstrap_I,
+                gamma_scalar,
+            )
+        else:
+            # Stack N steps for each of the I samples. An endpoint may have multiple target values.
+            stacked_indices_NI = np.empty((n_step, batch_size), dtype=indices_arr.dtype)
+            stacked_indices_NI[0] = indices_arr
+            for step in range(1, n_step):
+                stacked_indices_NI[step] = buffer.next(stacked_indices_NI[step - 1])
+            last_indices = stacked_indices_NI[-1]
+
+            with torch.no_grad():
+                target_q = target_q_fn(buffer, last_indices)
+            target_q_IA = _to_numba_array(
+                target_q.reshape(batch_size, -1) if batch_size else target_q.reshape(0, 0),
+            )
+            bootstrap_I = np.asarray(
+                Algorithm.value_mask(buffer, last_indices),
+                dtype=np.bool_,
+            ).reshape(batch_size)
+            # Gather first so only the sampled rewards need to be promoted from float16.
+            rew_NI = _to_numba_array(buffer.rew[stacked_indices_NI]).reshape(n_step, batch_size)
+            end_NI = _gather_end_flags(
+                buffer.done,
+                stacked_indices_NI,
+                unfinished,
+            ).reshape(n_step, batch_size)
+            n_step_return_IA = _nstep_return(
+                rew_NI,
+                end_NI,
+                target_q_IA,
+                gamma_scalar,
+                bootstrap_I,
+            )
         batch.returns = to_torch_as(n_step_return_IA, target_q)
         if hasattr(batch, "weight"):
             batch.weight = to_torch_as(batch.weight, target_q)
@@ -1251,12 +1292,110 @@ def _episode_mc_return_to_go(rewards: np.ndarray, gamma: float) -> np.ndarray:
     return ret2go
 
 
+_UNFINISHED_SCALAR_THRESHOLD = 64
+
+
+@njit
+def _mark_unfinished_1d(
+    indices_I: np.ndarray,
+    end_flag_I: np.ndarray,
+    unfinished: np.ndarray,
+) -> None:
+    u_len = len(unfinished)
+    if u_len == 0:
+        return
+    n_idx = len(indices_I)
+    if u_len == 1:
+        u0 = unfinished[0]
+        for i in range(n_idx):
+            if indices_I[i] == u0:
+                end_flag_I[i] = True
+        return
+    for i in range(n_idx):
+        idx = indices_I[i]
+        for u in range(u_len):
+            if idx == unfinished[u]:
+                end_flag_I[i] = True
+                break
+
+
+@njit
+def _mark_unfinished_2d(
+    indices_NI: np.ndarray,
+    end_flag_NI: np.ndarray,
+    unfinished: np.ndarray,
+) -> None:
+    u_len = len(unfinished)
+    if u_len == 0:
+        return
+    n_steps, batch_size = indices_NI.shape
+    if u_len == 1:
+        u0 = unfinished[0]
+        for n in range(n_steps):
+            for i in range(batch_size):
+                if indices_NI[n, i] == u0:
+                    end_flag_NI[n, i] = True
+        return
+    for n in range(n_steps):
+        for i in range(batch_size):
+            idx = indices_NI[n, i]
+            for u in range(u_len):
+                if idx == unfinished[u]:
+                    end_flag_NI[n, i] = True
+                    break
+
+
+def _gather_end_flags(
+    done: np.ndarray,
+    indices: np.ndarray,
+    unfinished: np.ndarray,
+) -> np.ndarray:
+    if done.dtype == np.bool_:
+        end_flags = done[indices]
+    else:
+        end_flags = np.asarray(done[indices] > 0, dtype=np.bool_)
+    if unfinished.size == 0:
+        return end_flags
+    if unfinished.size <= _UNFINISHED_SCALAR_THRESHOLD:
+        if indices.ndim == 1:
+            _mark_unfinished_1d(indices, end_flags, unfinished)
+        else:
+            _mark_unfinished_2d(indices, end_flags, unfinished)
+    else:
+        end_flags = end_flags.copy()
+        end_flags |= np.isin(indices, unfinished)
+    return end_flags
+
+
+@njit
+def _nstep_return_1(
+    rew_I: np.ndarray,
+    target_q_IA: np.ndarray,
+    bootstrap_I: np.ndarray,
+    gamma: float,
+) -> np.ndarray:
+    """Fused 1-step return kernel avoiding intermediate (I, A) allocations."""
+    batch_size = len(target_q_IA)
+    n_components = target_q_IA.shape[1]
+    out = np.empty((batch_size, n_components), dtype=np.float64)
+    for i in range(batch_size):
+        r = rew_I[i]
+        if bootstrap_I[i]:
+            for a in range(n_components):
+                out[i, a] = target_q_IA[i, a] * gamma + r
+        else:
+            for a in range(n_components):
+                out[i, a] = r
+    return out
+
+
 @njit
 def _nstep_return(
     rew_NI: np.ndarray,
     end_flag_NI: np.ndarray,
     target_q_IA: np.ndarray,
     gamma: float,
+    bootstrap_I: np.ndarray | None = None,
 ) -> np.ndarray:
     """Combine the sampled rewards with the discounted bootstrap values.
 
@@ -1265,16 +1404,28 @@ def _nstep_return(
     """
     N = len(rew_NI)
     I = len(target_q_IA)
-    gamma_buffer_N = np.ones(N + 1)
-    for i in range(1, N + 1):
-        gamma_buffer_N[i] = gamma_buffer_N[i - 1] * gamma
+    A = target_q_IA.shape[1]
+    out = np.empty((I, A), dtype=np.float64)
 
-    returns_IA = np.zeros(target_q_IA.shape)
-    horizon_I = np.full(I, N)
-    for n in range(N - 1, -1, -1):
-        ended = end_flag_NI[n]
-        horizon_I[ended] = n + 1
-        returns_IA[ended] = 0.0
-        returns_IA = rew_NI[n].reshape(I, 1) + gamma * returns_IA
+    gamma_pow_table = np.empty(N + 1, dtype=np.float64)
+    gamma_pow_table[0] = 1.0
+    for k in range(1, N + 1):
+        gamma_pow_table[k] = gamma_pow_table[k - 1] * gamma
+    g_init = gamma_pow_table[N]
 
-    return target_q_IA * gamma_buffer_N[horizon_I].reshape(I, 1) + returns_IA
+    for i in range(I):
+        acc = 0.0
+        g = g_init
+        for n in range(N - 1, -1, -1):
+            if end_flag_NI[n, i]:
+                acc = rew_NI[n, i]
+                g = gamma_pow_table[n + 1]
+            else:
+                acc = rew_NI[n, i] + gamma * acc
+        if bootstrap_I is None or bootstrap_I[i]:
+            for a in range(A):
+                out[i, a] = target_q_IA[i, a] * g + acc
+        else:
+            for a in range(A):
+                out[i, a] = acc
+    return out
