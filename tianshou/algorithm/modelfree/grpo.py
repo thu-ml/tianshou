@@ -1,5 +1,6 @@
 import math
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
 from itertools import pairwise
@@ -48,6 +49,18 @@ class GRPOTrainingStats(TrainingStats):
     zero_std_group_fraction: float
     """Fraction of groups with zero variance, including singleton groups."""
     gradient_steps: int
+
+
+@contextmanager
+def _eval_mode(module: torch.nn.Module) -> Iterator[None]:
+    """Evaluate a module in eval mode and restore each submodule's prior training flag."""
+    previous = {sub: sub.training for sub in module.modules()}
+    try:
+        module.eval()
+        yield
+    finally:
+        for sub, was_training in previous.items():
+            sub.train(was_training)
 
 
 def _validate_number(name: str, value: float, *, allow_zero: bool = False) -> None:
@@ -447,7 +460,9 @@ class GRPO(OnPolicyAlgorithm[ProbabilisticActorPolicy]):
         batch.adv = torch.as_tensor(advantages, dtype=torch.float32, device=device)
         batch.loss_weight = torch.as_tensor(weights, dtype=torch.float32, device=device)
         logp_old, logp_ref = [], []
-        with torch.no_grad():
+        # Collector samples rollouts in eval mode; match that mode when recomputing
+        # logp_old so Dropout stays inactive and BatchNorm running stats are not mutated.
+        with torch.no_grad(), _eval_mode(self.policy):
             for chunk in batch.split(self.max_batchsize, shuffle=False, merge_last=True):
                 actions = cast(torch.Tensor, chunk.act)
                 logp_old.append(self._compute_log_prob(self.policy(chunk).dist, actions))

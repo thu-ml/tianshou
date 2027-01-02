@@ -421,6 +421,69 @@ def test_frozen_reference(explicit: bool) -> None:
     assert not ref.module.training and all(not p.requires_grad for p in ref.parameters())
 
 
+def test_preprocess_computes_logp_old_in_eval_mode_and_restores_submodules() -> None:
+    torch.manual_seed(11)
+    policy = DiscreteActorPolicy(
+        actor=Net(
+            state_shape=1,
+            action_shape=2,
+            hidden_sizes=[8],
+            norm_layer=nn.BatchNorm1d,
+            activation=nn.Dropout,
+        ),
+        action_space=Discrete(2),
+    )
+    bn_layers = [m for m in policy.modules() if isinstance(m, nn.BatchNorm1d)]
+    dropout_layers = [m for m in policy.modules() if isinstance(m, nn.Dropout)]
+    assert len(bn_layers) == 1 and len(dropout_layers) == 1
+    bn, dropout = bn_layers[0], dropout_layers[0]
+    with torch.no_grad():
+        assert bn.running_mean is not None and bn.running_var is not None
+        bn.running_mean.fill_(0.5)
+        bn.running_var.fill_(2.0)
+
+    algorithm = make_algorithm(policy=policy, kl_coef=0.1)
+    buffer = make_buffer((2, 2))
+    raw_ref, _ = buffer.sample(0)
+    policy.eval()
+    with torch.no_grad():
+        expected_logp = algorithm._compute_log_prob(
+            policy(raw_ref).dist, torch.as_tensor(raw_ref.act)
+        )
+
+    # Start in training mode (default after Collector.collect restores mode), and also
+    # test mixed submodule modes to ensure per-submodule flags are restored faithfully.
+    policy.train()
+    assert bn.training and dropout.training
+    bn_mean_before = bn.running_mean.clone()
+    bn_var_before = bn.running_var.clone()
+    assert bn.num_batches_tracked is not None
+    bn_tracked_before = bn.num_batches_tracked.clone()
+
+    batch = preprocess(algorithm, buffer)
+    torch.testing.assert_close(batch.logp_old, expected_logp, rtol=0, atol=0)
+    torch.testing.assert_close(batch.logp_ref, expected_logp, rtol=0, atol=0)
+    torch.testing.assert_close(bn.running_mean, bn_mean_before, rtol=0, atol=0)
+    torch.testing.assert_close(bn.running_var, bn_var_before, rtol=0, atol=0)
+    torch.testing.assert_close(bn.num_batches_tracked, bn_tracked_before, rtol=0, atol=0)
+    assert (policy.training, bn.training, dropout.training) == (True, True, True)
+
+    # Mixed submodule modes: freeze BatchNorm in eval while keeping policy & Dropout in train.
+    bn.eval()
+    assert (policy.training, bn.training, dropout.training) == (True, False, True)
+    batch_mixed = preprocess(algorithm, buffer)
+    torch.testing.assert_close(batch_mixed.logp_old, expected_logp, rtol=0, atol=0)
+    assert (policy.training, bn.training, dropout.training) == (True, False, True)
+
+    # Full update() entry from train mode succeeds and leaves policy in train mode.
+    bn.train()
+    with algorithm.policy.within_training_step():
+        stats = algorithm.update(buffer, batch_size=2, repeat=1)
+    assert isinstance(stats, GRPOTrainingStats)
+    assert stats.gradient_steps == 2
+    assert (policy.training, bn.training, dropout.training) == (True, True, True)
+
+
 def test_lazy_reference(tmp_path: Path) -> None:
     algorithm = make_algorithm()
     initial_ref = algorithm.ref_policy
