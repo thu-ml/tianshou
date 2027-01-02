@@ -135,6 +135,28 @@ def test_psrl(args: argparse.Namespace = get_args()) -> None:
     assert result.best_reward >= args.reward_threshold
 
 
+@pytest.mark.parametrize("dtype", [np.float64, np.float32, np.float16, np.int64])
+def test_psrl_transition_prior_is_unchanged(dtype: type) -> None:
+    """Training one policy must leave the transition prior available for another run."""
+    # A float16 counter would round 2048 + 1 back to 2048.
+    prior: np.ndarray = np.array([[[1, 2048]], [[3, 4]]], dtype=dtype)
+    policy = PSRLPolicy(
+        trans_count_prior=prior,
+        rew_mean_prior=np.zeros((2, 1)),
+        rew_std_prior=np.ones((2, 1)),
+        action_space=gym.spaces.Discrete(1),
+    )
+    algorithm = PSRL(policy=policy)
+    buffer = ReplayBuffer(1)
+    buffer.add(Batch(obs=0, act=0, rew=1.0, obs_next=1, terminated=False, truncated=False))
+    with policy_within_training_step(policy):
+        algorithm.update(buffer, batch_size=None, repeat=1)
+
+    np.testing.assert_array_equal(prior, [[[1, 2048]], [[3, 4]]])
+    np.testing.assert_array_equal(policy.model.trans_count, [[[1, 2049]], [[3, 4]]])
+    np.testing.assert_allclose(policy.model.sample_trans_prob().sum(axis=-1), 1.0, rtol=1e-6)
+
+
 @pytest.mark.parametrize("epsilon", [0.0, 0.01])
 def test_psrl_reward_posterior(epsilon: float) -> None:
     """A tried pair's posterior mean depends only on its rewards; an untried pair keeps its prior."""
