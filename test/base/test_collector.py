@@ -1177,25 +1177,37 @@ class WaitNumDummyEnvWorker(DummyEnvWorker):
 
 
 @pytest.mark.parametrize(
-    ("columns", "expected"),
+    ("obs", "columns", "expected"),
     [
-        ({}, [{}, {}]),
-        ({"metrics": np.array([{}, {}], dtype=object)}, [{"metrics": {}}, {"metrics": {}}]),
+        (np.zeros((2, 1)), {}, [{}, {}]),
         (
+            np.zeros((2, 1)),
+            {"metrics": np.array([{}, {}], dtype=object)},
+            [{"metrics": {}}, {"metrics": {}}],
+        ),
+        (
+            np.zeros((2, 1)),
             {"players": {"to_dict": np.array([4, 7])}},
             [{"players": {"to_dict": 4}}, {"players": {"to_dict": 7}}],
         ),
+        (
+            {"position": np.zeros((2, 1))},
+            {"env_id": np.array([0, 2]), "optional": None},
+            [{"env_id": 0, "optional": None}, {"env_id": 2, "optional": None}],
+        ),
     ],
-    ids=["empty", "empty_metrics", "nested_method_name"],
+    ids=["empty", "empty_metrics", "nested_method_name", "dict_obs_with_none"],
 )
-def test_collector_reset_info_rows(columns: dict, expected: list[dict]) -> None:
-    """Empty metrics and keys named like Batch methods must survive the conversion."""
-    env = DummyVectorEnv([partial(MoveToRightEnv, size=1) for _ in range(2)])
+def test_collector_reset_info_rows(
+    obs: np.ndarray | dict, columns: dict, expected: list[dict]
+) -> None:
+    """Resetting two of three workers must return exactly two independent info rows."""
+    env = DummyVectorEnv([partial(MoveToRightEnv, size=1) for _ in range(3)])
     with (
         closing(Collector[CollectStats](MaxActionPolicy(), env)) as collector,
-        patch.object(env, "reset", return_value=(np.zeros((2, 1)), columns)),
+        patch.object(env, "reset", return_value=(obs, columns)),
     ):
-        _, info = collector.reset()
+        _, info = collector.reset(gym_reset_kwargs={"env_id": np.array([0, 2], np.int32)})
     assert info.tolist() == expected
     assert info[0] is not info[1]
 

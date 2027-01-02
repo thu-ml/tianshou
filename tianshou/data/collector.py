@@ -308,12 +308,16 @@ def _as_info_array(info: np.ndarray | dict[str, TNestedDictValue], num_envs: int
     if not isinstance(info, dict):
         return info
 
+    # For EnvPool's dict observations, len(obs) counts keys instead of workers.
+    env_ids = info.get("env_id")
+    if isinstance(env_ids, np.ndarray):
+        num_envs = len(env_ids)
+
     # Index the original columns because Batch loses the row count for empty dicts.
-    def row(columns: dict[str, TNestedDictValue], index: int) -> dict[str, Any]:
-        return {
-            key: row(value, index) if isinstance(value, dict) else value[index]
-            for key, value in columns.items()
-        }
+    def row(value: TNestedDictValue | None, index: int) -> Any:
+        if isinstance(value, dict):
+            return {key: row(column, index) for key, column in value.items()}
+        return None if value is None else value[index]
 
     return np.array([row(info, i) for i in range(num_envs)], dtype=object)
 
@@ -487,7 +491,7 @@ class BaseCollector(Generic[TCollectStats], ABC):
         """Reset the environments and the initial obs, info, and hidden state of the collector."""
         gym_reset_kwargs = gym_reset_kwargs or {}
         obs_NO, info_N = self.env.reset(**gym_reset_kwargs)
-        return obs_NO, _as_info_array(info_N, self.env_num)
+        return obs_NO, _as_info_array(info_N, len(obs_NO))
 
     @abstractmethod
     def _collect(
